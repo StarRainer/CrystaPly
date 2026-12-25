@@ -419,12 +419,27 @@ impl<const C: usize> Network<C> {
         }
         let mut scores = [self.head.bias; 64];
         let mut total = 0.0;
+        // Only our four queens can use the source and direction logits.
+        // The shot policy and all other squares need just one destination
+        // channel and the value channel. Keep the dense accumulation order.
+        let shooting = masks[3] != 0;
+        let destination = if shooting { 2 } else { 1 };
         for (i, out) in scores.iter_mut().enumerate() {
             let row = &state[11 + 10 * (i / 8) + i % 8];
-            for (&a, w) in row.iter().zip(&self.head.weights) {
-                for j in 0..60 {
-                    out[j] += a * w[j];
+            if !shooting && masks[0] & (1 << i) != 0 {
+                for (&a, w) in row.iter().zip(&self.head.weights) {
+                    for j in 0..60 {
+                        out[j] += a * w[j];
+                    }
                 }
+            } else {
+                let (mut policy, mut value) = (out[destination], out[59]);
+                for (&a, w) in row.iter().zip(&self.head.weights) {
+                    policy += a * w[destination];
+                    value += a * w[59];
+                }
+                out[destination] = policy;
+                out[59] = value;
             }
             total += out[59];
         }
