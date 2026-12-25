@@ -63,6 +63,27 @@ divisible by 20 goes to validation. Rotations and reflections transform the
 training inputs and action labels together. Leave match openings out of
 training and choose them independently of model selection.
 
+## Distill a larger network
+
+Pass a frozen PyTorch checkpoint to `training.fit` with `--teacher PATH`.
+Set `--teacher-policy` and `--teacher-value` independently to the fraction
+of each training target supplied by the teacher. Both default to zero.
+At least one must be positive when using a teacher. A fraction of one
+replaces the corresponding training target completely.
+
+The teacher evaluates each training row once before optimization. Its policy
+is normalized over the recorded legal actions. The value is the win
+probability for the player to move, including the shot after a queen move.
+The blended labels stay in memory and follow the same symmetry transforms
+as the original samples. The shard files and validation targets stay intact.
+Keep validation games out of the teacher's training history too.
+
+Choose the student's depth, width and input planes independently. A teacher
+can use territory planes even if the student omits them. Use `--resume`
+for the student's starting weights. Only the student is exported. Compare
+against an undistilled student with the same initialization and training
+schedule, then play paired games at equal time against the teacher.
+
 ## Inspect and use a checkpoint
 
 The trainer writes a new directory containing run settings, validation metrics

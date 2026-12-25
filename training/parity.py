@@ -7,21 +7,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .fit import Net
+from .fit import load_frozen
 from .records import reach, symmetry_tables, territory
 
 
 @torch.no_grad()
 def compare(executable, directory):
-    state = torch.load(directory / "best.pt", map_location="cpu", weights_only=True)
-    model = Net(
-        state["head.weight"].shape[1],
-        len({k.split(".")[1] for k in state if k.startswith("blocks.")}),
-        state["stem.0.weight"].size(1),
-        context=any(k.startswith("context.") for k in state),
-    )
-    model.load_state_dict(state)
-    model.eval()
+    model = load_frozen(directory / "best.pt")
     lines = subprocess.check_output(
         [executable, directory / "best.bin"], text=True
     ).splitlines()

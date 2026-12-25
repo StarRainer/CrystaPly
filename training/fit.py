@@ -211,6 +211,14 @@ class Shards:
         return x, self.actions[transform, ids], ids == PAD, target, result, future
 
 
+def policy_value(output, indices, pad):
+    flat = output.float().flatten(1)
+    value = flat[:, -64:].mean(1)
+    raw = F.pad(flat, (0, 1)).gather(1, indices.flatten(1)).view_as(indices)
+    logits = raw.sum(2).masked_fill(pad, -1e9)
+    return logits, value
+
+
 def losses(model, batch, mixed, auxiliary=None):
     x, indices, pad, target, result, future = batch
     with torch.autocast("cuda", enabled=mixed, dtype=torch.bfloat16):
@@ -218,10 +226,7 @@ def losses(model, batch, mixed, auxiliary=None):
         output = model.head(hidden)
         if auxiliary is not None:
             ownership = auxiliary(hidden).flatten(1)
-    flat = output.float().flatten(1)
-    value = flat[:, -64:].mean(1)
-    raw = F.pad(flat, (0, 1)).gather(1, indices.flatten(1)).view_as(indices)
-    logits = raw.sum(2).masked_fill(pad, -1e9)
+    logits, value = policy_value(output, indices, pad)
     policy = -(F.log_softmax(logits, 1) * target).sum(1)
     value_loss = F.binary_cross_entropy_with_logits(value, result, reduction="none")
     arrow_loss = None
@@ -267,6 +272,57 @@ def validate(model, data, batch_size):
     )
 
 
+def load_frozen(path):
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    # Creating the teacher must not change student initialization or shuffling.
+    with torch.random.fork_rng(devices=[]):
+        model = Net(
+            state["head.weight"].size(1),
+            len({k.split(".")[1] for k in state if k.startswith("blocks.")}),
+            state["stem.0.weight"].size(1),
+            context=any(k.startswith("context.") for k in state),
+        )
+    model.load_state_dict(state)
+    return model.eval().requires_grad_(False)
+
+
+def throttle(device, duty_cycle, start):
+    if duty_cycle < 1:
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        time.sleep((time.perf_counter() - start) * (1 / duty_cycle - 1))
+    return time.perf_counter()
+
+
+@torch.no_grad()
+def distill(data, teacher, batch_size, policy_mix, value_mix, duty_cycle=1.0):
+    """Blend once in original action order. Augmentation then maps both targets."""
+    if not (0 <= policy_mix <= 1 and 0 <= value_mix <= 1):
+        raise ValueError("Teacher fractions must be in [0, 1]")
+    teacher.eval()
+    inputs = teacher.stem[0].in_channels
+    if inputs > data.data["planes"].size(1):
+        raise ValueError("Missing teacher input planes")
+    if value_mix:
+        # Shards store binary outcomes as bytes. Soft labels need fractions.
+        data.data["outcome"] = data.data["outcome"].float()
+    interval = time.perf_counter()
+    for step, rows in enumerate(data.train.split(batch_size), start=1):
+        x, indices, pad, target, result, _ = data.batch(rows, 0)
+        logits, value = policy_value(teacher(x[:, :inputs]), indices, pad)
+        if policy_mix:
+            weights = target.lerp(logits.softmax(1), policy_mix)
+            data.data["weights"].index_copy_(
+                0, rows, weights.to(data.data["weights"].dtype)
+            )
+        if value_mix:
+            data.data["outcome"].index_copy_(
+                0, rows, result.lerp(value.sigmoid(), value_mix)
+            )
+        if step % 32 == 0 or step * batch_size >= len(data.train):
+            interval = throttle(data.device, duty_cycle, interval)
+
+
 def train(args):
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
@@ -277,9 +333,26 @@ def train(args):
         torch.cuda.set_per_process_memory_fraction(args.memory_fraction, device)
     mixed = device.type == "cuda" and torch.cuda.is_bf16_supported()
     torch.set_num_threads(2)
+    teacher = load_frozen(args.teacher) if args.teacher else None
     data = Shards(
-        args.files, device, arrows=args.arrow_weight > 0, territory=args.territory
+        args.files,
+        device,
+        arrows=args.arrow_weight > 0,
+        territory=args.territory
+        or (teacher is not None and teacher.stem[0].in_channels == 16),
     )
+    if teacher is not None:
+        distill(
+            data,
+            teacher.to(device=device, memory_format=torch.channels_last),
+            args.batch,
+            args.teacher_policy,
+            args.teacher_value,
+            args.duty_cycle,
+        )
+        del teacher
+        if not args.territory:
+            data.data["planes"] = data.data["planes"][:, :8].contiguous()
     model = Net(
         args.width, args.blocks, 16 if args.territory else 8, context=args.context
     ).to(device=device, memory_format=torch.channels_last)
@@ -330,14 +403,8 @@ def train(args):
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             optim.step()
             schedule.step()
-            if args.duty_cycle < 1 and (
-                step % 32 == 0 or step * args.batch >= len(order)
-            ):
-                if device.type == "cuda":
-                    torch.cuda.synchronize(device)
-                elapsed = time.perf_counter() - interval
-                time.sleep(elapsed * (1 / args.duty_cycle - 1))
-                interval = time.perf_counter()
+            if step % 32 == 0 or step * args.batch >= len(order):
+                interval = throttle(device, args.duty_cycle, interval)
         stats = validate(model, data, args.batch)
         score = stats["policy_ce"] + args.value_weight * stats["value_bce"]
         if not math.isfinite(score):
@@ -371,6 +438,9 @@ if __name__ == "__main__":
     parser.add_argument("--duty-cycle", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--teacher", type=Path, help="frozen PyTorch checkpoint")
+    parser.add_argument("--teacher-policy", type=float, default=0.0)
+    parser.add_argument("--teacher-value", type=float, default=0.0)
     parser.add_argument(
         "--grow", action="store_true", help="allow a wider or deeper model on resume"
     )
@@ -378,6 +448,10 @@ if __name__ == "__main__":
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
     args = parser.parse_args()
+    if not (0 <= args.teacher_policy <= 1 and 0 <= args.teacher_value <= 1):
+        parser.error("teacher fractions must be in [0, 1]")
+    if bool(args.teacher) != bool(args.teacher_policy or args.teacher_value):
+        parser.error("provide --teacher together with at least one positive fraction")
     if args.grow and not args.resume:
         parser.error("--grow requires --resume")
     if not (0 <= args.blocks <= 64 and args.epochs > 0 and args.batch > 0):

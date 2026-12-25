@@ -105,6 +105,47 @@ class RecordTests(unittest.TestCase):
     HAS_ARRAYS and importlib.util.find_spec("torch"), "install neural extra"
 )
 class ModelTests(unittest.TestCase):
+    def test_distillation_preserves_validation_padding_and_side_to_move(self):
+        import torch
+        from training.fit import Net, Shards, distill, load_frozen
+
+        # One move and one shot by the same player in each partition.
+        def game(i):
+            return (
+                records.HEADER.pack(i, 15, 15 << 60, 0, 64, 1, 2, 0.0)
+                + records.ENTRY.pack(0, 8, 3)
+                + records.ENTRY.pack(1, 9, 1)
+                + records.HEADER.pack(i, 270, 15 << 60, 0, 8, 1, 1, 0.0)
+                + records.ENTRY.pack(64, 0, 2)
+            )
+
+        with tempfile.TemporaryDirectory(dir=".") as tmp:
+            data_file = Path(tmp) / "game.bin"
+            data_file.write_bytes(b"CPAZ01\0\0" + game(1) + game(20))
+            data = Shards([data_file], torch.device("cpu"), territory=True)
+            checkpoint = Path(tmp) / "teacher.pt"
+            model = Net(24, 1, context=True)
+            with torch.no_grad():
+                model.head.weight.zero_()
+                model.head.bias.zero_()
+            torch.save(model.state_dict(), checkpoint)
+            rng = torch.get_rng_state()
+            teacher = load_frozen(checkpoint)
+            self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+            self.assertFalse(teacher.training)
+            self.assertFalse(any(p.requires_grad for p in teacher.parameters()))
+            before = data.batch(data.valid, 0)
+            distill(data, teacher, 1, 0.5, 0.5)
+            torch.testing.assert_close(data.batch(data.valid, 0), before)
+            for transform in range(8):
+                _, _, pad, target, outcome, _ = data.batch(data.train, transform)
+                self.assertEqual(target[0, :2].tolist(), [0.625, 0.375])
+                self.assertEqual(target[1, 0].item(), 1.0)
+                self.assertTrue((target[pad] == 0).all())
+                self.assertEqual(outcome.tolist(), [0.75, 0.75])
+            with self.assertRaises(ValueError):
+                distill(data, teacher, 1, 0, 1.1)
+
     def test_growth_preserves_features_and_allows_new_gradients(self):
         import torch
         from training.fit import Net
