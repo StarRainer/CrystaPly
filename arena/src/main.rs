@@ -3,10 +3,11 @@
 mod process;
 mod report;
 
-use crystaply_amazons::{Board, Player, Square, Turn};
+use crystaply_amazons::{Board, Player, Turn};
 use crystaply_engine::Game;
 use process::{Bot, Fault};
 use std::env;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -65,35 +66,19 @@ fn parse() -> Result<Options, Box<dyn std::error::Error>> {
     Ok(opts)
 }
 
-fn decode(line: &str) -> Option<Turn> {
-    let mut words = line.split_whitespace();
-    let mut square = || Square::new(words.next()?.parse().ok()?, words.next()?.parse().ok()?);
-    let turn = Turn {
-        from: square()?,
-        to: square()?,
-        arrow: square()?,
-    };
-    words.next().is_none().then_some(turn)
-}
-
-fn encode(turn: Turn) -> String {
-    let (x, y) = turn.from.xy();
-    let (u, v) = turn.to.xy();
-    let (a, b) = turn.arrow.xy();
-    format!("{x} {y} {u} {v} {a} {b}")
-}
-
 fn request(history: &[Turn], short: bool) -> String {
     if short {
-        return format!("{}\n", encode(*history.last().unwrap()));
+        return format!(
+            "{}\n",
+            history.last().expect("continuation needs an opponent turn")
+        );
     }
     let mut input = format!("{}\n", history.len() / 2 + 1);
     if history.len().is_multiple_of(2) {
         input.push_str("-1 -1 -1 -1 -1 -1\n");
     }
-    for &turn in history {
-        input.push_str(&encode(turn));
-        input.push('\n');
+    for turn in history {
+        writeln!(input, "{turn}").unwrap();
     }
     input
 }
@@ -129,8 +114,8 @@ fn game(
         opts.seed,
         opts.timeout.as_millis()
     )?;
-    for &turn in &history {
-        writeln!(log, "opening\t{}", encode(turn))?;
+    for turn in &history {
+        writeln!(log, "opening\t{turn}")?;
     }
     let mut sessions = [opts.bots[0].start()?, opts.bots[1].start()?];
     let mut started = [false; 2];
@@ -150,13 +135,13 @@ fn game(
             Ok(reply) => reply,
             Err(fault) => return Ok((1 - id, Some(fault))),
         };
-        let Some(turn) = decode(&line) else {
+        let Ok(turn) = line.parse::<Turn>() else {
             return Ok((1 - id, Some(Fault::Protocol)));
         };
         let Some(next) = board.play(turn) else {
             return Ok((1 - id, Some(Fault::Illegal)));
         };
-        writeln!(log, "move\t{id}\t{}\t{}", elapsed.as_micros(), encode(turn))?;
+        writeln!(log, "move\t{id}\t{}\t{turn}", elapsed.as_micros())?;
         history.push(turn);
         board = next;
     }
@@ -203,16 +188,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     #[test]
-    fn request_framing_and_strict_parsing() {
+    fn full_history_and_continuation_requests() {
         assert_eq!(request(&[], false), "1\n-1 -1 -1 -1 -1 -1\n");
         let (board, h) = opening(17, 4, 2);
         let (again, same) = opening(17, 4, 2);
         assert_eq!((board, &h), (again, &same));
         assert_eq!(request(&h, false).lines().count(), 4);
-        assert_eq!(request(&h[..1], false), format!("1\n{}\n", encode(h[0])));
-        assert_eq!(decode(&request(&h, true)), Some(h[1]));
-        assert!(decode("1 2 3 4 5 8").is_none());
-        assert!(decode("1 2 3 4 5 6 7").is_none());
-        assert!(decode("0 0").is_none());
+        assert_eq!(request(&h[..1], false), format!("1\n{}\n", h[0]));
+        assert_eq!(request(&h, true), format!("{}\n", h[1]));
     }
 }
