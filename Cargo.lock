@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "crystaply-arena"
+version = "0.1.0"
+dependencies = [
+ "crystaply-amazons",
+ "crystaply-engine",
+]
+
+[[package]]
 name = "crystaply-botzone"
 version = "0.1.0"
 dependencies = [

@@ -36,6 +36,7 @@ printf '1\n-1 -1 -1 -1 -1 -1\n' | cargo run --quiet --locked -p crystaply-botzon
 | 路径 | 职责 |
 | --- | --- |
 | [engine](engine/) | 跨游戏共用的接口 |
+| [arena](docs/arena.md) | 本地换边对战、回放校验与统计 |
 | [games/amazons](games/amazons/) | 位棋盘、规则、走法生成和回归测试 |
 | [botzone](botzone/) | 本地简单交互适配器，每次处理一个请求 |
 | [training](training/) 和 [configs](configs/) | [Python 配置检查](docs/training.md) |

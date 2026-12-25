@@ -56,6 +56,12 @@ impl Default for Board {
     }
 }
 
+impl Board {
+    pub(crate) fn occupied(&self) -> u64 {
+        self.queens[0] | self.queens[1] | self.arrows
+    }
+}
+
 impl Game for Board {
     type Player = Player;
     type Action = Action;
@@ -65,7 +71,7 @@ impl Game for Board {
     }
 
     fn legal_actions(&self) -> impl Iterator<Item = Action> {
-        let occupied = self.queens[0] | self.queens[1] | self.arrows;
+        let occupied = self.occupied();
         let sources = self
             .shooter
             .map_or(self.queens[self.player as usize], Square::bit);

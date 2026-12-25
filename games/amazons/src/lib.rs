@@ -2,5 +2,7 @@
 
 mod board;
 mod movegen;
+mod turn;
 
+pub use self::turn::Turn;
 pub use board::{Action, Board, Player, Square};
