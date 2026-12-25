@@ -26,6 +26,17 @@ queens, white queens, and arrows. A square at `(x, y)` maps to bit `8 * y + x`.
 The two phases share the [same ray generator](../games/amazons/src/movegen.rs).
 A shot can land on the square the queen just vacated.
 
+## Static evaluation
+
+[Board::evaluate](../games/amazons/src/evaluation.rs) compares the sides at
+the start of a complete turn. It floods open squares from both sets of queens,
+once along sliding rays and once by adjacent steps. First arrivals count
+toward territory. Ties are neutral. The amount of shared space controls the
+contribution of immediate access and individual queen mobility. Once neither
+side can reach the other's space the estimate uses exclusive area alone.
+This is a heuristic. A narrow room may contain squares a queen cannot use
+in a single sequence. Always check for legal turns before using the score.
+
 ## Extending the workspace
 
 For a new game, add a package under `games/`, register it in the root workspace,
