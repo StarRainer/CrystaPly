@@ -8,6 +8,7 @@
 //!   complete turn and must pass control to the opponent.
 
 mod game;
+pub mod neural;
 mod policy;
 mod search;
 mod tree;
