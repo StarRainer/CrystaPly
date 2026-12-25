@@ -1,0 +1,295 @@
+"""Train a compact policy and value network on game-disjoint local records."""
+
+import argparse
+import json
+import math
+import random
+import struct
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .records import PAD, future_arrows, make_cache, symmetry_tables, territory_cache
+
+
+def conv(inputs, outputs):
+    return nn.Sequential(
+        nn.Conv2d(inputs, outputs, 3, padding=1, bias=False), nn.BatchNorm2d(outputs)
+    )
+
+
+class Net(nn.Module):
+    """Shared 8x8 trunk. Planes 0/1 are source/destination, 2 is arrow,
+    3..58 encode the direction and distance, 59 is the pooled value logit.
+    """
+
+    def __init__(self, width=16, blocks=2, inputs=8):
+        super().__init__()
+        if inputs not in (8, 16):
+            raise ValueError("Expected 8 or 16 feature planes")
+        self.stem = conv(inputs, width)
+        self.blocks = nn.ModuleList(
+            nn.Sequential(conv(width, width), nn.ReLU(), conv(width, width))
+            for _ in range(blocks)
+        )
+        self.head = nn.Conv2d(width, 60, 1)
+
+    def features(self, x):
+        x = F.relu(self.stem(x))
+        for block in self.blocks:
+            x = F.relu(x + block(x))
+        return x
+
+    def forward(self, x):
+        return self.head(self.features(x))
+
+
+@torch.no_grad()
+def export(model, path):
+    model.eval()
+    layers = [model.stem] + [layer for b in model.blocks for layer in (b[0], b[2])]
+    with path.with_suffix(".part").open("wb") as f:
+        magic = b"CPAZNET2" if model.stem[0].in_channels == 16 else b"CPAZNET1"
+        f.write(struct.pack("<8sII", magic, model.head.in_channels, len(model.blocks)))
+        for layer in [*layers, model.head]:
+            fused = (
+                nn.utils.fusion.fuse_conv_bn_eval(*layer)
+                if layer is not model.head
+                else layer
+            )
+            for tensor in (fused.weight.permute(2, 3, 1, 0), fused.bias):
+                f.write(tensor.contiguous().cpu().numpy().astype("<f4").tobytes())
+    path.with_suffix(".part").replace(path)
+
+
+class Shards:
+    def __init__(self, paths, device, *, arrows=False, territory=False):
+        files = [make_cache(p) for p in paths]
+        arrays = []
+        game_ids = set()
+        for f in files:
+            with np.load(f) as data:
+                current = set(np.unique(data["games"]))
+                if game_ids & current:
+                    raise ValueError("Overlapping game identifiers")
+                game_ids |= current
+                shard = {
+                    k: data[k] for k in ("planes", "ids", "weights", "outcome", "games")
+                }
+                if arrows:
+                    shard["future"] = future_arrows(
+                        shard["games"], shard["planes"], shard["outcome"]
+                    )
+                if territory:
+                    base = shard["planes"]
+                    shard["planes"] = np.concatenate(
+                        (base, territory_cache(f, base)), axis=1
+                    )
+                arrays.append(
+                    {k: torch.from_numpy(v).to(device) for k, v in shard.items()}
+                )
+        self.data = {k: torch.cat([x[k] for x in arrays]) for k in arrays[0]}
+        split = self.data.pop("games") % 20 == 0
+        self.train = torch.where(~split)[0]
+        self.valid = torch.where(split)[0]
+        if not len(self.valid) or not len(self.train):
+            raise ValueError("Need both training and held-out games")
+        inverse, actions = symmetry_tables()
+        self.inverse = torch.tensor(inverse, device=device)
+        self.actions = torch.tensor(actions, device=device)
+        self.device = device
+        print(
+            json.dumps(
+                dict(games=len(game_ids), train=len(self.train), valid=len(self.valid))
+            ),
+            flush=True,
+        )
+
+    def batch(self, rows, transform):
+        planes = self.data["planes"].index_select(0, rows)
+        x = ((planes.unsqueeze(1) >> self.inverse[transform, :, None]) & 1).float()
+        x = x.view(-1, 8, 8, planes.size(1)).permute(0, 3, 1, 2)
+        ids = self.data["ids"].index_select(0, rows).long()
+        target = self.data["weights"].index_select(0, rows).float()
+        result = self.data["outcome"].index_select(0, rows).float()
+        future = None
+        if "future" in self.data:
+            masks = self.data["future"].index_select(0, rows)
+            future = (
+                (masks.unsqueeze(1) >> self.inverse[transform, :, None]) & 1
+            ).float()
+        return x, self.actions[transform, ids], ids == PAD, target, result, future
+
+
+def losses(model, batch, mixed, auxiliary=None):
+    x, indices, pad, target, result, future = batch
+    with torch.autocast("cuda", enabled=mixed, dtype=torch.bfloat16):
+        hidden = model.features(x)
+        output = model.head(hidden)
+        if auxiliary is not None:
+            ownership = auxiliary(hidden).flatten(1)
+    flat = output.float().flatten(1)
+    value = flat[:, -64:].mean(1)
+    raw = F.pad(flat, (0, 1)).gather(1, indices.flatten(1)).view_as(indices)
+    logits = raw.sum(2).masked_fill(pad, -1e9)
+    policy = -(F.log_softmax(logits, 1) * target).sum(1)
+    value_loss = F.binary_cross_entropy_with_logits(value, result, reduction="none")
+    arrow_loss = None
+    if auxiliary is not None:
+        ours, known = future.unbind(2)
+        ce = F.binary_cross_entropy_with_logits(
+            ownership.float(), ours, reduction="none"
+        )
+        arrow_loss = (ce * known).sum(1) / known.sum(1).clamp_min(1)
+    return policy, value_loss, logits, value, target, result, arrow_loss
+
+
+@torch.no_grad()
+def validate(model, data, batch_size):
+    model.eval()
+    stats = torch.zeros(8, device=data.device)
+    for rows in data.valid.split(batch_size):
+        batch = data.batch(rows, 0)
+        pol, val, scores, v, target, result, _ = losses(model, batch, False)
+        correct = (scores.argmax(1) == target.argmax(1)).float()
+        mask = batch[0][:, 4, 0, 0]
+        stats += torch.stack(
+            [
+                pol.sum(),
+                val.sum(),
+                ((v >= 0) == (result > 0)).sum(),
+                (correct * (1 - mask)).sum(),
+                (correct * mask).sum(),
+                mask.sum(),
+                (~batch[2]).sum(1).float().log().sum(),
+                (v.sigmoid() - result).square().sum(),
+            ]
+        )
+    p, v, acc, move, shot, nshot, uniform, brier = (stats / len(data.valid)).tolist()
+    return dict(
+        policy_ce=p,
+        value_bce=v,
+        value_acc=acc,
+        move_top1=move / max(1 - nshot, 1e-9),
+        shot_top1=shot / max(nshot, 1e-9),
+        uniform_ce=uniform,
+        value_brier=brier,
+    )
+
+
+def train(args):
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        torch.cuda.set_per_process_memory_fraction(args.memory_fraction, device)
+    mixed = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    torch.set_num_threads(2)
+    data = Shards(
+        args.files, device, arrows=args.arrow_weight > 0, territory=args.territory
+    )
+    model = Net(args.width, args.blocks, 16 if args.territory else 8).to(
+        device=device, memory_format=torch.channels_last
+    )
+    if args.resume:
+        state = torch.load(args.resume, map_location=device, weights_only=True)
+        if args.territory and state["stem.0.weight"].size(1) == 8:
+            # Start with exactly the old function. Learn the extra feature weights.
+            state["stem.0.weight"] = F.pad(state["stem.0.weight"], (0, 0, 0, 0, 0, 8))
+        model.load_state_dict(state)
+    params = list(model.parameters())
+    auxiliary = None
+    if args.arrow_weight > 0:
+        # A training-only head. Checkpoints and inference stay compatible.
+        auxiliary = nn.Conv2d(args.width, 1, 1).to(device)
+        params.extend(auxiliary.parameters())
+    optim = torch.optim.AdamW(params, lr=args.lr, fused=device.type == "cuda")
+    steps = args.epochs * math.ceil(len(data.train) / args.batch)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(optim, args.lr, total_steps=steps)
+    args.output.mkdir(parents=True, exist_ok=False)
+    (args.output / "run.json").write_text(
+        json.dumps(
+            dict(
+                vars(args),
+                torch_version=torch.__version__,
+                bf16=mixed,
+                train=len(data.train),
+                valid=len(data.valid),
+            ),
+            default=str,
+            indent=2,
+        ),
+        encoding="utf8",
+    )
+    best = math.inf
+    for epoch in range(args.epochs):
+        start = time.perf_counter()
+        model.train()
+        order = data.train[torch.randperm(len(data.train), device=device)]
+        interval = time.perf_counter()
+        for step, rows in enumerate(order.split(args.batch), start=1):
+            optim.zero_grad(set_to_none=True)
+            batch = data.batch(rows, rng.randrange(8))
+            policy, value, *_, arrow = losses(model, batch, mixed, auxiliary)
+            loss = policy + args.value_weight * value
+            if arrow is not None:
+                loss = loss + args.arrow_weight * arrow
+            loss.mean().backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            optim.step()
+            schedule.step()
+            if args.duty_cycle < 1 and (
+                step % 32 == 0 or step * args.batch >= len(order)
+            ):
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                elapsed = time.perf_counter() - interval
+                time.sleep(elapsed * (1 / args.duty_cycle - 1))
+                interval = time.perf_counter()
+        stats = validate(model, data, args.batch)
+        score = stats["policy_ce"] + args.value_weight * stats["value_bce"]
+        if not math.isfinite(score):
+            raise ValueError("Non-finite validation loss")
+        if score < best:
+            best = score
+            torch.save(model.state_dict(), args.output / "best.pt")
+            export(model, args.output / "best.bin")
+        stats.update(epoch=epoch + 1, seconds=time.perf_counter() - start, best=best)
+        with (args.output / "metrics.jsonl").open("a", encoding="utf8") as log:
+            print(json.dumps(stats), file=log)
+        print(json.dumps(stats), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("files", type=Path, nargs="+")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--width", type=int, choices=(16, 24, 32), default=16)
+    parser.add_argument("--blocks", type=int, default=2)
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--batch", type=int, default=256)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--value-weight", type=float, default=1.0)
+    parser.add_argument("--arrow-weight", type=float, default=0.0)
+    parser.add_argument("--territory", action="store_true")
+    parser.add_argument("--memory-fraction", type=float, default=1.0)
+    parser.add_argument("--duty-cycle", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument(
+        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
+    )
+    args = parser.parse_args()
+    if not (0 <= args.blocks <= 64 and args.epochs > 0 and args.batch > 0):
+        parser.error("expected 0..64 blocks and positive epochs and batch size")
+    if not (args.lr > 0 and args.value_weight >= 0 and args.arrow_weight >= 0):
+        parser.error("expected a positive learning rate and nonnegative loss weights")
+    if not (0 < args.memory_fraction <= 1 and 0 < args.duty_cycle <= 1):
+        parser.error("expected memory fraction and duty cycle in (0,1]")
+    train(args)

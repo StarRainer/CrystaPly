@@ -99,3 +99,41 @@ class RecordTests(unittest.TestCase):
             path.write_bytes(raw[:-1])
             with self.assertRaises(ValueError):
                 list(records.records(path))
+
+
+@unittest.skipUnless(
+    HAS_ARRAYS and importlib.util.find_spec("torch"), "install neural extra"
+)
+class ModelTests(unittest.TestCase):
+    def test_optional_arrow_head_leaves_inference_unchanged(self):
+        import torch
+        from training.fit import Net, losses, export
+
+        model = Net(16, 1).eval()
+        auxiliary = torch.nn.Conv2d(16, 1, 1)
+        features = torch.zeros((2, 8, 8, 8))
+        future = torch.zeros((2, 64, 2))
+        future[1, 0, :] = 1
+        batch = (
+            features,
+            torch.zeros(2, 1, 3, dtype=torch.long),
+            torch.zeros(2, 1, dtype=torch.bool),
+            torch.ones(2, 1),
+            torch.zeros(2),
+            future,
+        )
+        with torch.no_grad():
+            baseline = losses(model, batch, False)
+            guarded = losses(model, batch, False, auxiliary)
+        self.assertIsNone(baseline[-1])
+        self.assertEqual(guarded[-1][0].item(), 0.0)
+        self.assertGreater(guarded[-1][1].item(), 0.0)
+        for before, after in zip(baseline[:-1], guarded[:-1], strict=True):
+            torch.testing.assert_close(before, after)
+        with tempfile.TemporaryDirectory(dir=".") as tmp:
+            file = Path(tmp) / "test.bin"
+            export(model, file)
+            self.assertEqual(file.read_bytes()[:8], b"CPAZNET1")
+            self.assertEqual(
+                file.stat().st_size, 16 + 4 * (73 * 16 + 2 * 145 * 16 + 17 * 60)
+            )
