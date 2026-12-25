@@ -6,9 +6,9 @@ use std::time::Duration;
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
-use selfplay::{choose, next};
+use selfplay::{Sampling, next};
 
-fn game(id: u64, visits: u32, eval: &Evaluator) -> Vec<u8> {
+fn game(id: u64, visits: u32, eval: &Evaluator, sampling: Sampling) -> Vec<u8> {
     let mut rng = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(31);
     let opening = (next(&mut rng) >> 61) as u16;
     let mut board = Board::default();
@@ -18,10 +18,11 @@ fn game(id: u64, visits: u32, eval: &Evaluator) -> Vec<u8> {
         let (played, target) = if board.ply() < opening {
             (board.sample(next(&mut rng)).unwrap(), Vec::new())
         } else {
+            let turn = usize::from(board.ply());
             let result = policy_search(
                 board.clone(),
                 Duration::MAX,
-                visits,
+                sampling.budget(turn, visits, &mut rng),
                 Puct::default(),
                 |b, a| eval.evaluate(b, a),
             )
@@ -36,7 +37,7 @@ fn game(id: u64, visits: u32, eval: &Evaluator) -> Vec<u8> {
             let played = if result.solved != 0 || result.proven_draw {
                 best
             } else {
-                choose(&target, &mut rng)
+                sampling.select(turn, &target, &mut rng)
             };
             (played, target)
         };
@@ -61,17 +62,17 @@ fn game(id: u64, visits: u32, eval: &Evaluator) -> Vec<u8> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL]";
+    let usage = "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] \
+                 [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]";
     let path = args.next().ok_or(usage)?;
     let start: u64 = args.next().ok_or(usage)?.parse()?;
     let games: usize = args.next().ok_or(usage)?.parse()?;
     let visits: u32 = args.next().ok_or(usage)?.parse()?;
     let workers: usize = args.next().ok_or(usage)?.parse()?;
-    let path_model = args.next();
+    let (path_model, sampling) = Sampling::parse(args, visits, usage)?;
     if games == 0
         || visits == 0
         || workers == 0
-        || args.next().is_some()
         || start
             .checked_add(games as u64)
             .is_none_or(|n| n > i64::MAX as u64)
@@ -83,7 +84,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => Evaluator::default(),
     };
     selfplay::generate(path, b"CPAX01\0\0", start, games, workers, |id| {
-        game(id, visits, &evaluator)
+        game(id, visits, &evaluator, sampling)
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ataxx_turns_have_one_decision_and_retain_the_full_target() {
+        let args = "net.bin --sharpen 1 4 --deepen 1 1 3"
+            .split_whitespace()
+            .map(str::to_owned);
+        let (path, schedule) = Sampling::parse(args, 2, "usage").unwrap();
+        assert_eq!(path.as_deref(), Some("net.bin"));
+        // ID zero starts with search on the first turn.
+        let data = game(0, 2, &Evaluator::default(), schedule);
+        let mut tail = &data[11..];
+        for ply in 0..u16::from_le_bytes([data[8], data[9]]) {
+            let len = u16::from_le_bytes([tail[2], tail[3]]) as usize;
+            let visits = tail[4..4 + 6 * len]
+                .chunks_exact(6)
+                .map(|entry| u32::from_le_bytes(entry[2..].try_into().unwrap()))
+                .sum::<u32>();
+            if ply == 0 {
+                assert_eq!((len, visits), (16, 6));
+            } else {
+                assert!((1..=2).contains(&visits));
+            }
+            tail = &tail[4 + 6 * len..];
+        }
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn reject_invalid_and_duplicate_schedules() {
+        for invalid in [
+            "--deepen 3 0 1",
+            "--deepen 1 1 4294967295",
+            "--sharpen 2 0",
+            "--sharpen 2 3 --sharpen 2 3",
+            "a.bin b.bin",
+        ] {
+            assert!(
+                Sampling::parse(invalid.split_whitespace().map(str::to_owned), 2, "usage").is_err()
+            );
+        }
+    }
 }

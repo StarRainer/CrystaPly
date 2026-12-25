@@ -111,6 +111,15 @@ selected action. The [reader](../training/ataxx.py) verifies the full
 action list, played moves and final result before caching the shard. Each
 target uses the player to move, with a draw worth 0.5.
 
+The [shared sampler](../training/selfplay.rs) accepts two optional switches.
+Count turns from zero, including the opening. Each Ataxx turn is one move.
+`--deepen BEFORE ONE_IN FACTOR` multiplies the search budget by `FACTOR`
+on one in `ONE_IN` decisions on average before turn `BEFORE`.
+`--sharpen AFTER ONE_IN` samples proportionally on one in `ONE_IN` decisions
+from turn `AFTER` onward and otherwise plays the most visited action.
+It keeps the full search target. Proven results still take priority.
+Omitting both switches preserves the default random sequence.
+
 Keep game IDs disjoint. IDs divisible by 20 are held out as full games.
 `--resume` initializes a fresh optimizer. The shared trainer supports
 augmentation, global context, [growth and distillation](training.md).

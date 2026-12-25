@@ -26,6 +26,70 @@ pub fn choose<A: Copy>(actions: &[(A, u32)], rng: &mut u64) -> A {
     unreachable!("expected a nonempty search distribution")
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Sampling {
+    // Before this turn, spend a multiple of the base budget on one in N decisions.
+    pub deepen: Option<(usize, u32, u32)>,
+    // From this turn onward, sample one in N actions and otherwise take the mode.
+    pub sharpen: Option<(usize, u32)>,
+}
+
+fn one_in(n: u32, rng: &mut u64) -> bool {
+    (u128::from(next(rng)) * u128::from(n)) >> 64 == 0
+}
+
+impl Sampling {
+    /// Parse a single optional model path and the shared scheduling switches.
+    pub fn parse(
+        mut args: impl Iterator<Item = String>,
+        visits: u32,
+        usage: &'static str,
+    ) -> Result<(Option<String>, Self), Box<dyn std::error::Error>> {
+        let mut model = None;
+        let mut sampling = Sampling::default();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--deepen" if sampling.deepen.is_none() => {
+                    let before = args.next().ok_or(usage)?.parse()?;
+                    let n = args.next().ok_or(usage)?.parse()?;
+                    let factor = args.next().ok_or(usage)?.parse()?;
+                    if n == 0 || factor == 0 || visits.checked_mul(factor).is_none() {
+                        return Err(usage.into());
+                    }
+                    sampling.deepen = Some((before, n, factor));
+                }
+                "--sharpen" if sampling.sharpen.is_none() => {
+                    let after = args.next().ok_or(usage)?.parse()?;
+                    let n = args.next().ok_or(usage)?.parse()?;
+                    if n == 0 {
+                        return Err(usage.into());
+                    }
+                    sampling.sharpen = Some((after, n));
+                }
+                _ if model.is_none() && !arg.starts_with("--") => model = Some(arg),
+                _ => return Err(usage.into()),
+            }
+        }
+        Ok((model, sampling))
+    }
+
+    pub fn budget(self, turn: usize, base: u32, rng: &mut u64) -> u32 {
+        match self.deepen {
+            Some((before, n, factor)) if turn < before && one_in(n, rng) => base * factor,
+            _ => base,
+        }
+    }
+
+    pub fn select<A: Copy>(self, turn: usize, actions: &[(A, u32)], rng: &mut u64) -> A {
+        match self.sharpen {
+            Some((after, n)) if turn >= after && !one_in(n, rng) => {
+                actions.iter().max_by_key(|entry| entry.1).unwrap().0
+            }
+            _ => choose(actions, rng),
+        }
+    }
+}
+
 /// Write each game contiguously. IDs are independent of worker scheduling.
 pub fn generate(
     path: String,
