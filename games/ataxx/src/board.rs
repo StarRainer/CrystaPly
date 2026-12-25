@@ -102,6 +102,23 @@ impl Board {
         (own, other, FULL ^ (own | other))
     }
 
+    /// Geometric reach does not include circular-move bans. Only the legal
+    /// action mask, computed from the complete history, authorizes a move.
+    pub(super) fn features(&self) -> [u64; 8] {
+        let (us, them, empty) = self.planes();
+        let jumps = |bits| squares(bits).fold(0, |union, s| union | FAR[s.index()]) & empty;
+        [
+            us,
+            them,
+            empty,
+            expand(us) & empty,
+            expand(them) & empty,
+            jumps(us),
+            jumps(them),
+            FULL,
+        ]
+    }
+
     /// Immediate change in stone difference for a generated action.
     pub fn material_gain(&self, action: Action) -> u32 {
         let flips = NEAR[action.target.index()] & self.pieces(self.to_move().opponent());

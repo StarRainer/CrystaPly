@@ -1,14 +1,12 @@
 //! Generate complete Ataxx games. The reader can reconstruct every legal
 //! mask, including circular-move bans, without trusting stored bitboards.
-use crystaply_ataxx::{Action, Board, Player, bootstrap};
+use crystaply_ataxx::{Board, Player, neural::Evaluator};
 use crystaply_engine::{Game, Puct, TreePosition, policy_search};
 use std::time::Duration;
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
 use selfplay::{choose, next};
-
-type Evaluator = dyn Fn(&Board, &mut [(Action, f32)]) -> f32 + Sync;
 
 fn game(id: u64, visits: u32, eval: &Evaluator) -> Vec<u8> {
     let mut rng = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(31);
@@ -20,8 +18,14 @@ fn game(id: u64, visits: u32, eval: &Evaluator) -> Vec<u8> {
         let (played, target) = if board.ply() < opening {
             (board.sample(next(&mut rng)).unwrap(), Vec::new())
         } else {
-            let result = policy_search(board.clone(), Duration::MAX, visits, Puct::default(), eval)
-                .expect("nonterminal board");
+            let result = policy_search(
+                board.clone(),
+                Duration::MAX,
+                visits,
+                Puct::default(),
+                |b, a| eval.evaluate(b, a),
+            )
+            .expect("nonterminal board");
             let best = result.path[0];
             let mut target = result.root.actions;
             if result.solved == 1 || result.proven_draw {
@@ -57,12 +61,13 @@ fn game(id: u64, visits: u32, eval: &Evaluator) -> Vec<u8> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS";
+    let usage = "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL]";
     let path = args.next().ok_or(usage)?;
     let start: u64 = args.next().ok_or(usage)?.parse()?;
     let games: usize = args.next().ok_or(usage)?.parse()?;
     let visits: u32 = args.next().ok_or(usage)?.parse()?;
     let workers: usize = args.next().ok_or(usage)?.parse()?;
+    let path_model = args.next();
     if games == 0
         || visits == 0
         || workers == 0
@@ -73,8 +78,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err(usage.into());
     }
+    let evaluator = match path_model {
+        Some(file) => Evaluator::load(&std::fs::read(file)?)?,
+        None => Evaluator::default(),
+    };
     selfplay::generate(path, b"CPAX01\0\0", start, games, workers, |id| {
-        game(id, visits, &bootstrap)
+        game(id, visits, &evaluator)
     })?;
     Ok(())
 }

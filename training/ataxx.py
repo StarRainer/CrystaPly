@@ -147,8 +147,8 @@ def records(path):
                     raise ValueError("Incomplete Ataxx policy")
                 entries = [read(ENTRY) for _ in range(count)]
                 ids, visits = zip(*entries, strict=True)
-                if set(ids) != moves.keys() or not sum(visits):
-                    raise ValueError("Invalid legal mask or empty Ataxx policy")
+                if set(ids) != moves.keys() or not visits[ids.index(played)]:
+                    raise ValueError("Invalid legal mask or unvisited Ataxx action")
                 training = True
                 yield game, planes, (2 - black if white else black) / 2, ids, visits
             elif training:

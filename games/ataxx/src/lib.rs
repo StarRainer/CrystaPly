@@ -6,6 +6,7 @@
 
 mod action;
 mod board;
+pub mod neural;
 
 pub use self::action::{Action, POLICY_SIZE, Square, Symmetry};
 pub use self::board::{Board, MAX_PLIES, Player};

@@ -39,7 +39,9 @@ class AtaxxTests(unittest.TestCase):
             duplicate = game(0)
             start = ax.GAME.size + ax.TURN.size
             duplicate[start : start + 2] = duplicate[start + 6 : start + 8]
-            for bad in [game(0, 0), game(0)[:-1], game(0) * 2, duplicate]:
+            unvisited = game(0)
+            ax.TURN.pack_into(unvisited, ax.GAME.size, 1, 16)
+            for bad in [game(0, 0), game(0)[:-1], game(0) * 2, duplicate, unvisited]:
                 path.write_bytes(magic + bad)
                 with self.assertRaises(ValueError):
                     list(ax.records(path))

@@ -282,7 +282,7 @@ def validate(model, data, batch_size):
         value_bce=v,
         value_acc=acc / fraction if fraction else None,
         move_top1=move / max(1 - nshot, 1e-9),
-        shot_top1=shot / max(nshot, 1e-9),
+        shot_top1=shot / max(nshot, 1e-9) if data.game == "amazons" else None,
         uniform_ce=uniform,
         value_brier=brier,
     )
