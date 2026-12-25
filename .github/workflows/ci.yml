@@ -65,3 +65,33 @@ jobs:
       - run: ruff check training .github/scripts
       - run: python -m unittest discover -s training
       - run: python -m training configs/amazons.toml
+
+  neural:
+    name: Neural pipeline (CPU)
+    runs-on: ubuntu-latest
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - name: Install CPU training dependencies
+        run: |
+          python -m pip install numpy==2.3.5
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0+cpu
+      - run: python -m unittest discover -s training
+      - name: Train on generated games and compare Rust with PyTorch
+        run: |
+          cargo build --release --locked -p crystaply-amazons --examples
+          examples=target/release/examples
+          "$examples/distill" target/demo.bin 0 40 128 2
+          python -m training.fit target/demo.bin --device cpu --output target/demo
+          python -m training.parity "$examples/infer" target/demo
+          "$examples/distill" target/selfplay.bin 40 20 8 2 target/demo/best.bin
+          python -m training.fit target/selfplay.bin --device cpu --resume target/demo/best.pt \
+            --territory --arrow-weight 1 --output target/extended
+          python -m training.parity "$examples/infer" target/extended
