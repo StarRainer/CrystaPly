@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from games.ataxx import verify as rules
+
 from . import ataxx
 from .fit import load_frozen
 from .records import ray_masks, reach, symmetry_tables, territory
@@ -53,12 +55,12 @@ def parse_prediction(line):
 def parse_ataxx(line):
     us, them, value, *pairs = line.split()
     us, them = int(us), int(them)
-    if not (0 < us <= ataxx.FULL and 0 < them <= ataxx.FULL) or us & them:
+    if not (0 < us <= rules.FULL and 0 < them <= rules.FULL) or us & them:
         raise ValueError("Invalid Ataxx occupancy")
-    planes = ataxx.features(us, them)
+    planes = rules.features(us, them)
     value = float(value)
     ids, logits = parse_actions(pairs, value)
-    expected = ataxx.legal(planes, None, False)
+    expected = rules.legal(planes, None, False)
     if len(ids) != len(expected) or set(ids) != expected.keys():
         raise ValueError("Expected every legal Ataxx action exactly once")
     return planes, value, (ids, logits)
