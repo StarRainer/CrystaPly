@@ -100,3 +100,33 @@ accepts optional nonnegative overrides in `CRYSTAPLY_PUCT_EXPLORATION`
 and `CRYSTAPLY_PUCT_FPU`. The former scales prior-guided exploration and the
 latter reduces the initial value assigned to an unvisited action. Keep
 competition settings and trained weights outside version control.
+
+## Botzone user storage
+
+With a version of `botzone-deploy` that supports `--data-version`, run the
+following from this repository. Use a fresh version name for each pair of
+files. Keep the output directory private.
+
+```sh
+python .agents/skills/botzone-deploy/scripts/deploy.py prepare --project . --game Amazons --name CrystaPly --data-version demo-01 --model checkpoints/demo/best.bin --runtime artifacts/demo/runtime.json --out submissions/demo-01 --smoke
+python .agents/skills/botzone-deploy/scripts/deploy.py verify submissions/demo-01
+```
+
+The local runtime JSON requires nonnegative finite values for both PUCT
+settings above and a positive integer for `CRYSTAPLY_TIME_MS`. Numeric
+strings are accepted. A local `CRYSTAPLY_NN_MODEL` path is ignored.
+The packager uses the exported model passed to `--model`.
+
+The generated source selects `data/amazons/demo-01/`. It loads `model.bin`
+and `search.cfg` from that directory and uses both network heads. This mode
+ignores local environment overrides and fails on missing or inconsistent
+files. The default build keeps the existing local behavior.
+
+The 24-byte configuration contains the four bytes `CPS1`, two little-endian
+f32 values (exploration, first-play reduction), a little-endian u64 budget in
+milliseconds, and a little-endian CRC-32 of the model followed by the preceding
+20 configuration bytes. This detects accidental corruption. Verify the SHA-256
+digests against the local manifest after downloading the uploaded files into
+a separate directory with `verify submissions/demo-01 --download-dir <directory>`.
+All Bots on the account can read and write its [user storage](https://www.botzone.org.cn/userfiles).
+Keep old directories for previous versions and never publish the local bundle.
