@@ -33,7 +33,10 @@ class PolicyTests(unittest.TestCase):
             self.assertFalse(metadata_errors(*args, BODY + "\n## Performance\nSee benchmark run 42."))
 
     def test_local_and_public_paths(self):
-        for path in (".env", "a/.env.dev", "target/app", "net.onnx", ".agents/skills/a", "a/b.pyc"):
+        for path in (
+            ".env", "a/.env.dev", "target/app", "net.onnx", ".agents/skills/a", "a/b.pyc",
+            "tmp/model.BIN", "search.cfg", "user/runtime.json", "submission.rs", "cache.npz",
+        ):
             self.assertTrue(local_file(path))
         for path in ("a/.env.example", "tests/test.py", "src/target.rs", ".github/workflows/ci.yml"):
             self.assertFalse(local_file(path))
@@ -48,3 +51,13 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("--no-merges", git.call_args_list[0].args)
         self.assertIn("--no-renames", git.call_args_list[1].args)
         self.assertIn("--diff-filter=ACMT", git.call_args_list[1].args)
+
+    @patch("check_pr.git")
+    def test_paths_from_earlier_commits_are_reported_once(self, git):
+        git.side_effect = ["", "model.bin\0README.md\0model.bin\0"]
+        errors = change_errors("a" * 40, "b" * 40)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("model.bin", errors[0])
+        self.assertEqual(git.call_args.args[0], "log")
+        self.assertIn("--diff-merges=first-parent", git.call_args.args)
+        self.assertIn("a" * 40 + ".." + "b" * 40, git.call_args.args)
