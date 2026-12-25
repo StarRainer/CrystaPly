@@ -1,16 +1,17 @@
 # Architecture
 
 CrystaPly separates game decisions from platform messages. The Cargo workspace
-has four packages and uses only the Rust standard library.
+has five packages and uses only the Rust standard library.
 
 | Package | Responsibility | Depends on |
 | --- | --- | --- |
 | [crystaply-engine](../engine/src/lib.rs) | Game interfaces, alpha-beta, UCT and PUCT | — |
 | [crystaply-amazons](../games/amazons/src/lib.rs) | Board, turns, evaluation and neural inference | engine |
-| [crystaply-botzone](../botzone/src/main.rs) | Player settings, history, per-turn clocks and process I/O | engine, amazons |
+| [crystaply-ataxx](../games/ataxx/src/lib.rs) | Ataxx rules, position history and policy indices | engine |
+| [crystaply-botzone](../botzone/src/protocol.rs) | Player settings, history, per-turn clocks and process I/O | engine, amazons, ataxx |
 | [crystaply-arena](arena.md) | Launch local players and validate paired games | engine, amazons |
 
-## Follow one turn
+## Follow one Amazons turn
 
 1. The [adapter](../botzone/src/main.rs) reads the full history at startup.
    A persistent process then accepts one opponent turn per request.
@@ -38,6 +39,11 @@ queens, white queens, and arrows. A square at `(x, y)` maps to bit `8 * y + x`.
 The two phases share the [same ray generator](../games/amazons/src/movegen.rs).
 A shot can land on the square the queen just vacated.
 
+In [Ataxx](ataxx.md), an action switches players immediately. Scoring depends
+on the position after the move. The game keeps pre-conversion snapshots
+to check repeated transitions. The shared tree accepts cloneable positions
+and borrows the root for each PUCT simulation.
+
 ## Static evaluation
 
 [Board::evaluate](../games/amazons/src/evaluation.rs) compares the sides at
@@ -52,20 +58,21 @@ in a single sequence. Always check for legal turns before using the score.
 ## Extending the workspace
 
 Start with a package under `games/` and register it in the root workspace.
-Choose the interfaces needed for the game. The search algorithms currently
-assume two opponents and a loss when the side to move has no legal option.
+Choose the interfaces needed for the game. All searches assume two opponents.
+Alpha-beta treats a position without a legal turn as a loss. For UCT and
+PUCT, implement `TreePosition::no_moves` if the game scores such a position.
 
 | Goal | Interface | Contract to test |
 | --- | --- | --- |
 | Validate actions | [`Game`](../engine/src/game.rs) | Illegal actions return `None`. Only the game decides when control changes. |
 | Use alpha-beta | [`Position`](../engine/src/search.rs) | Each generated turn switches players. Its fast transition agrees with checked play. |
-| Use UCT or PUCT | [`TreePosition`](../engine/src/tree.rs) extends `Game` | The value is for the player to move, including intermediate phases. A terminal loss scores −1. |
+| Use UCT or PUCT | [`TreePosition`](../engine/src/tree.rs) extends `Game` | The value is for the player to move, including intermediate phases. Terminal values and `no_moves` must agree on win, draw or loss. |
 
 Use the [Amazons board](../games/amazons/src/board.rs) and
 [opening tests](../games/amazons/tests/opening.rs) as examples. Keep game
 identifiers, coordinate formats and feature planes out of the engine.
-The current arena and Botzone binary both select Amazons explicitly.
-Adding another rules package alone leaves those binaries unchanged.
+The arena and default Botzone binary select Amazons. The Ataxx binary
+uses the same [protocol](../botzone/src/protocol.rs) with its own move parser.
 
 ## Search
 
@@ -97,7 +104,8 @@ The [PUCT search](../engine/src/policy.rs) accepts a function that scores legal
 actions and estimates the position for the player to move. Each node stores
 its own player's value. Selection and backup convert child values to the
 parent's perspective. One proven winning action solves a node as a win. A
-loss requires every legal action to lose. At the time limit, a proven win
+loss requires every legal action to lose. A draw requires every action to be
+resolved and the best one to draw. At the time limit, a proven win
 takes priority over a more frequently visited, unresolved action.
 
 The [Amazons model](../games/amazons/src/neural.rs) handles spatial features,

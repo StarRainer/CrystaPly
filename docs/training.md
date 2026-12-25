@@ -15,6 +15,10 @@ Invalid configuration produces a diagnostic and a nonzero exit code.
 dimensions, and ordered decision phases. These describe the Rust ruleset.
 Changing the metadata alone cannot change the board or the legal moves.
 
+Use `python -m training configs/ataxx.toml` for Ataxx metadata. The
+[Ataxx policy layout](ataxx.md) has one decision per turn. The training
+and model export commands below currently target Amazons.
+
 ## Build a small training run
 
 Use an isolated Python environment. Install the optional dependencies with

@@ -2,11 +2,11 @@
 
 [简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
-CrystaPly is a Rust engine for turn-based board games. Its first playable
-game is [8×8 Amazons on Botzone](https://wiki.botzone.org.cn/index.php?title=Amazons).
-Games supply the rules and evaluation. The engine supplies alpha-beta,
-UCT and policy-guided search. The default player uses alpha-beta and a
-territory heuristic. Neural play is optional.
+CrystaPly is a Rust engine for turn-based board games. It supports
+[8×8 Amazons](https://wiki.botzone.org.cn/index.php?title=Amazons) and
+[7×7 Ataxx](docs/ataxx.md) on Botzone. Both use the same tree search and
+Simple I/O loop. Amazons defaults to alpha-beta with a territory heuristic
+and can load a trained network. Ataxx uses PUCT with a material evaluator.
 
 ## Play the first turn
 
@@ -31,6 +31,17 @@ has not played yet. A reply such as `2 0 0 0 1 0` moves a queen from (2, 0)
 to (0, 0) and shoots an arrow to (1, 0). The chosen move can vary.
 The default process prints one reply and exits.
 
+## Play Ataxx
+
+Ataxx takes four coordinates per move. Run Black's first turn in PowerShell.
+
+```powershell
+@('1', '-1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone --bin crystaply-ataxx-bot
+```
+
+See the [Ataxx guide](docs/ataxx.md) for Bash, the repetition rule and
+the policy layout. The default binary still plays Amazons.
+
 ## Next steps
 
 - [Play a local match and check the replay](docs/arena.md). Try a pair of games with colors swapped.
@@ -38,7 +49,8 @@ The default process prints one reply and exits.
 - [Train a small network](docs/training.md) or [implement another game](docs/architecture.md#extending-the-workspace).
 
 To check the Rust code, run `cargo test --workspace --locked`. The tests
-cover all 1,232 legal opening turns and 1,331,198 two-turn sequences.
+cover 1,232 opening turns and 1,331,198 two-turn sequences in Amazons,
+and 155,888 four-ply sequences in Ataxx.
 With Python 3.11 or later, `python -m training configs/amazons.toml`
 validates the game metadata using only the standard library.
 
@@ -48,6 +60,7 @@ validates the game metadata using only the standard library.
 | --- | --- |
 | [engine](engine/) | Shared game interfaces and search algorithms |
 | [games/amazons](games/amazons/) | Bitboards, rules, move generation, and regression tests |
+| [games/ataxx](games/ataxx/) | Ataxx rules, repetition history, policy encoding and symmetries |
 | [botzone](botzone/) | Simple I/O adapter for single requests and persistent play |
 | [arena](docs/arena.md) | Paired local matches and replay validation |
 | [training](training/) and [configs](configs/) | [Configuration checks, training and export](docs/training.md) |
