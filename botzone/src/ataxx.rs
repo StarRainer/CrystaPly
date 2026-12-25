@@ -2,8 +2,8 @@
 
 mod protocol;
 
-use crystaply_ataxx::{Board, Square};
-use crystaply_engine::{Puct, TreePosition, policy_search};
+use crystaply_ataxx::{Board, Square, bootstrap};
+use crystaply_engine::{Puct, policy_search};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -23,21 +23,8 @@ fn apply_line(board: Board, line: &str, first: bool) -> Result<Board, &'static s
 }
 
 fn choose(board: Board, budget: Duration) -> Result<String, &'static str> {
-    let result = policy_search(
-        board.clone(),
-        budget,
-        u32::MAX,
-        Puct::default(),
-        |pos, actions| {
-            // Use a positive weight even for quiet jumps. A learned evaluator
-            // can replace this callback without changing the action space.
-            for (action, logit) in actions {
-                *logit = (pos.material_gain(*action) as f32).ln_1p();
-            }
-            pos.value()
-        },
-    )
-    .ok_or("no legal Ataxx move")?;
+    let result = policy_search(board.clone(), budget, u32::MAX, Puct::default(), bootstrap)
+        .ok_or("no legal Ataxx move")?;
     let (from, to) = board
         .coordinates(result.path[0])
         .ok_or("invalid search result")?;

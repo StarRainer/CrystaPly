@@ -9,3 +9,12 @@ mod board;
 
 pub use self::action::{Action, POLICY_SIZE, Square, Symmetry};
 pub use self::board::{Board, MAX_PLIES, Player};
+
+/// Initial search prior and value before a neural model is available.
+pub fn bootstrap(board: &Board, actions: &mut [(Action, f32)]) -> f32 {
+    use crystaply_engine::TreePosition;
+    for (action, logit) in actions {
+        *logit = (board.material_gain(*action) as f32).ln_1p();
+    }
+    board.value()
+}

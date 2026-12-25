@@ -1,0 +1,93 @@
+"""Small, reproducible checks for the Ataxx self-play and training contract."""
+
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
+if HAS_ARRAYS:
+    from training import ataxx as ax
+
+
+def game(number, result=2):
+    # Four jumps bring both white stones next to black's winning clone.
+    moves = [(0, 2), (42, 30), (2, 4), (30, 18), (None, 12)]
+    data = bytearray(ax.GAME.pack(number, len(moves), result))
+    us, them = 1 | (1 << 48), (1 << 6) | (1 << 42)
+    for src, dst in moves:
+        actions = ax.legal(ax.features(us, them), None, False)
+        played = ax.index(src, dst)
+        data.extend(ax.TURN.pack(played, len(actions)))
+        for index in actions:
+            data.extend(ax.ENTRY.pack(index, int(index == played)))
+        us, them = them, us | (1 << dst)
+        if src is not None:
+            them ^= 1 << src
+    return data
+
+
+@unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
+class AtaxxTests(unittest.TestCase):
+    def test_replay_checks_labels_masks_and_whole_games(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "games.bin"
+            magic = b"CPAX01\0\0"
+            path.write_bytes(magic + game(0))
+            rows = list(ax.records(path))
+            self.assertEqual([r[2] for r in rows], [1, 0, 1, 0, 1])
+            duplicate = game(0)
+            start = ax.GAME.size + ax.TURN.size
+            duplicate[start : start + 2] = duplicate[start + 6 : start + 8]
+            for bad in [game(0, 0), game(0)[:-1], game(0) * 2, duplicate]:
+                path.write_bytes(magic + bad)
+                with self.assertRaises(ValueError):
+                    list(ax.records(path))
+
+    def test_symmetries_map_jump_origins_and_destinations(self):
+        inverse, mapping = ax.symmetry_tables()
+        for rotation, row in enumerate(inverse):
+            mapped = row.argsort().tolist()
+            self.assertEqual(mapping[rotation, ax.PAD, 0], 18 * 49)
+            self.assertEqual(mapping[rotation, :49, 0].tolist(), mapped)
+            for src, jumps in enumerate(ax.JUMPS):
+                for dst, index in jumps.items():
+                    self.assertEqual(
+                        mapping[rotation, index, 0], ax.index(mapped[src], mapped[dst])
+                    )
+
+    def test_repeated_pre_conversion_transition_is_masked(self):
+        us, them = 1 | (1 << 48), (1 << 6) | (1 << 42)
+        planes = ax.features(us, them)
+        banned = {(us ^ 5, them)}
+        legal = ax.legal(planes, banned, False)
+        self.assertNotIn(ax.index(0, 2), legal)
+        self.assertIn(ax.index(0, 14), legal)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "requires torch")
+    def test_training_uses_one_logit_per_move_and_game_disjoint_splits(self):
+        import torch
+        from training.fit import Net, Shards, distill, export, load_frozen, policy_value
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "games.bin"
+            path.write_bytes(b"CPAX01\0\0" + game(0) + game(1))
+            data = Shards([path], torch.device("cpu"), game="ataxx")
+            self.assertEqual(data.valid.tolist(), list(range(5)))
+            self.assertEqual(data.train.tolist(), list(range(5, 10)))
+            x, ids, pad, target, *_ = data.batch(data.train, 3)
+            self.assertEqual(x.shape, (5, 8, 7, 7))
+            self.assertEqual(target.sum(1).tolist(), [1] * 5)
+            model = Net(game="ataxx", context=True).eval()
+            output = model(x)
+            logits, value = policy_value(output, ids, pad)
+            self.assertEqual(output.shape, (5, 18, 7, 7))
+            self.assertTrue((logits[pad] < -1e6).all())
+            torch.testing.assert_close(value, output[:, 17].mean((1, 2)))
+            torch.save(model.state_dict(), path.with_suffix(".pt"))
+            teacher = load_frozen(path.with_suffix(".pt"))
+            export(teacher, path.with_suffix(".weights"))
+            self.assertEqual(path.with_suffix(".weights").read_bytes()[:8], b"CPAXNET2")
+            distill(data, teacher, 2, 0.5, 0.5)
+            with self.assertRaises(ValueError):
+                distill(data, Net(), 2, 0.5, 0.5)

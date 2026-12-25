@@ -4,33 +4,11 @@ use crystaply_amazons::{
     neural::{Predictor, load_model},
 };
 use crystaply_engine::{Game, Puct, TreePosition, Uct, Visits, policy_search, tree_policy};
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    mpsc,
-};
 use std::time::Duration;
 
-fn next(state: &mut u64) -> u64 {
-    *state = state
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    *state
-}
-
-// Sample directly from the recorded search distribution.
-fn choose(actions: &[(Action, u32)], rng: &mut u64) -> Action {
-    let total: u64 = actions.iter().map(|(_, n)| u64::from(*n)).sum();
-    let mut sample = ((u128::from(next(rng)) * u128::from(total)) >> 64) as u64;
-    for &(action, count) in actions {
-        if sample < u64::from(count) {
-            return action;
-        }
-        sample -= u64::from(count);
-    }
-    unreachable!("expected a nonempty search distribution")
-}
+#[path = "../../../training/selfplay.rs"]
+mod selfplay;
+use selfplay::{choose, next};
 
 fn encode(bytes: &mut Vec<u8>, board: Board, id: u64, target: &Visits<Action>) -> usize {
     let (a, b, obstacles, shooter) = board.planes();
@@ -183,47 +161,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if games == 0 || visits == 0 || workers == 0 || start.checked_add(games as u64).is_none() {
         return Err(usage.into());
     }
-    let mut out = BufWriter::new(File::create_new(path)?);
-    out.write_all(b"CPAZ01\0\0")?;
-    let counter = AtomicUsize::new(0);
-    let began = std::time::Instant::now();
-    std::thread::scope(|scope| -> std::io::Result<()> {
-        let (tx, rx) = mpsc::sync_channel(workers);
-        for _ in 0..workers.min(games) {
-            let tx = tx.clone();
-            let counter = &counter;
-            let teacher = teacher.as_ref();
-            scope.spawn(move || {
-                loop {
-                    let i = counter.fetch_add(1, Ordering::Relaxed);
-                    if i >= games {
-                        break;
-                    }
-                    if tx
-                        .send(game(start + i as u64, visits, teacher, sampling))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        for (i, game) in rx.iter().enumerate() {
-            out.write_all(&game)?;
-            if (i + 1) % 100 == 0 || i + 1 == games {
-                out.flush()?;
-                eprintln!(
-                    "{}/{} games in {:.1}s",
-                    i + 1,
-                    games,
-                    began.elapsed().as_secs_f32()
-                );
-            }
-        }
-        Ok(())
+    selfplay::generate(path, b"CPAZ01\0\0", start, games, workers, |id| {
+        game(id, visits, teacher.as_ref(), sampling)
     })?;
-    out.flush()?;
     Ok(())
 }
 
