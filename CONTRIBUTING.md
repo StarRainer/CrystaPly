@@ -6,12 +6,16 @@ tested. Small fixes can go straight to a pull request.
 
 ## Local checks
 
-Run the same checks as [CI](.github/workflows/ci.yml) from the repository root.
+Run these checks from the repository root. The [CI workflow](.github/workflows/ci.yml)
+uses Ruff 0.14.14 and also compiles a single-file Botzone submission on Linux.
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo build --release --workspace --locked
+ruff check training .github/scripts
+python -m unittest discover -s .github/scripts
 python -m unittest discover -s training
 python -m training configs/amazons.toml
 ```
@@ -22,7 +26,10 @@ games from fixed-count searches.
 
 ## Pull requests
 
+- Use a branch like `feat/match-runner` and English titles and commit subjects
+  like `feat(arena): add a match runner`. See the [accepted types](AGENTS.md#branches-and-review).
+- Fill in Summary, Changes and Testing in the [template](.github/pull_request_template.md).
+  Add Performance for `perf` and `experiment` PRs. Issue links are optional.
 - Keep board rules under `games/` and platform protocols under `botzone/`.
-- Include the relevant checks and their results in the description.
 - Update both README files when changing the quick start.
 - Leave credentials, generated submissions, and large training files out of Git.
