@@ -1,5 +1,6 @@
+use crate::Turn;
 use crate::movegen::{squares, targets};
-use crystaply_engine::Game;
+use crystaply_engine::{Game, Position};
 
 /// A zero-based square with (0, 0) at the top left.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,6 +112,30 @@ impl Game for Board {
             }
         }
         Some(next)
+    }
+}
+
+impl Position for Board {
+    type Turn = Turn;
+
+    fn moves(&self) -> impl Iterator<Item = Turn> + '_ {
+        self.turns()
+    }
+
+    fn play_generated(&self, turn: Turn) -> Self {
+        let mut next = *self;
+        next.queens[self.player as usize] ^= turn.from.bit() | turn.to.bit();
+        next.arrows |= turn.arrow.bit();
+        next.player = match self.player {
+            Player::Black => Player::White,
+            Player::White => Player::Black,
+        };
+        debug_assert_eq!(self.play(turn), Some(next));
+        next
+    }
+
+    fn static_score(&self) -> i32 {
+        self.evaluate().expect("complete turn required")
     }
 }
 

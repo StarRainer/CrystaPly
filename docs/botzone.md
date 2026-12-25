@@ -28,6 +28,8 @@ origin, destination, and arrow target. Invalid history returns an error.
 
 ## Scope
 
-The first legal turn is selected for local integration checks. The binary
-expects EOF and cannot run in persistent mode. Search, JSON I/O, and
-packaging for online submission are future work.
+The binary expects EOF. It checks terminal positions before static evaluation
+and uses iterative deepening with a default budget of 900 milliseconds.
+Set `CRYSTAPLY_TIME_MS=0` for the deterministic first legal turn. The CI
+workflow also runs full paired games between a packed binary and the release
+adapter with a short nonzero budget. No upload or account access is involved.
