@@ -45,5 +45,15 @@ format and a training configuration when needed. Keep game identifiers out of
 the shared engine.
 
 The arena keeps process handling separate from Amazons turn encoding.
-The current adapter uses a deterministic
-first legal move to make protocol tests reproducible.
+
+## Search
+
+The [search interface](../engine/src/search.rs) works on complete turns.
+Each edge must pass control to the opponent, so negamax changes perspective
+once per turn. A game supplies a legal turn iterator, a fast transition for
+generated turns and a static score. User input always goes through validation.
+
+Iterative deepening reuses the previous choice first. Alpha-beta bounds skip
+irrelevant branches. Time, node count and depth can limit the search.
+An interrupted iteration never replaces a completed result. A terminal
+position has no move, even when the depth limit is zero.

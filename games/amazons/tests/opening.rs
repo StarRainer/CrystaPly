@@ -1,5 +1,5 @@
 use crystaply_amazons::{Action, Board, Player, Square};
-use crystaply_engine::Game;
+use crystaply_engine::{Game, Position};
 
 #[test]
 fn opening_has_60_queen_moves_and_1232_complete_turns() {
@@ -22,6 +22,7 @@ fn opening_has_60_queen_moves_and_1232_complete_turns() {
     assert_eq!(board.turns().count(), turns);
     for turn in board.turns() {
         assert_eq!(board.play(turn).unwrap().to_move(), Player::White);
+        assert_eq!(board.play(turn), Some(board.play_generated(turn)));
     }
     assert_eq!(
         board

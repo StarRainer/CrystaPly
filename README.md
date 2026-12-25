@@ -5,9 +5,9 @@
 CrystaPly is a Rust board game engine designed to share search and evaluation
 across games. Its first ruleset is [8×8 Amazons on Botzone](https://wiki.botzone.org.cn/index.php?title=Amazons).
 
-The current build generates legal moves, replays game histories, and returns the
-first legal turn for protocol testing. Search, inference, and model training are
-planned. The local checks require neither a GPU nor a Botzone account.
+The current build replays game histories and searches legal turns using
+iterative deepening and a territory evaluation. Inference and model training
+are planned. Local checks require neither a GPU nor a Botzone account.
 
 ## Quick start
 
@@ -34,8 +34,9 @@ In PowerShell, use
 @('1', '-1 -1 -1 -1 -1 -1') | cargo run --quiet --locked -p crystaply-botzone
 ```
 
-The response `2 0 0 0 1 0` moves the queen from (2, 0) to (0, 0) and shoots
-an arrow to (1, 0).
+For example, `2 0 0 0 1 0` moves the queen from (2, 0) to (0, 0) and shoots
+an arrow to (1, 0). The actual move depends on the search. Use a release
+build for matches. Set `CRYSTAPLY_TIME_MS` to change the per-turn budget.
 
 ## Repository
 

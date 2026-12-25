@@ -39,9 +39,14 @@ jobs:
           # rustc runs in a temporary directory outside the workspace.
           toolchain=$(rustup show active-toolchain)
           export RUSTUP_TOOLCHAIN="${toolchain%% *}"
-          python3 "$packager" prepare --project . --game Amazons --name CrystaPly \
+          # A zero budget checks the deterministic legal fallback.
+          CRYSTAPLY_TIME_MS=0 python3 "$packager" prepare --project . --game Amazons --name CrystaPly \
             --out target/submission --smoke
           python3 "$packager" verify target/submission
+          rustc -O target/submission/submission.rs -o target/player
+          CRYSTAPLY_TIME_MS=20 target/release/crystaply-arena \
+            target/player target/release/crystaply-botzone target/smoke --plies 0
+          target/release/crystaply-arena --report target/smoke | grep -F 'faults_A=0 faults_B=0'
 
   python:
     name: Python checks
