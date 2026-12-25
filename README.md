@@ -47,7 +47,7 @@ the default alpha-beta player. See [local comparisons](docs/arena.md).
 | --- | --- |
 | [engine](engine/) | Shared game interface |
 | [games/amazons](games/amazons/) | Bitboards, rules, move generation, and regression tests |
-| [botzone](botzone/) | Local single-request Simple I/O adapter |
+| [botzone](botzone/) | Simple I/O adapter for single requests and persistent play |
 | [arena](docs/arena.md) | Paired local matches and replay validation |
 | [training](training/) and [configs](configs/) | [Configuration checks, training and export](docs/training.md) |
 
