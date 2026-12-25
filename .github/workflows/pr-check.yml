@@ -2,7 +2,7 @@ name: PR checks
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened, ready_for_review]
+    types: [opened, edited, synchronize, reopened, ready_for_review, closed]
 
 permissions:
   contents: read
@@ -14,6 +14,7 @@ concurrency:
 jobs:
   policy:
     name: PR policy
+    if: github.event.action != 'closed' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -23,5 +24,10 @@ jobs:
           persist-credentials: false
       - name: Test the policy
         run: python3 -m unittest discover -s .github/scripts
+      - name: Check merge settings and verify cleanup after merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/check_merge_policy.py
       - name: Check branch, title, description, commits and files
+        if: github.event.action != 'closed'
         run: python3 .github/scripts/check_pr.py

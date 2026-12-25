@@ -53,6 +53,10 @@ games from fixed-count searches.
   separately. A filename check cannot detect secrets embedded in source.
 - Fill in Summary, Changes and Testing in the [template](.github/pull_request_template.md).
   Add Performance for `perf` and `experiment` PRs. Issue links are optional.
+- GitHub squash-merges PRs and deletes their source branches automatically.
+  A squash creates a new commit, so `git branch --merged main` can miss
+  the original branch. Use `git fetch --prune origin` to refresh local
+  remote-tracking references. Local branches remain available.
 - Keep board rules under `games/` and platform protocols under `botzone/`.
 - Update both README files when changing the quick start.
 - Leave credentials, generated submissions, and large training files out of Git.
@@ -69,6 +73,19 @@ description when opening or editing a PR.
 | Rust (ubuntu-latest) | Formatting, Clippy, all targets, doctests, release build, Rustdoc links, single-file compilation and paired games in both process modes |
 | Rust (windows-latest) | Formatting, Clippy, all targets, doctests, release build and both standalone players in both modes |
 | Python checks | Lint, metadata without extra packages, CPU training tests, Rust/PyTorch parity and packaging with generated weights |
-| PR policy | Branch, commits, filenames, title and description |
+| PR policy | Branch, commits, filenames, title, description, squash-only merges and automatic branch deletion settings |
 
 The workflows use generated samples. They require no Botzone account or GPU.
+
+### After a merge
+
+The read-only [merge check](.github/scripts/check_merge_policy.py) runs again
+after a merge. It checks for a single parent and gives GitHub a minute to
+delete the source branch in this repository. A changed tip produces a warning.
+Fork branches are outside this cleanup. A failure after merging calls for
+review and leaves the merge intact.
+
+If a branch remains, check protection rules and open PRs first. Intermediate
+branches included through another PR need separate review. Before removing
+one, verify that its tip is contained in the merged PR's original head and
+that the squash included the intended changes. Preserve any newer work.
