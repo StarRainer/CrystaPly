@@ -1,0 +1,11 @@
+//! Botzone Ataxx on a 7×7 board. Each action is a complete turn.
+//!
+//! A clone identifies only the destination. A jump also identifies the
+//! source because that square becomes empty. Use [Board::play] to validate
+//! both coordinates from a replay, including a noncanonical clone source.
+
+mod action;
+mod board;
+
+pub use self::action::{Action, POLICY_SIZE, Square, Symmetry};
+pub use self::board::{Board, MAX_PLIES, Player};

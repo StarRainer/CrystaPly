@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "crystaply-ataxx"
+version = "0.1.0"
+dependencies = [
+ "crystaply-engine",
+]
+
+[[package]]
 name = "crystaply-botzone"
 version = "0.1.0"
 dependencies = [
