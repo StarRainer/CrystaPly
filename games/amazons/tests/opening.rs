@@ -1,5 +1,5 @@
 use crystaply_amazons::{Action, Board, Player, Square};
-use crystaply_engine::{Game, Position};
+use crystaply_engine::{Game, Position, TreePosition};
 
 #[test]
 fn opening_has_60_queen_moves_and_1232_complete_turns() {
@@ -23,6 +23,7 @@ fn opening_has_60_queen_moves_and_1232_complete_turns() {
     for turn in board.turns() {
         assert_eq!(board.play(turn).unwrap().to_move(), Player::White);
         assert_eq!(board.play(turn), Some(board.play_generated(turn)));
+        assert!(board.legal(turn));
     }
     assert_eq!(
         board
@@ -48,6 +49,27 @@ fn second_turn_matches_the_reference_move_count() {
         }
     }
     assert_eq!(sequences, 1_331_198);
+}
+
+#[test]
+fn sampled_ranks_match_every_legal_action_throughout_a_game() {
+    let mut board = Board::default();
+    for ply in 0..=112 {
+        let moves: Vec<_> = board.legal_actions().collect();
+        if moves.is_empty() {
+            assert_eq!(board.sample(0), None);
+            return;
+        }
+        for (i, &action) in moves.iter().enumerate() {
+            let midpoint = (((2 * i + 1) as u128) << 63) / moves.len() as u128;
+            assert_eq!(board.sample(midpoint as u64), Some(action));
+        }
+        assert_eq!(board.sample(u64::MAX), moves.last().copied());
+        let action = moves[(ply * 439 + 13) % moves.len()];
+        assert_eq!(board.after(action), Some(board.advance(action)));
+        board = board.advance(action);
+    }
+    panic!("arrows must eventually fill every available square");
 }
 
 #[test]

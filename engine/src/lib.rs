@@ -2,6 +2,8 @@
 
 mod game;
 mod search;
+mod tree;
+pub use self::tree::{TreePosition, Uct, tree_search};
 
 pub use self::search::{Choice, Limits, Position, WIN, search};
 pub use game::Game;

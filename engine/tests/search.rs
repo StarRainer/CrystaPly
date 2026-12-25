@@ -2,7 +2,7 @@ use crystaply_engine::{Limits, Position, WIN, search};
 use std::time::Duration;
 
 // Remove one or two stones. No legal move loses.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 struct Take(u8);
 
 impl Position for Take {
@@ -63,4 +63,58 @@ fn interruption_preserves_complete_iterations() {
     .unwrap();
     assert_eq!((fallback.depth, fallback.score), (0, None));
     assert!(Take(10).moves().any(|t| t == fallback.best));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Graph(u8);
+
+// Every state collides deliberately. An index hit is never enough to reuse
+// either the score or the move.
+impl std::hash::Hash for Graph {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u8(0);
+    }
+}
+
+impl Position for Graph {
+    type Turn = u8;
+    fn moves(&self) -> impl Iterator<Item = u8> + '_ {
+        1..=self.0.min(3)
+    }
+    fn play_generated(&self, m: u8) -> Self {
+        Self(self.0 - m)
+    }
+    fn static_score(&self) -> i32 {
+        i32::from(self.0) * 19 % 17 - 8
+    }
+    fn priority(&self, t: u8) -> i32 {
+        i32::from(t)
+    }
+}
+
+fn oracle(board: Graph, depth: u8) -> i32 {
+    if board.0 == 0 {
+        return -WIN;
+    }
+    if depth == 0 {
+        return board.static_score();
+    }
+    board
+        .moves()
+        .map(|m| -oracle(board.play_generated(m), depth - 1))
+        .max()
+        .unwrap()
+}
+
+#[test]
+fn window_search_matches_exhaustive_values_even_with_collisions() {
+    for n in 1..=13 {
+        for depth in 1..=6 {
+            let board = Graph(n);
+            let result = search(&board, Limits { depth, ..FULL }).unwrap();
+            let score = oracle(board, depth);
+            assert_eq!(result.score, Some(score));
+            assert_eq!(-oracle(board.play_generated(result.best), depth - 1), score);
+        }
+    }
 }

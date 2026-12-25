@@ -57,3 +57,17 @@ Iterative deepening reuses the previous choice first. Alpha-beta bounds skip
 irrelevant branches. Time, node count and depth can limit the search.
 An interrupted iteration never replaces a completed result. A terminal
 position has no move, even when the depth limit is zero.
+
+The default alpha-beta search caches positions in a fixed-size table, comparing
+the complete board before using any cached result. Entries record an exact
+value, lower bound or upper bound. A cutoff move at the same depth is tried
+only after a legality check. Principal variation search probes alternative
+moves with a narrow window and re-searches a possible improvement. The move
+ordering heuristic leaves every legal turn available.
+
+The optional [UCT search](../engine/src/tree.rs) branches on individual
+actions. Each edge records rewards from the choosing player's perspective.
+Backpropagation changes the sign only when control changes. Simulation
+combines a cached position estimate with short random continuations.
+In Amazons, a bitboard rank selects a random action without allocating the
+whole list. The bot follows the most visited path until both phases finish.

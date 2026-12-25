@@ -33,3 +33,9 @@ and uses iterative deepening with a default budget of 900 milliseconds.
 Set `CRYSTAPLY_TIME_MS=0` for the deterministic first legal turn. The CI
 workflow also runs full paired games between a packed binary and the release
 adapter with a short nonzero budget. No upload or account access is involved.
+
+The default is `CRYSTAPLY_SEARCH=alpha-beta`. Set `CRYSTAPLY_SEARCH=uct` to
+try action-level tree search. Both return one complete turn. For local match
+commands, the arena passes environment variables through to both executables.
+The UCT player allocates up to 64 MiB for edges and rebuilds the tree for each
+request.

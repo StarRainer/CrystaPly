@@ -1,9 +1,10 @@
 use crate::Turn;
+use crate::evaluation::{neighbors, reach};
 use crate::movegen::{squares, targets};
-use crystaply_engine::{Game, Position};
+use crystaply_engine::{Game, Position, TreePosition};
 
 /// A zero-based square with (0, 0) at the top left.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Square(pub(crate) u8);
 
 impl Square {
@@ -24,7 +25,7 @@ impl Square {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Player {
     Black,
     White,
@@ -36,7 +37,7 @@ pub enum Action {
     Shoot { to: Square },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Board {
     queens: [u64; 2],
     arrows: u64,
@@ -96,6 +97,46 @@ impl Game for Board {
         if !self.legal_actions().any(|candidate| candidate == action) {
             return None;
         }
+        Some(self.advance(action))
+    }
+}
+
+impl TreePosition for Board {
+    fn sample(&self, random: u64) -> Option<Action> {
+        let empty = !self.occupied();
+        let sources = self.shooter.map_or(self.pieces(self.player), Square::bit);
+        let mut masks = [(Square(0), 0_u64); 4];
+        let mut total = 0;
+        for (slot, from) in masks.iter_mut().zip(squares(sources)) {
+            let targets = reach(from.bit(), empty);
+            total += targets.count_ones();
+            *slot = (from, targets);
+        }
+        let mut rank = ((u128::from(random) * u128::from(total)) >> 64) as u32;
+        for (from, targets) in masks {
+            let count = targets.count_ones();
+            if rank < count {
+                let to = squares(targets).nth(rank as usize)?;
+                return Some(if self.shooter.is_some() {
+                    Action::Shoot { to }
+                } else {
+                    Action::Move { from, to }
+                });
+            }
+            rank -= count;
+        }
+        None
+    }
+
+    fn value(&self) -> f32 {
+        if self.at_turn_start() && !self.can_play() {
+            return -1.0;
+        }
+        let score = self.estimate() as f32;
+        score / (score * score + 512.0 * 512.0).sqrt()
+    }
+
+    fn advance(&self, action: Action) -> Self {
         let mut next = *self;
         match action {
             Action::Move { from, to } => {
@@ -111,7 +152,7 @@ impl Game for Board {
                 };
             }
         }
-        Some(next)
+        next
     }
 }
 
@@ -136,6 +177,29 @@ impl Position for Board {
 
     fn static_score(&self) -> i32 {
         self.evaluate().expect("complete turn required")
+    }
+
+    fn can_play(&self) -> bool {
+        self.at_turn_start() && neighbors(self.pieces(self.player)) & !self.occupied() != 0
+    }
+
+    fn legal(&self, turn: Turn) -> bool {
+        let from = turn.from.bit();
+        let to = turn.to.bit();
+        let empty = !self.occupied();
+        self.at_turn_start()
+            && self.pieces(self.player) & from != 0
+            && reach(from, empty) & to != 0
+            && reach(to, empty ^ from ^ to) & turn.arrow.bit() != 0
+    }
+
+    fn priority(&self, turn: Turn) -> i32 {
+        let opponent = self.queens[1 - self.player as usize];
+        let empty = (!self.occupied() | turn.from.bit()) & !turn.arrow.bit();
+        let pressure = (neighbors(turn.arrow.bit()) & opponent).count_ones();
+        let access = (neighbors(turn.to.bit()) & empty).count_ones();
+        let before = (neighbors(turn.from.bit()) & !self.occupied()).count_ones();
+        (access + pressure * 2) as i32 - before as i32
     }
 }
 

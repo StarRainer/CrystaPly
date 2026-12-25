@@ -45,3 +45,17 @@ The 95% percentile bootstrap resamples whole opening pairs 10,000 times.
 It omits an interval for constant pair scores. Use varied openings, a
 predeclared sample size and independent test seeds for strength estimates.
 Record the build, hardware and budget with results. Keep raw logs local.
+
+## Alpha-beta benchmarks
+
+Use the same release binary and machine for repeated measurements. This
+example prints CSV for four deterministic positions after 0, 10, 20 and 30
+turns. Use fixed depth to check scores and work, fixed nodes to measure
+throughput and fixed time to compare completed depth. An interrupted first
+iteration leaves the score blank. Compare playing strength in paired matches.
+
+```sh
+cargo run --release --locked -p crystaply-amazons --example search_bench -- depth 2
+cargo run --release --locked -p crystaply-amazons --example search_bench -- nodes 200000
+cargo run --release --locked -p crystaply-amazons --example search_bench -- ms 900
+```
