@@ -77,6 +77,18 @@ impl<A: Copy, F> Search<A, F> {
     where
         F: FnMut(&P, &mut [(A, f32)]) -> f32,
     {
+        // Only short-circuit after a handoff. A proof in the middle of our
+        // turn would leave the caller without the remaining actions.
+        let proof = if self.nodes[i].flip {
+            board.proven_win()
+        } else {
+            None
+        };
+        if let Some(won) = proof {
+            let result = if won { 1 } else { -1 };
+            self.nodes[i].solved = result;
+            return f32::from(result);
+        }
         self.work.clear();
         self.work.extend(board.legal_actions().map(|a| (a, 0.0)));
         if self.work.is_empty() {

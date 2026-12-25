@@ -12,6 +12,12 @@ pub trait TreePosition: Game + Copy {
     /// intermediate actions. Return -1 for a terminal loss.
     fn value(&self) -> f32;
 
+    /// A proof for the side to move at a turn boundary. Unknown positions
+    /// must return None. The search still expands the root to obtain a turn.
+    fn proven_win(&self) -> Option<bool> {
+        None
+    }
+
     /// Map a uniform integer to a legal action in iterator order.
     fn sample(&self, random: u64) -> Option<Self::Action> {
         let count = self.legal_actions().count();
