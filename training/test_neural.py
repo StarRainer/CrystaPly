@@ -105,6 +105,31 @@ class RecordTests(unittest.TestCase):
     HAS_ARRAYS and importlib.util.find_spec("torch"), "install neural extra"
 )
 class ModelTests(unittest.TestCase):
+    def test_parity_requires_finite_scores_and_the_complete_policy(self):
+        from training.parity import parse_prediction
+
+        # Square 1 is the only empty square. Either adjacent queen can move
+        # there, but only the designated queen can shoot during the next phase.
+        us, them = 29, 15 << 60
+        walls = (2**64 - 1) ^ (us | them | 2)
+        header = f"{us} {them} {walls}"
+        move = f"{header} 64 0.5"
+        shot = f"{header} 0 0.5"
+        self.assertEqual(parse_prediction(f"{move} 129 1 1 2")[2][0], [129, 1])
+        self.assertEqual(parse_prediction(f"{shot} 4097 3")[2][0], [4097])
+        for text in [
+            f"{move} 1 0",
+            f"{move} 1 0 1 0",
+            f"{move} 1 0 129",
+            f"{move} 1 0 129 nan",
+            f"{header} 0 inf 4097 1",
+            f"{shot} 1 0",
+            f"{shot} -1 0",
+            f"{header} 1 0 4097 0",
+        ]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_prediction(text)
+
     def test_distillation_preserves_validation_padding_and_side_to_move(self):
         import torch
         from training.fit import Net, Shards, distill, load_frozen
