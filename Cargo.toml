@@ -1,5 +1,5 @@
 [workspace]
-members = ["engine", "games/amazons", "botzone"]
+members = ["engine", "games/amazons", "botzone", "arena"]
 resolver = "3"
 
 [workspace.package]

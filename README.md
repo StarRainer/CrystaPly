@@ -44,6 +44,7 @@ an arrow to (1, 0).
 | [engine](engine/) | Shared game interface |
 | [games/amazons](games/amazons/) | Bitboards, rules, move generation, and regression tests |
 | [botzone](botzone/) | Local single-request Simple I/O adapter |
+| [arena](docs/arena.md) | Paired local matches and replay validation |
 | [training](training/) and [configs](configs/) | [Python configuration checks](docs/training.md) |
 
 ## License

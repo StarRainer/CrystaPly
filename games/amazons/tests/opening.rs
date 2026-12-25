@@ -19,6 +19,18 @@ fn opening_has_60_queen_moves_and_1232_complete_turns() {
         turns += moved.legal_actions().count();
     }
     assert_eq!(turns, 1232);
+    assert_eq!(board.turns().count(), turns);
+    for turn in board.turns() {
+        assert_eq!(board.play(turn).unwrap().to_move(), Player::White);
+    }
+    assert_eq!(
+        board
+            .after(board.legal_actions().next().unwrap())
+            .unwrap()
+            .turns()
+            .count(),
+        0
+    );
 }
 
 #[test]

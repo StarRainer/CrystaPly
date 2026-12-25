@@ -1,13 +1,14 @@
 # Architecture
 
 CrystaPly separates game decisions from platform messages. The Cargo workspace
-has three packages and uses only the Rust standard library.
+has four packages and uses only the Rust standard library.
 
 | Package | Responsibility | Depends on |
 | --- | --- | --- |
 | [crystaply-engine](../engine/src/game.rs) | Shared `Game` interface | — |
 | [crystaply-amazons](../games/amazons/src/lib.rs) | Board, legal actions, and transitions | engine |
 | [crystaply-botzone](../botzone/src/main.rs) | Parse a request, replay history, and print a turn | engine, amazons |
+| [crystaply-arena](arena.md) | Launch local players and validate paired games | engine, amazons |
 
 ## Actions and turns
 
@@ -32,6 +33,6 @@ implement `Game`, and test its turn boundaries. Add the corresponding platform
 format and a training configuration when needed. Keep game identifiers out of
 the shared engine.
 
-Search, inference, self-play, and arena code can be added as engine modules
-when their interfaces are agreed. The current adapter uses a deterministic
+The arena keeps process handling separate from Amazons turn encoding.
+The current adapter uses a deterministic
 first legal move to make protocol tests reproducible.

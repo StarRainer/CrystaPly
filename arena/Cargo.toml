@@ -1,0 +1,13 @@
+[package]
+name = "crystaply-arena"
+description = "Local paired matches between Botzone executables"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+crystaply-engine.workspace = true
+crystaply-amazons.workspace = true
