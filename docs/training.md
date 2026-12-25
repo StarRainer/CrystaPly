@@ -172,8 +172,8 @@ competition settings and trained weights outside version control.
 
 ## Botzone user storage
 
-This optional step requires a separate installation of `botzone-deploy`
-with storage and persistent mode support. A fresh clone contains no
+This optional step uses the `deploy.py` script from the separately installed
+`$botzone` skill. A fresh clone contains no
 `.agents/skills` directory. Check the tool's `prepare --help` output for
 `--data-version` and `--persistent`. Use `--single-run` instead for a Bot
 that exits after each turn. The CI packager only checks a local single-file
@@ -183,8 +183,8 @@ After creating a local runtime JSON file as described below, run the
 following commands from the repository root. They prepare and verify local files.
 
 ```sh
-python .agents/skills/botzone-deploy/scripts/deploy.py prepare --project . --game Amazons --name CrystaPly --visibility private --persistent --data-version demo-01 --model checkpoints/demo/best.bin --runtime artifacts/demo/runtime.json --out submissions/demo-01 --smoke
-python .agents/skills/botzone-deploy/scripts/deploy.py verify submissions/demo-01
+python .agents/skills/botzone/scripts/deploy.py prepare --project . --game Amazons --name CrystaPly --visibility private --persistent --data-version demo-01 --model checkpoints/demo/best.bin --runtime artifacts/demo/runtime.json --out submissions/demo-01 --smoke
+python .agents/skills/botzone/scripts/deploy.py verify submissions/demo-01
 ```
 
 The local runtime JSON requires nonnegative finite values for both PUCT
