@@ -8,7 +8,7 @@ mod action;
 mod board;
 pub mod neural;
 
-pub use self::action::{Action, POLICY_SIZE, Square, Symmetry};
+pub use self::action::{Action, POLICY_SIZE, Square, Symmetry, Turn};
 pub use self::board::{Board, MAX_PLIES, Player};
 
 /// Initial search prior and value before a neural model is available.

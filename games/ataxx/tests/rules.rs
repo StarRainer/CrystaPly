@@ -1,4 +1,4 @@
-use crystaply_ataxx::{Action, Board, MAX_PLIES, POLICY_SIZE, Player, Square, Symmetry};
+use crystaply_ataxx::{Action, Board, MAX_PLIES, POLICY_SIZE, Player, Square, Symmetry, Turn};
 use crystaply_engine::{Game, Outcome, Puct, TreePosition, policy_search};
 use std::{collections::HashSet, time::Duration};
 
@@ -21,6 +21,17 @@ fn opening_perft_counts_distinct_actions() {
     for (depth, count) in [(1, 16), (2, 256), (3, 6460), (4, 155888)] {
         assert_eq!(perft(&Board::default(), depth), count);
     }
+}
+
+#[test]
+fn recorded_turns_retain_both_coordinates() {
+    let turn = "0 0 1 1".parse::<Turn>().unwrap();
+    assert_eq!(turn.to_string(), "0 0 1 1");
+    for line in ["0 1 1", "0 0 1 1 0", "0 0 1 7", "-1 0 0 0"] {
+        assert!(line.parse::<Turn>().is_err());
+    }
+    let wrong = "1 0 1 1".parse::<Turn>().unwrap();
+    assert!(Board::default().play(wrong.from, wrong.to).is_none());
 }
 
 #[test]
@@ -193,14 +204,16 @@ fn differential_games_cover_captures_terminals_and_symmetries() {
                 assert_eq!(b.pieces(Player::White) & (1 << i) != 0, cell == 2);
             }
             let moves = scalar_moves(&cells, side, &history);
-            let other = scalar_moves(&cells, 3 - side, &history);
-            if moves.is_empty() || other.is_empty() || ply == MAX_PLIES {
+            // Material scoring depends on physical mobility, before repetition bans.
+            let mobile = !moves.is_empty() || !scalar_moves(&cells, side, &[]).is_empty();
+            let other_mobile = !scalar_moves(&cells, 3 - side, &[]).is_empty();
+            if !mobile || !other_mobile || ply == MAX_PLIES {
                 let mut us = counts[side as usize];
                 let mut them = counts[(3 - side) as usize];
-                if moves.is_empty() && !other.is_empty() {
+                if !mobile && other_mobile {
                     them += counts[0];
                 }
-                if other.is_empty() && !moves.is_empty() {
+                if !other_mobile && mobile {
                     us += counts[0];
                 }
                 let expected = if us > them {
@@ -212,6 +225,11 @@ fn differential_games_cover_captures_terminals_and_symmetries() {
                 };
                 assert_eq!(b.outcome(), Some(expected));
                 assert!(b.legal_actions().next().is_none());
+                break;
+            }
+            if moves.is_empty() {
+                assert_eq!(b.final_counts(), None);
+                assert_eq!(b.outcome(), Some(Outcome::Loss));
                 break;
             }
             assert_eq!(b.outcome(), None);

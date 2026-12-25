@@ -5,7 +5,7 @@ mod settings;
 
 use settings::PlayerConfig;
 
-use crystaply_ataxx::{Board, Square, neural::Evaluator};
+use crystaply_ataxx::{Board, Turn, neural::Evaluator};
 use crystaply_engine::{Puct, policy_search};
 use std::io;
 use std::time::{Duration, Instant};
@@ -14,14 +14,7 @@ fn apply_line(board: Board, line: &str, first: bool) -> Result<Board, &'static s
     if first && line.split_whitespace().eq(["-1"; 4]) {
         return Ok(board);
     }
-    let mut fields = line.split_whitespace();
-    let mut coord = || fields.next()?.parse::<u8>().ok();
-    let mut square = || Square::new(coord()?, coord()?);
-    let from = square().ok_or("invalid source")?;
-    let to = square().ok_or("invalid destination")?;
-    if fields.next().is_some() {
-        return Err("expected four coordinates");
-    }
+    let Turn { from, to } = line.parse()?;
     board.play(from, to).ok_or("illegal move in Ataxx history")
 }
 
@@ -30,7 +23,7 @@ fn choose(
     budget: Duration,
     search: Puct,
     evaluator: &Evaluator,
-) -> Result<String, &'static str> {
+) -> Result<Turn, &'static str> {
     let result = policy_search(board.clone(), budget, u32::MAX, search, |b, a| {
         evaluator.evaluate(b, a)
     })
@@ -38,9 +31,7 @@ fn choose(
     let (from, to) = board
         .coordinates(result.path[0])
         .ok_or("invalid search result")?;
-    let (x0, y0) = from.xy();
-    let (x1, y1) = to.xy();
-    Ok(format!("{x0} {y0} {x1} {y1}"))
+    Ok(Turn { from, to })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -118,7 +109,7 @@ mod tests {
                         &Evaluator::default(),
                     )
                     .unwrap();
-                    board = apply_line(board, &reply, false).unwrap();
+                    board = apply_line(board, &reply.to_string(), false).unwrap();
                     history.push_str(&format!("{reply}\n"));
                     requests.push_str(&format!("{reply}\r\n"));
                 }
@@ -156,7 +147,7 @@ mod tests {
             &Evaluator::default(),
         )
         .unwrap();
-        let next = apply_line(board.clone(), &line, false).unwrap();
+        let next = apply_line(board.clone(), &line.to_string(), false).unwrap();
         assert_ne!(board.to_move(), next.to_move());
     }
 }
