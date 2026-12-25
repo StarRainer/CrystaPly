@@ -9,7 +9,7 @@ const RIGHT: u64 = 0xfefe_fefe_fefe_fefe;
 const LEFT: u64 = 0x7f7f_7f7f_7f7f_7f7f;
 
 #[inline]
-fn neighbors(bits: u64) -> u64 {
+pub(crate) fn neighbors(bits: u64) -> u64 {
     let sides = ((bits << 1) & RIGHT) | ((bits >> 1) & LEFT);
     let rows = sides | bits;
     sides | (rows << 8) | (rows >> 8)
@@ -109,13 +109,17 @@ impl Board {
         if !self.at_turn_start() {
             return None;
         }
+        Some(self.estimate())
+    }
+
+    pub(crate) fn estimate(&self) -> i32 {
         let a = self.pieces(self.to_move());
         let b = self.pieces(Player::Black) ^ self.pieces(Player::White) ^ a;
         let empty = !self.occupied();
         let q = control(a, b, empty, true);
         let area = u64::BITS as i32;
         if q.shared == 0 {
-            return Some(q.exclusive * area);
+            return q.exclusive * area;
         }
         let k = control(a, b, empty, false);
         let freedom_delta = freedom(a, empty, q.shared) - freedom(b, empty, q.shared);
@@ -124,7 +128,7 @@ impl Board {
         let contact = q.shared.count_ones() as i32;
         let ownership = (q.first + k.first) * area / 2;
         let pressure = (q.immediate + k.immediate) / 2 + freedom_delta;
-        Some((ownership + pressure * contact + q.exclusive * (area - contact)) / 2)
+        (ownership + pressure * contact + q.exclusive * (area - contact)) / 2
     }
 }
 

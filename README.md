@@ -37,6 +37,8 @@ In PowerShell, use
 For example, `2 0 0 0 1 0` moves the queen from (2, 0) to (0, 0) and shoots
 an arrow to (1, 0). The actual move depends on the search. Use a release
 build for matches. Set `CRYSTAPLY_TIME_MS` to change the per-turn budget.
+Use `CRYSTAPLY_SEARCH=uct` to try action-level tree search in place of
+the default alpha-beta player. See [local comparisons](docs/arena.md).
 
 ## Repository
 

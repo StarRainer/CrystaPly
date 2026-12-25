@@ -1,7 +1,7 @@
 //! A search player for Amazons in Botzone's single-request Simple I/O mode.
 
-use crystaply_amazons::{Action, Board, Square};
-use crystaply_engine::{Game, Limits, search};
+use crystaply_amazons::{Action, Board, Square, Turn};
+use crystaply_engine::{Game, Limits, Uct, search, tree_search};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -45,27 +45,41 @@ fn position(input: &str) -> Result<Board, &'static str> {
     Ok(board)
 }
 
-fn reply(board: Board, budget: Duration) -> Option<String> {
-    let limits = Limits {
-        time: Some(budget),
-        depth: 56,
-        nodes: None,
+fn reply(board: Board, budget: Duration, use_tree: bool) -> Option<String> {
+    let turn = if use_tree {
+        let path = tree_search(board, budget, u32::MAX, Uct::default());
+        let [Action::Move { from, to }, Action::Shoot { to: arrow }] = path[..] else {
+            return None;
+        };
+        Turn { from, to, arrow }
+    } else {
+        let limits = Limits {
+            time: Some(budget),
+            depth: 56,
+            nodes: None,
+        };
+        search(&board, limits)?.best
     };
-    let choice = search(&board, limits)?;
-    let (x0, y0) = choice.best.from.xy();
-    let (x1, y1) = choice.best.to.xy();
-    let (x2, y2) = choice.best.arrow.xy();
+    let (x0, y0) = turn.from.xy();
+    let (x1, y1) = turn.to.xy();
+    let (x2, y2) = turn.arrow.xy();
     Some(format!("{x0} {y0} {x1} {y1} {x2} {y2}"))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let budget = std::env::var("CRYSTAPLY_TIME_MS").map_or(Ok(900), |s| s.parse::<u64>())?;
+    let use_tree = match std::env::var("CRYSTAPLY_SEARCH").as_deref() {
+        Ok("uct") => true,
+        Ok("alpha-beta") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("CRYSTAPLY_SEARCH must be alpha-beta or uct".into()),
+    };
     let input = io::read_to_string(io::stdin())?;
     let board = position(&input)?;
     let response = reply(
         board,
         Duration::from_millis(budget).saturating_sub(started.elapsed()),
+        use_tree,
     )
     .ok_or("no legal turn")?;
     println!("{response}");
@@ -79,13 +93,20 @@ mod tests {
 
     #[test]
     fn replies_can_be_replayed_by_either_player() {
-        let opening = "1\n-1 -1 -1 -1 -1 -1\n";
-        let black = reply(position(opening).unwrap(), Duration::from_millis(10)).unwrap();
-        let board = position(&format!("1\n{black}")).unwrap();
-        assert_eq!(board.to_move(), Player::White);
-        let white = reply(board, Duration::from_millis(10)).unwrap();
-        let next = position(&format!("2\n-1 -1 -1 -1 -1 -1\n{black}\n{white}")).unwrap();
-        assert_eq!(next.to_move(), Player::Black);
+        for use_tree in [false, true] {
+            let opening = "1\n-1 -1 -1 -1 -1 -1\n";
+            let black = reply(
+                position(opening).unwrap(),
+                Duration::from_millis(10),
+                use_tree,
+            )
+            .unwrap();
+            let board = position(&format!("1\n{black}")).unwrap();
+            assert_eq!(board.to_move(), Player::White);
+            let white = reply(board, Duration::from_millis(10), use_tree).unwrap();
+            let next = position(&format!("2\n-1 -1 -1 -1 -1 -1\n{black}\n{white}")).unwrap();
+            assert_eq!(next.to_move(), Player::Black);
+        }
     }
 
     #[test]

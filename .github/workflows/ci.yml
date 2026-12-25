@@ -47,6 +47,9 @@ jobs:
           CRYSTAPLY_TIME_MS=20 target/release/crystaply-arena \
             target/player target/release/crystaply-botzone target/smoke --plies 0
           target/release/crystaply-arena --report target/smoke | grep -F 'faults_A=0 faults_B=0'
+          CRYSTAPLY_SEARCH=uct CRYSTAPLY_TIME_MS=20 target/release/crystaply-arena \
+            target/player target/release/crystaply-botzone target/tree-smoke
+          target/release/crystaply-arena --report target/tree-smoke | grep -F 'faults_A=0 faults_B=0'
 
   python:
     name: Python checks

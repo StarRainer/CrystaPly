@@ -31,6 +31,8 @@ printf '1\n-1 -1 -1 -1 -1 -1\n' | cargo run --quiet --locked -p crystaply-botzon
 
 例如，`2 0 0 0 1 0` 表示将棋子从 (2, 0) 移到 (0, 0)，再向 (1, 0) 射箭。实际输出由搜索决定。对战时请使用 Release 构建，可用 `CRYSTAPLY_TIME_MS` 调整单步预算。
 
+默认使用 Alpha-Beta 搜索。设置 `CRYSTAPLY_SEARCH=uct` 可以尝试分开选择移棋和射箭的树搜索。[本地对战文档](docs/arena.md)介绍了换边测试和基准测试。
+
 ## 目录
 
 | 路径 | 职责 |
