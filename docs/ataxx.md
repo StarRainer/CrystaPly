@@ -135,6 +135,19 @@ or switching games. The local arena and automated packager target Amazons.
 $env:CRYSTAPLY_NN_MODEL = "checkpoints/second/best.bin"
 ```
 
+## Verify a match log
+
+Build `cargo build --release --locked -p crystaply-ataxx --example ataxx_replay`.
+Pipe the chronological moves for both colors to
+`target/release/examples/ataxx_replay`. Use one `x0 y0 x1 y1` move per
+line, include the opening, and separate games with a blank line. Omit
+round numbers, first-player sentinels and process markers.
+
+For each completed game the verifier prints the number of plies and the
+result from Black's perspective (`1`, `0`, or `-1`). A nonzero exit code
+means the stream is invalid or incomplete. Forfeits such as timeouts
+must be adjudicated separately by the match runner.
+
 ## Checks
 
 ```sh
