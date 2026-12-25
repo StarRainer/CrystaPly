@@ -176,26 +176,29 @@ struct Layer<const N: usize> {
     bias: [f32; N],
 }
 
+fn read_row<const N: usize>(input: &mut &[u8]) -> Result<[f32; N], &'static str> {
+    let mut result = [0.0; N];
+    for val in &mut result {
+        let (word, tail) = input.split_first_chunk::<4>().ok_or("short model")?;
+        *input = tail;
+        *val = f32::from_le_bytes(*word);
+        if !val.is_finite() {
+            return Err("non-finite weight");
+        }
+    }
+    Ok(result)
+}
+
 impl<const N: usize> Layer<N> {
     fn read(input: &mut &[u8], count: usize) -> Result<Self, &'static str> {
-        let mut row = || {
-            let mut result = [0.0; N];
-            for val in &mut result {
-                let (word, tail) = input.split_first_chunk::<4>().ok_or("short model")?;
-                *input = tail;
-                *val = f32::from_le_bytes(*word);
-                if !val.is_finite() {
-                    return Err("non-finite weight");
-                }
-            }
-            Ok(result)
-        };
-        let weights: Vec<[f32; N]> = (0..count).map(|_| row()).collect::<Result<_, _>>()?;
+        let weights: Vec<[f32; N]> = (0..count)
+            .map(|_| read_row(input))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             #[cfg(target_arch = "x86_64")]
             transformed: tiles::pack(&weights),
             weights,
-            bias: row()?,
+            bias: read_row(input)?,
         })
     }
 
@@ -299,10 +302,63 @@ impl<const N: usize> Layer<N> {
     }
 }
 
+// A channel-wise affine transform conditioned on the whole position.
+// The projection is input-major, with gain and bias in consecutive rows.
+struct Context<const C: usize> {
+    weights: Vec<[[f32; C]; 2]>,
+    offset: [[f32; C]; 2],
+}
+
+impl<const C: usize> Context<C> {
+    fn read(input: &mut &[u8]) -> Result<Self, &'static str> {
+        let mut pair = || Ok::<_, &'static str>([read_row(input)?, read_row(input)?]);
+        Ok(Self {
+            weights: (0..2 * C).map(|_| pair()).collect::<Result<_, _>>()?,
+            offset: pair()?,
+        })
+    }
+
+    fn apply(&self, grid: &mut Grid<C>) {
+        let mut sum = [0.; C];
+        let mut high = [0.0_f32; C];
+        for row in grid.chunks_exact(10).skip(1).take(8) {
+            for cell in &row[1..9] {
+                for c in 0..C {
+                    sum[c] += cell[c];
+                    high[c] = high[c].max(cell[c]);
+                }
+            }
+        }
+        let stats = sum
+            .iter()
+            .map(|x| x / 64.)
+            .chain(high.iter().map(|x| x / 4.));
+        let [mut gain, mut bias] = self.offset;
+        for (w, a) in self.weights.iter().zip(stats) {
+            for c in 0..C {
+                gain[c] += a * w[0][c];
+                bias[c] += a * w[1][c];
+            }
+        }
+        for g in &mut gain {
+            *g = 1. + g.tanh();
+        }
+        // A learned bias must never be added to the zero padding.
+        for row in grid.chunks_exact_mut(10).skip(1).take(8) {
+            for cell in &mut row[1..9] {
+                for c in 0..C {
+                    cell[c] = bias[c] + gain[c] * cell[c];
+                }
+            }
+        }
+    }
+}
+
 pub struct Network<const C: usize> {
     stem: Layer<C>,
     blocks: Vec<(Layer<C>, Layer<C>)>,
     head: Layer<60>,
+    context: Vec<Context<C>>,
 }
 
 pub struct Prediction {
@@ -339,16 +395,18 @@ impl<const C: usize> Network<C> {
     pub fn load(mut bytes: &[u8]) -> Result<Self, &'static str> {
         let (header, tail) = bytes.split_first_chunk::<16>().ok_or("short model")?;
         bytes = tail;
-        let inputs = match &header[..8] {
-            b"CPAZNET1" => 8,
-            b"CPAZNET2" => 16,
+        let (inputs, global) = match &header[..8] {
+            b"CPAZNET1" => (8, false),
+            b"CPAZNET2" => (16, false),
+            b"CPAZNET3" => (8, true),
+            b"CPAZNET4" => (16, true),
             _ => return Err("unknown model format"),
         };
         if header[8..12] != (C as u32).to_le_bytes() {
             return Err("incompatible model");
         }
         let count = u32::from_le_bytes(header[12..].try_into().unwrap());
-        if count > 64 || C == 0 {
+        if count > 64 || C == 0 || (global && count == 0) {
             return Err("invalid model shape");
         }
         let stem = Layer::read(&mut bytes, 9 * inputs)?;
@@ -360,10 +418,21 @@ impl<const C: usize> Network<C> {
             ));
         }
         let head = Layer::read(&mut bytes, C)?;
+        let mut context = Vec::new();
+        if global {
+            for _ in 0..count {
+                context.push(Context::read(&mut bytes)?);
+            }
+        }
         if !bytes.is_empty() {
             return Err("trailing model data");
         }
-        Ok(Self { stem, blocks, head })
+        Ok(Self {
+            stem,
+            blocks,
+            head,
+            context,
+        })
     }
 
     pub fn predict(&self, board: &Board) -> Prediction {
@@ -413,8 +482,11 @@ impl<const C: usize> Network<C> {
         let mut state = [[0.0; C]; 100];
         let mut buffer = [[0.0; C]; 100];
         self.stem.apply(&input, &mut state, false);
-        for (first, second) in &self.blocks {
+        for (i, (first, second)) in self.blocks.iter().enumerate() {
             first.apply(&state, &mut buffer, false);
+            if let Some(layer) = self.context.get(i) {
+                layer.apply(&mut buffer);
+            }
             second.apply(&buffer, &mut state, true);
         }
         let mut scores = [self.head.bias; 64];
@@ -487,6 +559,42 @@ mod tests {
         check_kernel::<8, 16>();
         check_kernel::<24, 24>();
         check_kernel::<32, 32>();
+    }
+
+    #[test]
+    fn global_context_pools_and_modifies_only_interior_squares() {
+        let mut grid = [[0.; 2]; 100];
+        grid[11][0] = 64.;
+        grid[88][1] = 8.;
+        let mut layer = Context {
+            weights: vec![[[0.; 2]; 2]; 4],
+            offset: [[0.; 2]; 2],
+        };
+        layer.weights[0][1][1] = 3.;
+        layer.weights[3][1][0] = 2.;
+        layer.offset[0][0] = 1.;
+        layer.apply(&mut grid);
+        assert_eq!(grid[11], [4. + 64. * (1. + 1_f32.tanh()), 3.]);
+        assert_eq!(grid[88], [4., 11.]);
+        for (i, cell) in grid.iter().enumerate() {
+            if matches!(i % 10, 0 | 9) || matches!(i / 10, 0 | 9) {
+                assert_eq!(*cell, [0., 0.]);
+            }
+        }
+    }
+
+    #[test]
+    fn context_loader_requires_complete_finite_projections() {
+        let mut bytes = b"CPAZNET3".to_vec();
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.resize(16 + 4 * (73 * 16 + 2 * 145 * 16 + 17 * 60), 0);
+        assert!(Network::<16>::load(&bytes).is_err());
+        bytes.resize(bytes.len() + 4 * 33 * 32, 0);
+        assert!(Network::<16>::load(&bytes).is_ok());
+        let last = bytes.len() - 4;
+        bytes[last..].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(Network::<16>::load(&bytes).is_err());
     }
 
     #[test]

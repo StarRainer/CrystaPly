@@ -90,6 +90,18 @@ the current player first. The distance maps keep obstacles fixed. Equal
 arrivals are neutral. Resuming an eight-plane model initializes the new
 input weights to zero. The model file identifies the required feature set.
 
+With `--context`, each residual block pools the mean and scaled maximum of
+each channel over all 64 squares. A linear projection predicts a gain and
+bias for each channel before the second convolution. Only the interior is
+modulated. Resuming a plain network initializes these projections to zero
+and preserves its predictions. Use at least one block and keep the flag when
+resuming a context model.
+
+The exported formats `CPAZNET3` and `CPAZNET4` correspond to the standard and
+territory inputs with context enabled. Both append one input-major projection
+and bias per block after the original head. Check local inference and verify
+that any deployment tool supports the selected format before packaging it.
+
 The optional `--arrow-weight` enables a training-only head that predicts which
 side will shoot into each square. The labels come from later boards in the
 same game. Already blocked squares, unused squares and the unobserved last

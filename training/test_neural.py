@@ -105,6 +105,36 @@ class RecordTests(unittest.TestCase):
     HAS_ARRAYS and importlib.util.find_spec("torch"), "install neural extra"
 )
 class ModelTests(unittest.TestCase):
+    def test_global_context_is_identity_on_warm_start(self):
+        import torch
+        from training.fit import Net, export
+
+        old = Net(16, 2).eval()
+        x = torch.rand(3, 8, 8, 8)
+        for inputs, magic in ((8, b"CPAZNET3"), (16, b"CPAZNET4")):
+            new = Net(16, 2, inputs, context=True).eval()
+            new.warm_start(old.state_dict())
+            features = x if inputs == 8 else torch.cat([x, x], 1)
+            torch.testing.assert_close(old(x), new(features))
+            new(features).sum().backward()
+            self.assertGreater(new.context[0].weight.grad.abs().sum().item(), 0)
+            with tempfile.TemporaryDirectory(dir=".") as tmp:
+                path = Path(tmp) / "network.bin"
+                export(new, path)
+                self.assertEqual(path.read_bytes()[:8], magic)
+                self.assertEqual(
+                    path.stat().st_size,
+                    16
+                    + 4
+                    * ((9 * inputs + 1) * 16 + 4 * 145 * 16 + 17 * 60 + 2 * 33 * 32),
+                )
+            partial = new.state_dict()
+            del partial["context.0.bias"]
+            with self.assertRaises(RuntimeError):
+                new.warm_start(partial)
+        with self.assertRaises(ValueError):
+            Net(16, 0, context=True)
+
     def test_optional_arrow_head_leaves_inference_unchanged(self):
         import torch
         from training.fit import Net, losses, export

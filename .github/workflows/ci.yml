@@ -93,5 +93,8 @@ jobs:
           python -m training.parity "$examples/infer" target/demo
           "$examples/distill" target/selfplay.bin 40 20 8 2 target/demo/best.bin
           python -m training.fit target/selfplay.bin --device cpu --resume target/demo/best.pt \
-            --territory --arrow-weight 1 --output target/extended
+              --territory --arrow-weight 1 --output target/extended
           python -m training.parity "$examples/infer" target/extended
+          python -m training.fit target/selfplay.bin --device cpu --resume target/demo/best.pt \
+            --context --output target/context
+          python -m training.parity "$examples/infer" target/context

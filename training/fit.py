@@ -27,7 +27,7 @@ class Net(nn.Module):
     3..58 encode the direction and distance, 59 is the pooled value logit.
     """
 
-    def __init__(self, width=16, blocks=2, inputs=8):
+    def __init__(self, width=16, blocks=2, inputs=8, *, context=False):
         super().__init__()
         if inputs not in (8, 16):
             raise ValueError("Expected 8 or 16 feature planes")
@@ -37,11 +37,40 @@ class Net(nn.Module):
             for _ in range(blocks)
         )
         self.head = nn.Conv2d(width, 60, 1)
+        self.context = nn.ModuleList()
+        if context:
+            if not blocks:
+                raise ValueError("Global context requires at least one block")
+            for _ in self.blocks:
+                layer = nn.Linear(2 * width, 2 * width)
+                # Start from the unmodified residual branch on warm start.
+                nn.init.zeros_(layer.weight)
+                nn.init.zeros_(layer.bias)
+                self.context.append(layer)
+
+    def warm_start(self, state):
+        """Allow an older trunk to initialize additional inputs and gates."""
+        state = dict(state)
+        stem = state["stem.0.weight"]
+        if self.stem[0].in_channels == 16 and stem.size(1) == 8:
+            state["stem.0.weight"] = F.pad(stem, (0, 0, 0, 0, 0, 8))
+        if self.context and not any(k.startswith("context.") for k in state):
+            for key, tensor in self.context.state_dict().items():
+                state["context." + key] = torch.zeros_like(tensor)
+        self.load_state_dict(state)
 
     def features(self, x):
         x = F.relu(self.stem(x))
-        for block in self.blocks:
-            x = F.relu(x + block(x))
+        for i, block in enumerate(self.blocks):
+            h = block[1](block[0](x))
+            if self.context:
+                # Pool the playable 8x8 area before the second convolution.
+                stats = torch.cat([h.mean((2, 3)), h.amax((2, 3)) / 4], 1)
+                gain, bias = self.context[i](stats).chunk(2, dim=1)
+                h = torch.addcmul(
+                    bias[:, :, None, None], h, 1 + gain.tanh()[:, :, None, None]
+                )
+            x = F.relu(x + block[2](h))
         return x
 
     def forward(self, x):
@@ -54,6 +83,8 @@ def export(model, path):
     layers = [model.stem] + [layer for b in model.blocks for layer in (b[0], b[2])]
     with path.with_suffix(".part").open("wb") as f:
         magic = b"CPAZNET2" if model.stem[0].in_channels == 16 else b"CPAZNET1"
+        if model.context:
+            magic = b"CPAZNET4" if model.stem[0].in_channels == 16 else b"CPAZNET3"
         f.write(struct.pack("<8sII", magic, model.head.in_channels, len(model.blocks)))
         for layer in [*layers, model.head]:
             fused = (
@@ -62,6 +93,9 @@ def export(model, path):
                 else layer
             )
             for tensor in (fused.weight.permute(2, 3, 1, 0), fused.bias):
+                f.write(tensor.contiguous().cpu().numpy().astype("<f4").tobytes())
+        for layer in model.context:
+            for tensor in (layer.weight.T, layer.bias):
                 f.write(tensor.contiguous().cpu().numpy().astype("<f4").tobytes())
     path.with_suffix(".part").replace(path)
 
@@ -194,15 +228,12 @@ def train(args):
     data = Shards(
         args.files, device, arrows=args.arrow_weight > 0, territory=args.territory
     )
-    model = Net(args.width, args.blocks, 16 if args.territory else 8).to(
-        device=device, memory_format=torch.channels_last
-    )
+    model = Net(
+        args.width, args.blocks, 16 if args.territory else 8, context=args.context
+    ).to(device=device, memory_format=torch.channels_last)
     if args.resume:
         state = torch.load(args.resume, map_location=device, weights_only=True)
-        if args.territory and state["stem.0.weight"].size(1) == 8:
-            # Start with exactly the old function. Learn the extra feature weights.
-            state["stem.0.weight"] = F.pad(state["stem.0.weight"], (0, 0, 0, 0, 0, 8))
-        model.load_state_dict(state)
+        model.warm_start(state)
     params = list(model.parameters())
     auxiliary = None
     if args.arrow_weight > 0:
@@ -278,6 +309,9 @@ if __name__ == "__main__":
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--arrow-weight", type=float, default=0.0)
     parser.add_argument("--territory", action="store_true")
+    parser.add_argument(
+        "--context", action="store_true", help="pool global features in each block"
+    )
     parser.add_argument("--memory-fraction", type=float, default=1.0)
     parser.add_argument("--duty-cycle", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)

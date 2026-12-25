@@ -18,6 +18,7 @@ def compare(executable, directory):
         state["head.weight"].shape[1],
         len({k.split(".")[1] for k in state if k.startswith("blocks.")}),
         state["stem.0.weight"].size(1),
+        context=any(k.startswith("context.") for k in state),
     )
     model.load_state_dict(state)
     model.eval()
