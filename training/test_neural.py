@@ -1,0 +1,101 @@
+"""Training regressions. The metadata-only installation has no ML dependencies."""
+
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
+if HAS_ARRAYS:
+    import numpy as np
+    from training import records
+
+
+@unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
+class RecordTests(unittest.TestCase):
+    def test_arrival_maps_distinguish_ties_from_separate_rooms(self):
+        # First row is a corridor from a1 to g1. Both queens reach the
+        # center directly, but kings reach their own halves first.
+        planes = np.zeros((2, 8), dtype=np.uint64)
+        planes[:, 0] = 1
+        planes[:, 1] = 64
+        planes[:, 7] = [62, 54]
+        planes[:, 5] = records.reach(planes[:, 0], planes[:, 7])
+        planes[:, 6] = records.reach(planes[:, 1], planes[:, 7])
+        extra = records.territory(planes)
+        self.assertEqual(extra[0].tolist(), [2, 32, 0, 0, 6, 48, 0, 0])
+        self.assertEqual(extra[1].tolist(), [2, 32, 6, 48, 6, 48, 6, 48])
+
+    def test_future_arrows_rotate_sides_and_stop_at_game_end(self):
+        games = np.repeat([1, 1, 1, 1, 2, 2], 2)
+        outcome = np.repeat([0, 1, 0, 1, 0, 1], 2)
+        planes = np.zeros((12, 8), dtype=np.int64)
+        planes[1::2, 3] = 1
+        planes[:, 2] = np.repeat([0, 2, 6, 14, 0, -(1 << 63)], 2)
+        labels = records.future_arrows(games, planes, outcome)
+        self.assertEqual(
+            labels[::2].tolist(),
+            [[10, 14], [4, 12], [8, 8], [0, 0], [-(1 << 63), -(1 << 63)], [0, 0]],
+        )
+        np.testing.assert_equal(labels[::2], labels[1::2])
+        planes[4:6, 2] = 14
+        with self.assertRaises(ValueError):
+            records.future_arrows(games, planes, outcome)
+
+    def test_symmetries_preserve_planes_rays_and_arrows(self):
+        inverse, mapping = records.symmetry_tables()
+        self.assertEqual(len({tuple(r) for r in inverse}), 8)
+        for t, squares in enumerate(inverse):
+            forward = np.argsort(squares)
+            for src in range(64):
+                self.assertEqual(mapping[t, 4096 + src, 0], 128 + forward[src])
+                for dx, dy in records.DIRECTIONS:
+                    for distance in range(1, 8):
+                        x, y = src % 8 + distance * dx, src // 8 + distance * dy
+                        if not (0 <= x < 8 and 0 <= y < 8):
+                            break
+                        dst = 8 * y + x
+                        a, b, ray = mapping[t, 64 * src + dst]
+                        self.assertEqual((squares[a], squares[b - 64]), (src, dst))
+                        d, n = divmod(ray // 64 - 3, 7)
+                        self.assertEqual((ray % 64, n + 1), (a, distance))
+                        u, v = records.DIRECTIONS[d]
+                        self.assertEqual(
+                            (a % 8 + u * distance, a // 8 + v * distance),
+                            ((b - 64) % 8, (b - 64) // 8),
+                        )
+            self.assertEqual(tuple(mapping[t, records.PAD]), (3840,) * 3)
+
+    def test_reach_stops_at_obstacles_and_edges(self):
+        us = np.array([1, 1 << 63], dtype=np.uint64)
+        blocked = us | np.array([1 << 2, 1 << 61], dtype=np.uint64)
+        a, b = map(int, records.reach(us, ~blocked))
+        self.assertEqual(a & 255, 2)
+        self.assertEqual(b >> 56, 64)
+        self.assertEqual(a.bit_count(), 15)
+        self.assertEqual(b.bit_count(), 15)
+
+    def test_shard_retains_game_and_player_across_both_actions(self):
+        header = records.HEADER.pack
+        entry = records.ENTRY.pack
+        raw = (
+            b"CPAZ01\0\0"
+            + header(17, 15, 15 << 60, 0, 64, 1, 2, 0.0)
+            + entry(0, 8, 3)
+            + entry(1, 9, 1)
+            + header(17, 270, 15 << 60, 0, 8, 1, 1, 0.0)
+            + entry(64, 0, 2)
+        )
+        with tempfile.TemporaryDirectory(dir=".") as tmp:
+            path = Path(tmp) / "game.bin"
+            path.write_bytes(raw)
+            with np.load(records.make_cache(path)) as data:
+                self.assertEqual(data["games"].tolist(), [17, 17])
+                self.assertEqual(data["outcome"].tolist(), [1, 1])
+                self.assertEqual(data["ids"][1, 0], 4096)
+                self.assertEqual(data["planes"][1, 3], 256)
+                self.assertEqual(data["planes"][1, 4], -1)
+                self.assertEqual(data["weights"][0, :2].tolist(), [0.75, 0.25])
+            path.write_bytes(raw[:-1])
+            with self.assertRaises(ValueError):
+                list(records.records(path))
