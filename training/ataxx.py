@@ -6,68 +6,15 @@ from pathlib import Path
 
 import numpy as np
 
+from games.ataxx.verify import Board, JUMPS, SIDE, index
+
 GAME = struct.Struct("<QHB")
 TURN = struct.Struct("<HH")
 ENTRY = struct.Struct("<HI")
-SIDE = 7
-FULL = (1 << 49) - 1
 PAD = 17 * 49
 # Each jump uses one friendly stone and one empty destination. At most 24
 # squares belong to the smaller group. Each destination adds at most one clone.
 MAX_ACTIONS = 24 * 17
-OFFSETS = [
-    (dx, dy) for dy in range(-2, 3) for dx in range(-2, 3) if max(abs(dx), abs(dy)) == 2
-]
-
-
-def ring(square, distance):
-    x, y = square % SIDE, square // SIDE
-    return sum(
-        1 << t
-        for t in range(49)
-        if max(abs(x - t % SIDE), abs(y - t // SIDE)) == distance
-    )
-
-
-NEAR = [ring(i, 1) for i in range(49)]
-FAR = [ring(i, 2) for i in range(49)]
-
-
-def squares(bits):
-    while bits:
-        yield (bits & -bits).bit_length() - 1
-        bits &= bits - 1
-
-
-def reach(bits, masks):
-    result = 0
-    for i in squares(bits):
-        result |= masks[i]
-    return result
-
-
-def features(us, them):
-    empty = FULL ^ (us | them)
-    return (
-        us,
-        them,
-        empty,
-        reach(us, NEAR) & empty,
-        reach(them, NEAR) & empty,
-        reach(us, FAR) & empty,
-        reach(them, FAR) & empty,
-        FULL,
-    )
-
-
-def index(src, dst):
-    if src is None:
-        return dst
-    delta = src % SIDE - dst % SIDE, src // SIDE - dst // SIDE
-    return (1 + OFFSETS.index(delta)) * 49 + dst
-
-
-JUMPS = [{dst: index(src, dst) for dst in squares(FAR[src])} for src in range(49)]
 
 
 @cache
@@ -84,30 +31,6 @@ def symmetry_tables():
             for dst, action in row.items():
                 mapping[t, action, 0] = index(int(transform[src]), int(transform[dst]))
     return inverse, mapping
-
-
-def legal(planes, forbidden, white):
-    us, them, empty, clones = planes[:4]
-    moves = {dst: (None, dst) for dst in squares(clones)}
-    for src in squares(us):
-        for dst in squares(FAR[src] & empty):
-            if forbidden:
-                placed = us ^ (1 << src) ^ (1 << dst)
-                if ((them, placed) if white else (placed, them)) in forbidden:
-                    continue
-            moves[JUMPS[src][dst]] = (src, dst)
-    return moves
-
-
-def terminal(planes, ply):
-    """Score in {0,1,2} from the current player's perspective, or None."""
-    us, them, empty, clones, other, jumps, theirs, _ = planes
-    mobile, opponent = bool(clones | jumps), bool(other | theirs)
-    if mobile and opponent and ply < 401:
-        return None
-    diff = us.bit_count() - them.bit_count()
-    diff += (int(mobile) - int(opponent)) * empty.bit_count()
-    return 1 + (diff > 0) - (diff < 0)
 
 
 def records(path):
@@ -130,15 +53,13 @@ def records(path):
         if game in seen or game >= 2**63 or not 1 <= plies <= 401 or black > 2:
             raise ValueError("Duplicate game ID or invalid Ataxx header")
         seen.add(game)
-        snapshot = us, them = 1 | (1 << 48), (1 << 6) | (1 << 42)
-        history = {}
+        board = Board()
         training = False
         for ply in range(plies):
             white = ply % 2
-            planes = features(us, them)
-            if terminal(planes, ply) is not None:
+            if board.outcome is not None:
                 raise ValueError("Ataxx moves after termination")
-            moves = legal(planes, history.get(snapshot), white)
+            moves = board.moves
             played, count = read(TURN)
             if played not in moves:
                 raise ValueError("Illegal Ataxx action")
@@ -150,21 +71,11 @@ def records(path):
                 if set(ids) != moves.keys() or not visits[ids.index(played)]:
                     raise ValueError("Invalid legal mask or unvisited Ataxx action")
                 training = True
-                yield game, planes, (2 - black if white else black) / 2, ids, visits
+                yield game, board.planes, (2 - black if white else black) / 2, ids, visits
             elif training:
                 raise ValueError("Missing policy after the random opening")
-            src, dst = moves[played]
-            placed = (us | (1 << dst)) ^ (0 if src is None else 1 << src)
-            new = (them, placed) if white else (placed, them)
-            history.setdefault(snapshot, set()).add(new)
-            snapshot = new
-            flips = NEAR[dst] & them
-            us, them = them ^ flips, placed | flips
-        planes = features(us, them)
-        outcome = terminal(planes, plies)
-        if outcome is None and not legal(planes, history.get(snapshot), plies % 2):
-            outcome = 0
-        if outcome != (2 - black if plies % 2 else black):
+            board.advance(played)
+        if board.outcome != (2 - black if plies % 2 else black):
             raise ValueError("Incorrect or premature Ataxx result")
 
 

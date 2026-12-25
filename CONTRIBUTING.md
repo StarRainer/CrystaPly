@@ -16,17 +16,21 @@ cargo test --workspace --all-targets --locked
 cargo test --workspace --doc --locked
 cargo doc --workspace --no-deps --locked
 cargo build --release --workspace --locked
-ruff check training .github/scripts
+ruff check training botzone games .github/scripts
+python -S -m unittest discover -s botzone
 python -m unittest discover -s .github/scripts
 python -m unittest discover -s training
 python -m training configs/amazons.toml
+python -m training configs/ataxx.toml
 ```
 
 Without the optional Python dependencies, the neural tests are skipped.
 For model, export or inference changes, also run the
 [CPU training and parity example](docs/training.md#build-a-small-training-run).
 For player changes, run a [local pair](docs/arena.md#run-a-quick-pair)
-and check that neither bot forfeits.
+and check that neither bot forfeits. Build [single-file submissions](docs/botzone.md#build-a-submission)
+for both games with `--single-run` and `--persistent`. Use a new output
+directory for each build. The commands run offline without an installed Skill.
 
 Include a regression test for a rule change. For performance results, report the
 CPU, build profile, time budget, and positions used. Distinguish fixed-time
@@ -63,8 +67,8 @@ description when opening or editing a PR.
 | Required check | What it exercises |
 | --- | --- |
 | Rust (ubuntu-latest) | Formatting, Clippy, all targets, doctests, release build, Rustdoc links, single-file compilation and paired games in both process modes |
-| Rust (windows-latest) | Formatting, Clippy, all targets, doctests and release build |
-| Python checks | Lint, metadata without extra packages, CPU training tests and Rust/PyTorch parity |
+| Rust (windows-latest) | Formatting, Clippy, all targets, doctests, release build and both standalone players in both modes |
+| Python checks | Lint, metadata without extra packages, CPU training tests, Rust/PyTorch parity and packaging with generated weights |
 | PR policy | Branch, commits, filenames, title and description |
 
 The workflows use generated samples. They require no Botzone account or GPU.

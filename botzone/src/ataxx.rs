@@ -1,8 +1,11 @@
 //! Botzone Ataxx player. Load optional model weights once per process.
 
 mod protocol;
+mod settings;
 
-use crystaply_ataxx::{Board, Square, neural::Evaluator};
+use settings::PlayerConfig;
+
+use crystaply_ataxx::{Board, Turn, neural::Evaluator};
 use crystaply_engine::{Puct, policy_search};
 use std::io;
 use std::time::{Duration, Instant};
@@ -11,46 +14,51 @@ fn apply_line(board: Board, line: &str, first: bool) -> Result<Board, &'static s
     if first && line.split_whitespace().eq(["-1"; 4]) {
         return Ok(board);
     }
-    let mut fields = line.split_whitespace();
-    let mut coord = || fields.next()?.parse::<u8>().ok();
-    let mut square = || Square::new(coord()?, coord()?);
-    let from = square().ok_or("invalid source")?;
-    let to = square().ok_or("invalid destination")?;
-    if fields.next().is_some() {
-        return Err("expected four coordinates");
-    }
+    let Turn { from, to } = line.parse()?;
     board.play(from, to).ok_or("illegal move in Ataxx history")
 }
 
-fn choose(board: Board, budget: Duration, evaluator: &Evaluator) -> Result<String, &'static str> {
-    let result = policy_search(board.clone(), budget, u32::MAX, Puct::default(), |b, a| {
+fn choose(
+    board: Board,
+    budget: Duration,
+    search: Puct,
+    evaluator: &Evaluator,
+) -> Result<Turn, &'static str> {
+    let result = policy_search(board.clone(), budget, u32::MAX, search, |b, a| {
         evaluator.evaluate(b, a)
     })
     .ok_or("no legal Ataxx move")?;
     let (from, to) = board
         .coordinates(result.path[0])
         .ok_or("invalid search result")?;
-    let (x0, y0) = from.xy();
-    let (x1, y1) = to.xy();
-    Ok(format!("{x0} {y0} {x1} {y1}"))
+    Ok(Turn { from, to })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let keep = std::env::var("CRYSTAPLY_KEEP_RUNNING").as_deref() == Ok("1");
-    let millis = std::env::var("CRYSTAPLY_TIME_MS").map_or(Ok(900), |s| s.parse::<u64>())?;
-    let budget = Duration::from_millis(millis);
-    let evaluator = match std::env::var_os("CRYSTAPLY_NN_MODEL") {
-        Some(file) => Evaluator::load(&std::fs::read(file)?)?,
+    let PlayerConfig {
+        model,
+        settings,
+        keep_running,
+    } = PlayerConfig::load()?;
+    let evaluator = match model {
+        Some(bytes) => Evaluator::load(&bytes)?,
         None => Evaluator::default(),
     };
     protocol::play(
         io::stdin().lock(),
         io::stdout().lock(),
         start,
-        keep,
+        keep_running,
         apply_line,
-        |board, clock| choose(board, budget.saturating_sub(clock.elapsed()), &evaluator),
+        |board, clock| {
+            choose(
+                board,
+                settings.budget.saturating_sub(clock.elapsed()),
+                settings.search,
+                &evaluator,
+            )
+        },
     )
 }
 
@@ -67,7 +75,14 @@ mod tests {
             Instant::now(),
             keep,
             apply_line,
-            |board, _| choose(board, Duration::ZERO, &Evaluator::default()),
+            |board, _| {
+                choose(
+                    board,
+                    Duration::ZERO,
+                    Puct::default(),
+                    &Evaluator::default(),
+                )
+            },
         )?;
         Ok(String::from_utf8(output)?)
     }
@@ -87,9 +102,14 @@ mod tests {
                 expected.push_str(&format!("{line}{}\n", protocol::MARKER));
                 history.push_str(&line);
                 if round < 6 {
-                    let reply =
-                        choose(board.clone(), Duration::ZERO, &Evaluator::default()).unwrap();
-                    board = apply_line(board, &reply, false).unwrap();
+                    let reply = choose(
+                        board.clone(),
+                        Duration::ZERO,
+                        Puct::default(),
+                        &Evaluator::default(),
+                    )
+                    .unwrap();
+                    board = apply_line(board, &reply.to_string(), false).unwrap();
                     history.push_str(&format!("{reply}\n"));
                     requests.push_str(&format!("{reply}\r\n"));
                 }
@@ -123,10 +143,11 @@ mod tests {
         let line = choose(
             board.clone(),
             Duration::from_millis(5),
+            Puct::default(),
             &Evaluator::default(),
         )
         .unwrap();
-        let next = apply_line(board.clone(), &line, false).unwrap();
+        let next = apply_line(board.clone(), &line.to_string(), false).unwrap();
         assert_ne!(board.to_move(), next.to_move());
     }
 }

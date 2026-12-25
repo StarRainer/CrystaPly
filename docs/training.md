@@ -167,7 +167,7 @@ evaluation, or `CRYSTAPLY_NN_MODE=value` to use uniform priors with the
 learned value. These modes still run the full network. The local
 [arena](arena.md) passes environment variables to both children. Use separate
 launch environments or a frozen opponent that ignores the model variable.
-The single-file source packager does not include the checkpoint.
+The [offline builder](botzone.md#build-a-submission) keeps weights separate from source.
 
 The public settings are intended for small demonstrations. The local adapter
 accepts optional nonnegative overrides in `CRYSTAPLY_PUCT_EXPLORATION`
@@ -177,36 +177,58 @@ competition settings and trained weights outside version control.
 
 ## Botzone user storage
 
-This optional step uses the `deploy.py` script from the separately installed
-`$botzone` skill. A fresh clone contains no
-`.agents/skills` directory. Check the tool's `prepare --help` output for
-`--data-version` and `--persistent`. Use `--single-run` instead for a Bot
-that exits after each turn. The CI packager only checks a local single-file
-build. Keep the output directory private and use a fresh version name.
+The repository builds the complete submission locally. For example, after
+training an Amazons model, save a private `artifacts/demo/runtime.json` with
+the following fields. The small values here are for testing the file format.
 
-After creating a local runtime JSON file as described below, run the
-following commands from the repository root. They prepare and verify local files.
-
-```sh
-python .agents/skills/botzone/scripts/deploy.py prepare --project . --game Amazons --name CrystaPly --visibility private --persistent --data-version demo-01 --model checkpoints/demo/best.bin --runtime artifacts/demo/runtime.json --out submissions/demo-01 --smoke
-python .agents/skills/botzone/scripts/deploy.py verify submissions/demo-01
+```json
+{
+  "CRYSTAPLY_PUCT_EXPLORATION": 1,
+  "CRYSTAPLY_PUCT_FPU": 0,
+  "CRYSTAPLY_TIME_MS": 10
+}
 ```
 
-The local runtime JSON requires nonnegative finite values for both PUCT
-settings above and a positive integer for `CRYSTAPLY_TIME_MS`. Numeric
-strings are accepted. A local `CRYSTAPLY_NN_MODEL` path is ignored.
-The packager uses the exported model passed to `--model`.
+Both PUCT settings must be finite and nonnegative. The time budget must be
+a positive integer in milliseconds. Numeric strings are accepted. An optional
+`CRYSTAPLY_NN_MODEL` field is ignored. Only `--model` selects the weights.
 
-The generated source selects `data/amazons/demo-01/`. It loads `model.bin`
-and `search.cfg` from that directory and uses both network heads. This mode
-ignores local environment overrides and fails on missing or inconsistent
-files. The default build keeps the existing local behavior.
+```sh
+python -m botzone.package --game Amazons --persistent --data-version demo-01 --model checkpoints/demo/best.bin --runtime artifacts/demo/runtime.json --out build/demo-01
+```
+
+For Ataxx, select `--game Ataxx` and supply its own exported `best.bin`.
+Use `--single-run` for a Bot that exits after each turn. Choose a new version
+for each release. Use up to 48 ASCII letters, digits, hyphens or underscores,
+starting with a letter or digit. Avoid reserved device names.
+
+The example writes `submission.rs`, `build.json`, and a private
+`data/amazons/demo-01/` folder containing `model.bin` and `search.cfg`.
+Ataxx uses `data/ataxx/`. Run the compiled player from the build directory
+so these relative paths resolve. It uses both network heads, ignores local
+environment overrides and rejects missing or inconsistent files.
 
 The 24-byte configuration contains the four bytes `CPS1`, two little-endian
 f32 values (exploration, first-play reduction), a little-endian u64 budget in
 milliseconds, and a little-endian CRC-32 of the model followed by the preceding
-20 configuration bytes. This detects accidental corruption. Verify the SHA-256
-digests against the local manifest after downloading the uploaded files into
-a separate directory with `verify submissions/demo-01 --download-dir <directory>`.
-All Bots on the account can read and write its [user storage](https://www.botzone.org.cn/userfiles).
+20 configuration bytes. This detects accidental corruption. Keep the complete
+bundle and runtime file private. The binary configuration is readable.
+
+## Optional deployment
+
+Use a version of the separately installed Botzone Skill whose
+`deploy.py prepare --help` lists `--bundle`. The example assumes the Skill is
+installed in `.agents/skills/botzone/`. A fresh clone can skip this step.
+These commands prepare a private release directory and verify local files.
+
+```sh
+python .agents/skills/botzone/scripts/deploy.py prepare --bundle build/demo-01 --name CrystaPly --visibility private --out submissions/demo-01
+python .agents/skills/botzone/scripts/deploy.py verify submissions/demo-01
+```
+
+The Skill reads `build.json`, verifies the files and creates `manifest.json`.
+Keep both directories. For a storage build, `ready_to_submit` remains false
+until uploaded files have been downloaded into a separate directory and
+verified with `verify submissions/demo-01 --download-dir <directory>`.
+All Bots on the account share [user storage](https://www.botzone.org.cn/userfiles).
 Keep old directories for previous versions and never publish the local bundle.

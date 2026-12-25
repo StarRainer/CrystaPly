@@ -117,8 +117,7 @@ fn game(
     for turn in &history {
         writeln!(log, "opening\t{turn}")?;
     }
-    let mut sessions = [opts.bots[0].start()?, opts.bots[1].start()?];
-    let mut started = [false; 2];
+    let mut sessions = opts.bots.each_ref().map(Bot::session);
     loop {
         let id = if board.to_move() == Player::Black {
             black
@@ -128,10 +127,8 @@ fn game(
         if board.legal_actions().next().is_none() {
             return Ok((1 - id, None));
         }
-        let bot = &opts.bots[id];
-        let input = request(&history, started[id] && bot.keep);
-        started[id] = true;
-        let (line, elapsed) = match sessions[id].ask(bot, &input, opts.timeout)? {
+        let input = request(&history, sessions[id].is_running());
+        let (line, elapsed) = match sessions[id].ask(&input, opts.timeout)? {
             Ok(reply) => reply,
             Err(fault) => return Ok((1 - id, Some(fault))),
         };

@@ -43,6 +43,39 @@ impl Square {
     }
 }
 
+/// A complete, four-coordinate turn as received from a game record.
+/// Unlike a search [Action], it retains the reported origin of a clone.
+/// Use [super::Board::play] to check occupancy, geometry and repetition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Turn {
+    pub from: Square,
+    pub to: Square,
+}
+
+impl std::str::FromStr for Turn {
+    type Err = &'static str;
+
+    fn from_str(line: &str) -> Result<Self, Self::Err> {
+        let mut fields = line.split_whitespace();
+        let mut coord = || fields.next()?.parse::<u8>().ok();
+        let mut square = || Square::new(coord()?, coord()?);
+        let from = square().ok_or("invalid source")?;
+        let to = square().ok_or("invalid destination")?;
+        if fields.next().is_some() {
+            return Err("expected four coordinates");
+        }
+        Ok(Self { from, to })
+    }
+}
+
+impl std::fmt::Display for Turn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (x, y) = self.from.xy();
+        let (u, v) = self.to.xy();
+        write!(f, "{x} {y} {u} {v}")
+    }
+}
+
 /// Equivalent clones have one representation regardless of their origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Action {

@@ -1,6 +1,6 @@
 //! Verify completed games from a stream of four-coordinate moves.
 //! Separate games with a blank line. Results use Black's perspective.
-use crystaply_ataxx::{Board, Player, Square};
+use crystaply_ataxx::{Board, Player, Turn};
 use crystaply_engine::Game;
 use std::io::{self, BufRead, Write};
 
@@ -27,13 +27,10 @@ fn replay(input: impl BufRead, mut output: impl Write) -> Result<(), Box<dyn std
             board = Board::default();
             continue;
         }
-        let mut fields = line.split_whitespace();
-        let mut coord = || fields.next()?.parse::<u8>().ok();
-        let mut square = || Square::new(coord()?, coord()?);
-        board = square()
-            .zip(square())
-            .filter(|_| fields.next().is_none())
-            .and_then(|(from, to)| board.play(from, to))
+        board = line
+            .parse::<Turn>()
+            .ok()
+            .and_then(|turn| board.play(turn.from, turn.to))
             .ok_or_else(|| format!("invalid Ataxx move on line {}", index + 1))?;
     }
     finish(&board, &mut output)

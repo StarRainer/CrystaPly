@@ -37,38 +37,30 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
-      - name: Check out the pinned Botzone packager
-        if: runner.os == 'Linux'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          repository: StarRainer/CrystaSkills
-          ref: 0acae2632a8076acb7a3b9c6c3336e2fe129134c
-          path: target/crystaskills
-          persist-credentials: false
-      - name: Compile and check the single-file Botzone submission locally
-        if: runner.os == 'Linux'
+          python-version: "3.11"
+      - name: Build and exercise both Botzone players offline
         shell: bash
         run: |
-          packager=target/crystaskills/skills/botzone-deploy/scripts/deploy.py
-          # rustc runs in a temporary directory outside the workspace.
-          toolchain=$(rustup show active-toolchain)
-          export RUSTUP_TOOLCHAIN="${toolchain%% *}"
-          # A zero budget checks the deterministic legal fallback.
-          CRYSTAPLY_TIME_MS=0 python3 "$packager" prepare --project . --game Amazons --name CrystaPly \
-            --out target/submission --smoke
-          python3 "$packager" verify target/submission
-          rustc -D warnings -O target/submission/submission.rs -o target/player
+          python -S -m unittest discover -s botzone
+          for game in Amazons Ataxx; do
+            python -S -m botzone.package --game "$game" --single-run --out "target/$game-single"
+            python -S -m botzone.package --game "$game" --persistent --out "target/$game-keep"
+          done
       - name: Replay single-request and persistent games with both colors
         if: runner.os == 'Linux'
         shell: bash
         env:
           CRYSTAPLY_TIME_MS: "20"
         run: |
+          rustc -D warnings -O target/Amazons-single/submission.rs -o target/player
+          rustc -D warnings -O target/Amazons-keep/submission.rs -o target/persistent
           target/release/crystaply-arena \
             target/player target/release/crystaply-botzone target/smoke --plies 0
           target/release/crystaply-arena --report target/smoke | grep -F 'faults_A=0 faults_B=0'
           CRYSTAPLY_KEEP_RUNNING=1 CRYSTAPLY_SEARCH=uct target/release/crystaply-arena \
-            target/player target/release/crystaply-botzone target/tree-smoke --keep-a --keep-b
+            target/persistent target/release/crystaply-botzone target/tree-smoke --keep-a --keep-b
           target/release/crystaply-arena --report target/tree-smoke | grep -F 'faults_A=0 faults_B=0'
 
   python:
@@ -87,7 +79,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install ruff==0.14.14
-      - run: ruff check training .github/scripts
+      - run: ruff check training botzone games .github/scripts
       - name: Check the standard-library-only installation
         run: |
           python -S -m unittest discover -s training
@@ -124,3 +116,12 @@ jobs:
           python -m training.fit --game ataxx target/next.bin --device cpu --resume target/ataxx/best.pt \
             --context --output target/next
           python -m training.parity "$examples/ataxx_infer" target/next
+      - name: Package the generated neural players with separate storage files
+        run: |
+          echo '{"CRYSTAPLY_PUCT_EXPLORATION":1,"CRYSTAPLY_PUCT_FPU":0,"CRYSTAPLY_TIME_MS":10}' > target/runtime.json
+          for mode in persistent single-run; do
+            python -S -m botzone.package --game Amazons --"$mode" --out "target/neural-amazons-$mode" \
+              --model target/context/best.bin --runtime target/runtime.json --data-version ci
+            python -S -m botzone.package --game Ataxx --"$mode" --out "target/neural-ataxx-$mode" \
+              --model target/next/best.bin --runtime target/runtime.json --data-version ci
+          done

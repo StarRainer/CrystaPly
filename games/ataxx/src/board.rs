@@ -315,6 +315,21 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_circular_move_loses_even_with_a_material_majority() {
+        // Only the corner is empty. Black can reach it by five different jumps.
+        let white = NEAR[0];
+        let mut board = position(FULL ^ white ^ 1, white, 60);
+        let replies: Vec<_> = board.legal_actions().map(|a| board.placed(a)).collect();
+        assert_eq!(replies.len(), 5);
+        for next in replies {
+            board.previous.extend([board.snapshot, next]);
+        }
+        assert_eq!(board.final_counts(), None);
+        assert!(board.legal_actions().next().is_none());
+        assert_eq!(board.outcome(), Some(Outcome::Loss));
+    }
+
+    #[test]
     fn limit_counts_stones_without_filling_empty_squares() {
         let b = Board {
             ply: 400,

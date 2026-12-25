@@ -72,7 +72,16 @@ Use the [Amazons board](../games/amazons/src/board.rs) and
 [opening tests](../games/amazons/tests/opening.rs) as examples. Keep game
 identifiers, coordinate formats and feature planes out of the engine.
 The arena and default Botzone binary select Amazons. The Ataxx binary
-uses the same [protocol](../botzone/src/protocol.rs) with its own move parser.
+uses the same [protocol](../botzone/src/protocol.rs) and [runtime settings](../botzone/src/settings.rs).
+Its [Turn](../games/ataxx/src/action.rs) preserves the source of a clone for
+validation. Search can then treat equivalent clones as a single action.
+
+For [standalone builds](botzone.md#build-a-submission), register the entry
+file and independent game verifier in [the builder](../botzone/package.py).
+The verifier supplies the first-turn sentinel, initial board, move validation
+and terminal check. Ataxx also uses its [Python rules](../games/ataxx/verify.py)
+to replay training records. Keep process management and restart checks in
+[the shared smoke test](../botzone/smoke.py).
 
 ## Search
 

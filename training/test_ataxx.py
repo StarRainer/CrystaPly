@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from games.ataxx import verify as rules
+
 HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
 if HAS_ARRAYS:
     from training import ataxx as ax
@@ -16,8 +18,8 @@ def game(number, result=2):
     data = bytearray(ax.GAME.pack(number, len(moves), result))
     us, them = 1 | (1 << 48), (1 << 6) | (1 << 42)
     for src, dst in moves:
-        actions = ax.legal(ax.features(us, them), None, False)
-        played = ax.index(src, dst)
+        actions = rules.legal(rules.features(us, them), None, False)
+        played = rules.index(src, dst)
         data.extend(ax.TURN.pack(played, len(actions)))
         for index in actions:
             data.extend(ax.ENTRY.pack(index, int(index == played)))
@@ -25,6 +27,24 @@ def game(number, result=2):
         if src is not None:
             them ^= 1 << src
     return data
+
+
+class ReplayTests(unittest.TestCase):
+    def test_coordinate_moves_check_source_and_forbid_repeated_transitions(self):
+        board = rules.initial_board()
+        for bad in ("0 0 7 1", "1 0 1 1", "0 0 3 0", "0 0 1 1 2"):
+            self.assertFalse(rules.play_move(board, 0, bad))
+        for i, move in enumerate(("0 0 2 0", "6 0 4 0", "2 0 0 0", "4 0 6 0")):
+            self.assertTrue(rules.play_move(board, i % 2, move))
+        self.assertFalse(rules.play_move(board, 0, "0 0 2 0"))
+        self.assertTrue(rules.play_move(board, 0, "0 0 1 0"))
+
+    def test_last_capture_ends_replay(self):
+        board = rules.initial_board()
+        for i, move in enumerate(("0 0 2 0", "0 6 2 4", "2 0 4 0", "2 4 4 2", "4 0 5 1")):
+            self.assertTrue(rules.play_move(board, i % 2, move))
+        self.assertEqual(board.outcome, 0)
+        self.assertFalse(rules.play_move(board, 1, "6 0 5 0"))
 
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
@@ -52,19 +72,19 @@ class AtaxxTests(unittest.TestCase):
             mapped = row.argsort().tolist()
             self.assertEqual(mapping[rotation, ax.PAD, 0], 18 * 49)
             self.assertEqual(mapping[rotation, :49, 0].tolist(), mapped)
-            for src, jumps in enumerate(ax.JUMPS):
+            for src, jumps in enumerate(rules.JUMPS):
                 for dst, index in jumps.items():
                     self.assertEqual(
-                        mapping[rotation, index, 0], ax.index(mapped[src], mapped[dst])
+                        mapping[rotation, index, 0], rules.index(mapped[src], mapped[dst])
                     )
 
     def test_repeated_pre_conversion_transition_is_masked(self):
         us, them = 1 | (1 << 48), (1 << 6) | (1 << 42)
-        planes = ax.features(us, them)
+        planes = rules.features(us, them)
         banned = {(us ^ 5, them)}
-        legal = ax.legal(planes, banned, False)
-        self.assertNotIn(ax.index(0, 2), legal)
-        self.assertIn(ax.index(0, 14), legal)
+        legal = rules.legal(planes, banned, False)
+        self.assertNotIn(rules.index(0, 2), legal)
+        self.assertIn(rules.index(0, 14), legal)
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "requires torch")
     def test_training_uses_one_logit_per_move_and_game_disjoint_splits(self):

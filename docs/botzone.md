@@ -9,6 +9,43 @@ The [Ataxx binary](ataxx.md) shares the protocol loop and uses four
 coordinates. It can load [Ataxx weights](ataxx.md#train-and-play) through
 `CRYSTAPLY_NN_MODEL`. The examples below apply to Amazons.
 
+## Build a submission
+
+From the repository root, use Python 3.11+ and the pinned Rust toolchain.
+These commands work in PowerShell and Bash with no extra Python packages,
+Botzone account or installed Skill. Each build needs an unused directory.
+
+```sh
+python -m botzone.package --game Amazons --single-run --out build/amazons
+python -m botzone.package --game Ataxx --persistent --out build/ataxx
+```
+
+Both games support both modes. Choose `--single-run` for a fresh process
+each turn or `--persistent` for a Bot with keep-running enabled on the site.
+The selected mode is fixed in the generated source. Omitting the game and
+mode builds a single-request Amazons player. A [neural build](training.md#botzone-user-storage)
+requires an explicit mode, a model, a runtime file and a storage version.
+
+The [builder](../botzone/package.py) inlines the engine, one game's rules
+and its adapter into `submission.rs`. It compiles that source with
+`rustc -D warnings -O` in isolation and checks a legal opening. Persistent
+builds also exercise both colors over live pipes, check the marker without
+closing stdin, and restart from full history. Storage tests remove temporary
+copies of the resources to check missing files and in-memory reuse.
+
+Look for `compiled+opening` or `compiled+persistent` and a path to `build.json`.
+This file records the game, protocol, checks, input sources and SHA-256
+digests. Keep it with `submission.rs` and any `data/` tree. A failed check
+produces no checked bundle. To retry, fix the reported problem and choose a
+fresh output path if the old one exists.
+
+Baseline checks use a zero search budget to exercise the legal fallback.
+The standalone baseline still accepts local search and timing options at
+runtime. Storage-backed players read the packaged settings. The checks
+establish compatibility with the local protocol. They do not measure strength
+or upload files. See [optional deployment](training.md#optional-deployment)
+for the handoff.
+
 ## Example
 
 The first line is the player's round number `n`. The next `2n − 1` lines
@@ -43,7 +80,6 @@ It uses no saved data or global data.
 
 For a [storage-backed submission](training.md#botzone-user-storage), select
 the process mode when packaging. Match the Bot's keep-running setting.
-Check the marker and a second response with stdin still open before deploying.
 The storage-backed player ignores local environment options.
 
 ## Search

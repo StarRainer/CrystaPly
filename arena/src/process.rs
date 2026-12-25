@@ -71,10 +71,11 @@ impl Bot {
         Ok(Worker { child, replies })
     }
 
-    pub fn start(&self) -> io::Result<Session> {
-        Ok(Session {
-            active: if self.keep { Some(self.spawn()?) } else { None },
-        })
+    pub fn session(&self) -> Session<'_> {
+        Session {
+            bot: self,
+            active: None,
+        }
     }
 }
 
@@ -85,32 +86,38 @@ pub enum Fault {
     Illegal,
 }
 
-pub struct Session {
+pub struct Session<'a> {
+    bot: &'a Bot,
     active: Option<Worker>,
 }
 
-impl Session {
+impl Session<'_> {
+    pub fn is_running(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub fn ask(
         &mut self,
-        bot: &Bot,
         request: &str,
         limit: Duration,
     ) -> io::Result<Result<(String, Duration), Fault>> {
-        let mut single;
-        let worker = match &mut self.active {
-            Some(running) => running,
-            None => {
-                single = bot.spawn()?;
-                &mut single
-            }
+        // A bot may start its own clock at process entry. Spawn it only on its turn.
+        let mut single = None;
+        let slot = if self.bot.keep {
+            &mut self.active
+        } else {
+            &mut single
         };
-        // Both processes start outside the per-move clock.
+        let worker = match slot {
+            Some(running) => running,
+            None => slot.insert(self.bot.spawn()?),
+        };
         let started = Instant::now();
         let input = worker.child.stdin.as_mut().unwrap();
         if input.write_all(request.as_bytes()).is_err() {
             return Ok(Err(Fault::Protocol));
         }
-        if !bot.keep {
+        if !self.bot.keep {
             drop(worker.child.stdin.take());
         }
         let result = worker
@@ -129,6 +136,20 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_waits_for_its_first_request_before_launching() {
+        for keep in [true, false] {
+            let bot = Bot {
+                executable: PathBuf::from("missing-player/no-such-bot"),
+                keep,
+            };
+            let mut session = bot.session();
+            assert!(!session.is_running());
+            assert!(session.ask("1\n", Duration::from_secs(1)).is_err());
+            assert!(!session.is_running());
+        }
+    }
 
     #[test]
     fn persistent_messages_are_framed_and_bounded() {
