@@ -29,6 +29,7 @@ name = "crystaply-botzone"
 version = "0.1.0"
 dependencies = [
  "crystaply-amazons",
+ "crystaply-ataxx",
  "crystaply-engine",
 ]
 

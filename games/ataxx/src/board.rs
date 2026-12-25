@@ -102,6 +102,12 @@ impl Board {
         (own, other, FULL ^ (own | other))
     }
 
+    /// Immediate change in stone difference for a generated action.
+    pub fn material_gain(&self, action: Action) -> u32 {
+        let flips = NEAR[action.target.index()] & self.pieces(self.to_move().opponent());
+        2 * flips.count_ones() + u32::from(action.source.is_none())
+    }
+
     /// Count after the platform awards all remaining empty squares to the
     /// only mobile side. If both can move, only the ply limit ends play.
     pub fn final_counts(&self) -> Option<[u32; 2]> {

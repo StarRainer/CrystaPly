@@ -11,6 +11,10 @@ class GameConfigTests(unittest.TestCase):
         expected = GameConfig("amazons", 8, 8, ("move", "shoot"))
         self.assertEqual(GameConfig.load(path), expected)
 
+    def test_ataxx(self):
+        path = Path(__file__).resolve().parents[1] / "configs" / "ataxx.toml"
+        self.assertEqual(GameConfig.load(path), GameConfig("ataxx", 7, 7, ("move",)))
+
     def test_malformed_game(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "test.toml"
