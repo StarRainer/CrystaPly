@@ -6,7 +6,8 @@ It reads the declared history and writes six space-separated coordinates.
 The executable makes no network requests.
 
 The [Ataxx binary](ataxx.md) shares the protocol loop and uses four
-coordinates. The examples and model settings below apply to Amazons.
+coordinates. It can load [Ataxx weights](ataxx.md#train-and-play) through
+`CRYSTAPLY_NN_MODEL`. The examples below apply to Amazons.
 
 ## Example
 

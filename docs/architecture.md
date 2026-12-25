@@ -5,9 +5,9 @@ has five packages and uses only the Rust standard library.
 
 | Package | Responsibility | Depends on |
 | --- | --- | --- |
-| [crystaply-engine](../engine/src/lib.rs) | Game interfaces, alpha-beta, UCT and PUCT | — |
+| [crystaply-engine](../engine/src/lib.rs) | Game interfaces, search and residual inference | — |
 | [crystaply-amazons](../games/amazons/src/lib.rs) | Board, turns, evaluation and neural inference | engine |
-| [crystaply-ataxx](../games/ataxx/src/lib.rs) | Ataxx rules, position history and policy indices | engine |
+| [crystaply-ataxx](../games/ataxx/src/lib.rs) | Ataxx rules, history, policy indices and neural evaluation | engine |
 | [crystaply-botzone](../botzone/src/protocol.rs) | Player settings, history, per-turn clocks and process I/O | engine, amazons, ataxx |
 | [crystaply-arena](arena.md) | Launch local players and validate paired games | engine, amazons |
 
@@ -108,7 +108,9 @@ loss requires every legal action to lose. A draw requires every action to be
 resolved and the best one to draw. At the time limit, a proven win
 takes priority over a more frequently visited, unresolved action.
 
-The [Amazons model](../games/amazons/src/neural.rs) handles spatial features,
-action indexing and CPU inference. It reads frozen weights exported from
-[Python](training.md). The shared search has no knowledge of board size,
-piece types or network architecture.
+[Amazons](../games/amazons/src/neural.rs) and [Ataxx](../games/ataxx/src/neural.rs)
+each define their spatial features, model signatures and policy projections.
+Both use the [CPU kernels](../engine/src/neural.rs) to evaluate frozen weights
+exported from [Python](training.md). The kernels clear the extra row and
+column after each convolution on a 7×7 board, and global context pools only
+playable squares. Search is independent of board size and network architecture.

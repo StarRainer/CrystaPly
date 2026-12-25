@@ -1,8 +1,10 @@
 # Botzone Ataxx
 
 Run the [Ataxx player](../botzone/src/ataxx.rs) from the workspace root.
-It uses the shared PUCT search with a material prior and a stone-difference
-value. It runs offline on a CPU without weights.
+The shared PUCT search runs offline on a CPU. It uses a material prior
+and a stone-difference value by default. To play a trained network, set
+`CRYSTAPLY_NN_MODEL` to the path of an Ataxx `best.bin` before launch.
+The player reads the weights once and rejects missing or incompatible files.
 
 ```powershell
 @('1', '-1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone --bin crystaply-ataxx-bot
@@ -76,9 +78,53 @@ concrete source in a replay and `Board::coordinates` to emit one.
 
 Apply the same `Symmetry` to a position and each action before indexing
 visit counts. This rotates or reflects both ends of jumps and retains the
-history needed to compute the mask. A future evaluator can fill the
-legal logits in `policy_search` and return a value in [−1, 1]. The existing
-Amazons model, exporter, arena and automated project packager target Amazons.
+history needed to compute the mask. The [network](../games/ataxx/src/neural.rs)
+takes eight bit planes in order. They contain own stones, opposing stones,
+empty squares, own and opposing clone destinations, own and opposing jump
+destinations, and the board mask. Reach is geometric. Search filters out
+forbidden transitions using history. Plane 17 of the output gives the
+value logit averaged over all 49 cells. Search receives a value in [−1, 1].
+
+## Train and play
+
+Install the [training dependencies](training.md#build-a-small-training-run)
+first. Run these small CPU checks from the workspace root. On Windows add
+`.exe` to Rust executable paths. Use fresh filenames on each run.
+
+```sh
+cargo build --release --locked -p crystaply-ataxx --examples
+python -c "from pathlib import Path; Path('datasets').mkdir(exist_ok=True)"
+target/release/examples/ataxx_selfplay datasets/first.bin 0 40 32 2
+python -m training.fit --game ataxx datasets/first.bin --device cpu --output checkpoints/first
+python -m training.parity target/release/examples/ataxx_infer checkpoints/first
+target/release/examples/ataxx_selfplay datasets/second.bin 40 40 8 2 checkpoints/first/best.bin
+python -m training.fit --game ataxx datasets/second.bin --device cpu --resume checkpoints/first/best.pt --output checkpoints/second
+python -m training.parity target/release/examples/ataxx_infer checkpoints/second
+```
+
+`ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL]` always uses
+PUCT. Supplying an exported model switches both sides to neural evaluation.
+The generator records random opening moves for replay and skips their
+training targets. Thereafter it samples from visit counts, using a proven
+result when available. A proven win or draw puts all target mass on the
+selected action. The [reader](../training/ataxx.py) verifies the full
+action list, played moves and final result before caching the shard. Each
+target uses the player to move, with a draw worth 0.5.
+
+Keep game IDs disjoint. IDs divisible by 20 are held out as full games.
+`--resume` initializes a fresh optimizer. The shared trainer supports
+augmentation, global context, [growth and distillation](training.md).
+Arrow and territory targets apply only to Amazons. The Rust signatures
+`CPAXNET1` and `CPAXNET2` identify plain and context models. Check parity
+for each export before comparing strength under matched search budgets.
+
+To try the second checkpoint in PowerShell, set the variable below and
+run the first-turn command above. Clear it before playing without weights
+or switching games. The local arena and automated packager target Amazons.
+
+```powershell
+$env:CRYSTAPLY_NN_MODEL = "checkpoints/second/best.bin"
+```
 
 ## Checks
 

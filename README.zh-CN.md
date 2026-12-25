@@ -2,7 +2,7 @@
 
 [English](README.md) · [架构设计](docs/architecture.md) · [参与贡献](CONTRIBUTING.md)
 
-CrystaPly 是一套面向多种棋类的 Rust 引擎，支持 Botzone 的 [8×8 亚马逊棋](https://wiki.botzone.org.cn/index.php?title=Amazons)和 [7×7 同化棋](docs/ataxx.md)。两个棋种共用树搜索和简单交互流程。亚马逊棋默认使用 Alpha-Beta 和领地评估，可以加载神经网络。同化棋使用 PUCT 和按子数计算的基础评估。
+CrystaPly 是一套面向多种棋类的 Rust 引擎，支持 Botzone 的 [8×8 亚马逊棋](https://wiki.botzone.org.cn/index.php?title=Amazons)和 [7×7 同化棋](docs/ataxx.md)。两个棋种共用树搜索、神经网络训练和简单交互流程。亚马逊棋默认使用 Alpha-Beta 和领地评估，同化棋默认使用 PUCT 和子数评估。两者都可以加载各自的神经网络。
 
 ## 走出第一手
 
@@ -30,7 +30,7 @@ printf '1\n-1 -1 -1 -1 -1 -1\n' | cargo run --quiet --release --locked -p crysta
 @('1', '-1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone --bin crystaply-ataxx-bot
 ```
 
-输入和输出的四个数依次是起点和终点的横纵坐标。详见[同化棋的循环规则、策略编码和验证方法](docs/ataxx.md)。
+输入和输出的四个数依次是起点和终点的横纵坐标。详见[同化棋的循环规则、策略编码和验证方法](docs/ataxx.md)。按[自对弈训练指南](docs/ataxx.md#train-and-play)生成模型后，将 `CRYSTAPLY_NN_MODEL` 设为同化棋 `best.bin` 的路径即可加载。
 
 ## 接下来可以做什么
 

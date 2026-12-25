@@ -6,7 +6,7 @@ CrystaPly is a Rust engine for turn-based board games. It supports
 [8×8 Amazons](https://wiki.botzone.org.cn/index.php?title=Amazons) and
 [7×7 Ataxx](docs/ataxx.md) on Botzone. Both use the same tree search and
 Simple I/O loop. Amazons defaults to alpha-beta with a territory heuristic
-and can load a trained network. Ataxx uses PUCT with a material evaluator.
+and Ataxx defaults to PUCT with a material evaluator. Both can use a trained network.
 
 ## Play the first turn
 
@@ -40,7 +40,8 @@ Ataxx takes four coordinates per move. Run Black's first turn in PowerShell.
 ```
 
 See the [Ataxx guide](docs/ataxx.md) for Bash, the repetition rule and
-the policy layout. The default binary still plays Amazons.
+the policy layout. [Train an Ataxx network](docs/ataxx.md#train-and-play)
+and load it with `CRYSTAPLY_NN_MODEL`. The default binary still plays Amazons.
 
 ## Next steps
 
