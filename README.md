@@ -1,0 +1,51 @@
+# CrystaPly
+
+[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
+
+CrystaPly is a Rust board game engine designed to share search and evaluation
+across games. Its first ruleset is [8×8 Amazons on Botzone](https://wiki.botzone.org.cn/index.php?title=Amazons).
+
+The current build generates legal moves, replays game histories, and returns the
+first legal turn for protocol testing. Search, inference, and model training are
+planned. The local checks require neither a GPU nor a Botzone account.
+
+## Quick start
+
+Install Rust with [rustup](https://rustup.rs/) and use Python 3.11 or later.
+The workspace pins Rust 1.94.1. From the repository root, run
+
+```sh
+cargo test --workspace --locked
+python -m training configs/amazons.toml
+```
+
+The tests check all 1,232 legal opening turns and the 1,331,198 possible
+two-turn sequences. The Python command validates the game configuration.
+
+To try the [Botzone adapter](docs/botzone.md), send it the first request for Black.
+
+```sh
+printf '1\n-1 -1 -1 -1 -1 -1\n' | cargo run --quiet --locked -p crystaply-botzone
+```
+
+In PowerShell, use
+
+```powershell
+@('1', '-1 -1 -1 -1 -1 -1') | cargo run --quiet --locked -p crystaply-botzone
+```
+
+The response `2 0 0 0 1 0` moves the queen from (2, 0) to (0, 0) and shoots
+an arrow to (1, 0).
+
+## Repository
+
+| Path | Purpose |
+| --- | --- |
+| [engine](engine/) | Shared game interface |
+| [games/amazons](games/amazons/) | Bitboards, rules, move generation, and regression tests |
+| [botzone](botzone/) | Local single-request Simple I/O adapter |
+| [training](training/) and [configs](configs/) | [Python configuration checks](docs/training.md) |
+
+## License
+
+[MIT](LICENSE)

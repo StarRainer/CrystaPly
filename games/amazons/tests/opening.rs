@@ -1,0 +1,52 @@
+use crystaply_amazons::{Action, Board, Player, Square};
+use crystaply_engine::Game;
+
+#[test]
+fn opening_has_60_queen_moves_and_1232_complete_turns() {
+    let board = Board::default();
+    assert_eq!(board.to_move(), Player::Black);
+    assert_eq!(board.legal_actions().count(), 60);
+    let mut turns = 0;
+    for action in board.legal_actions() {
+        let Action::Move { from, .. } = action else {
+            panic!("the first action must move a queen");
+        };
+        let moved = board.after(action).unwrap();
+        assert_eq!(moved.to_move(), Player::Black);
+        assert!(moved.after(action).is_none());
+        let shot = moved.after(Action::Shoot { to: from }).unwrap();
+        assert_eq!(shot.to_move(), Player::White);
+        turns += moved.legal_actions().count();
+    }
+    assert_eq!(turns, 1232);
+}
+
+#[test]
+fn second_turn_matches_the_reference_move_count() {
+    let board = Board::default();
+    let mut sequences = 0;
+    for action in board.legal_actions() {
+        let moved = board.after(action).unwrap();
+        for shot in moved.legal_actions() {
+            let white = moved.after(shot).unwrap();
+            for reply in white.legal_actions() {
+                sequences += white.after(reply).unwrap().legal_actions().count();
+            }
+        }
+    }
+    assert_eq!(sequences, 1_331_198);
+}
+
+#[test]
+fn invalid_coordinates_wrong_phase_and_blocked_rays_are_rejected() {
+    assert!(Square::new(8, 0).is_none());
+    assert!(Square::new(0, 255).is_none());
+    let board = Board::default();
+    let from = Square::new(2, 0).unwrap();
+    assert!(board.after(Action::Shoot { to: from }).is_none());
+    // The queen on (5, 0) blocks both landing there and moving through it.
+    for x in [2, 5, 6, 7] {
+        let to = Square::new(x, 0).unwrap();
+        assert!(board.after(Action::Move { from, to }).is_none());
+    }
+}

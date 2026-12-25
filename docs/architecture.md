@@ -1,0 +1,37 @@
+# Architecture
+
+CrystaPly separates game decisions from platform messages. The Cargo workspace
+has three packages and uses only the Rust standard library.
+
+| Package | Responsibility | Depends on |
+| --- | --- | --- |
+| [crystaply-engine](../engine/src/game.rs) | Shared `Game` interface | — |
+| [crystaply-amazons](../games/amazons/src/lib.rs) | Board, legal actions, and transitions | engine |
+| [crystaply-botzone](../botzone/src/main.rs) | Parse a request, replay history, and print a turn | engine, amazons |
+
+## Actions and turns
+
+A game chooses its own player and action types. A position exposes
+`to_move()`, `legal_actions()`, and `after(action)`. An illegal action returns
+`None` and the original position stays intact.
+
+In Amazons, a queen move leaves the moving player in control. The board remembers
+which queen must shoot. The shot places an arrow and passes control to the
+opponent. A future search must check the player at both ends of an edge before
+changing the perspective of a value estimate.
+
+The [board](../games/amazons/src/board.rs) stores three 64-bit masks for black
+queens, white queens, and arrows. A square at `(x, y)` maps to bit `8 * y + x`.
+The two phases share the [same ray generator](../games/amazons/src/movegen.rs).
+A shot can land on the square the queen just vacated.
+
+## Extending the workspace
+
+For a new game, add a package under `games/`, register it in the root workspace,
+implement `Game`, and test its turn boundaries. Add the corresponding platform
+format and a training configuration when needed. Keep game identifiers out of
+the shared engine.
+
+Search, inference, self-play, and arena code can be added as engine modules
+when their interfaces are agreed. The current adapter uses a deterministic
+first legal move to make protocol tests reproducible.

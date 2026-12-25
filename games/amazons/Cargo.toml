@@ -1,0 +1,11 @@
+[package]
+name = "crystaply-amazons"
+description = "Rules for the 8x8 Game of the Amazons"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crystaply-engine.workspace = true

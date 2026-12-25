@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ruff_cache/
+.pytest_cache/
+/build/
+/dist/
+
+# Local training and competition output
+/artifacts/
+/checkpoints/
+/datasets/
+/experiments/
+/submissions/
+
+# Local tools and credentials
+/.agents/
+/.codex/
+.idea/
+.vscode/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

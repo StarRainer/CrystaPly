@@ -1,0 +1,14 @@
+[workspace]
+members = ["engine", "games/amazons", "botzone"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+repository = "https://github.com/StarRainer/CrystaPly"
+
+[workspace.dependencies]
+crystaply-engine = { path = "engine" }
+crystaply-amazons = { path = "games/amazons" }
