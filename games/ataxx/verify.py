@@ -118,6 +118,10 @@ def initial_board():
     return Board()
 
 
+def finished(board):
+    return board.outcome is not None
+
+
 def play_move(board, seat, line):
     if seat != board.ply % 2 or not re.fullmatch(r"[0-6](?:[ \t]+[0-6]){3}", line.strip()):
         return False
