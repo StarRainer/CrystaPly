@@ -41,6 +41,22 @@ The visit count applies to queen moves. Shots receive half as many simulations,
 with a minimum of one. Solved winning positions put their target mass on a
 proven win. Both stages of a turn receive the same game outcome.
 
+The following optional switches change self-play while preserving the shard
+format and the full search distribution for each decision. A turn consists
+of a queen move and its shot. Count turns from zero, including the random
+opening.
+
+- `--deepen BEFORE ONE_IN FACTOR` multiplies the budget by `FACTOR` on
+  average once per `ONE_IN` decisions before turn `BEFORE`. The teacher
+  draws separately for each move and shot.
+- `--sharpen AFTER ONE_IN` starts at turn `AFTER`. Sample proportionally
+  to visits once per `ONE_IN` decisions on average and take the most
+  visited action otherwise.
+
+Use positive integers for the frequencies and multiplier. With both switches
+omitted, the default sampler keeps its original seed sequence. Compare models
+on the same held-out games when changing the sampling distribution.
+
 Use a fresh file for each run and disjoint ranges of game IDs. Include multiple
 files as positional arguments to `training.fit`. Every game whose ID is
 divisible by 20 goes to validation. Rotations and reflections transform the
