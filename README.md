@@ -6,8 +6,9 @@ CrystaPly is a Rust board game engine designed to share search and evaluation
 across games. Its first ruleset is [8×8 Amazons on Botzone](https://wiki.botzone.org.cn/index.php?title=Amazons).
 
 The current build replays game histories and searches legal turns using
-iterative deepening and a territory evaluation. Inference and model training
-are planned. Local checks require neither a GPU nor a Botzone account.
+iterative deepening and a territory evaluation. An optional [neural player](docs/training.md)
+uses a policy and value network trained in Python and evaluated in Rust.
+The default checks require neither a GPU nor a Botzone account.
 
 ## Quick start
 
@@ -48,7 +49,7 @@ the default alpha-beta player. See [local comparisons](docs/arena.md).
 | [games/amazons](games/amazons/) | Bitboards, rules, move generation, and regression tests |
 | [botzone](botzone/) | Local single-request Simple I/O adapter |
 | [arena](docs/arena.md) | Paired local matches and replay validation |
-| [training](training/) and [configs](configs/) | [Python configuration checks](docs/training.md) |
+| [training](training/) and [configs](configs/) | [Configuration checks, training and export](docs/training.md) |
 
 ## License
 

@@ -1,4 +1,4 @@
-# Training configuration
+# Local training and inference
 
 Use Python 3.11 or later from the repository root. The configuration checker
 uses the standard library and runs on a CPU.
@@ -15,6 +15,88 @@ Invalid configuration produces a diagnostic and a nonzero exit code.
 dimensions, and ordered decision phases. These describe the Rust ruleset.
 Changing the metadata alone cannot change the board or the legal moves.
 
-The current Python entry point only validates configuration. Model architecture,
-training, and weight export are pending. Keep local datasets in `datasets/`,
-checkpoints in `checkpoints/`, and generated artifacts in `artifacts/`.
+## Build a small training run
+
+Use an isolated Python environment. Install the optional dependencies with
+`python -m pip install ".[neural]"`. A CPU can run the small example below.
+For larger runs, use a CUDA-enabled PyTorch installation. Keep generated
+data and models in the ignored directories below.
+
+```sh
+cargo build --locked --release -p crystaply-amazons --examples
+cargo build --locked --release -p crystaply-botzone
+python -c "from pathlib import Path; Path('datasets').mkdir(exist_ok=True)"
+target/release/examples/distill datasets/demo.bin 0 40 128 2
+python -m training.fit datasets/demo.bin --epochs 2 --output checkpoints/demo
+python -m training.parity target/release/examples/infer checkpoints/demo
+```
+
+On Windows, append `.exe` to the executable names. The example exercises the
+pipeline with a small sample. Measure playing strength separately.
+
+`distill FILE START_ID GAMES VISITS WORKERS [MODEL]` starts from the standard
+board, varies the opening and generates one record per decision. It uses UCT
+by default. An optional exported model switches the teacher to neural PUCT.
+The visit count applies to queen moves. Shots receive half as many simulations,
+with a minimum of one. Solved winning positions put their target mass on a
+proven win. Both stages of a turn receive the same game outcome.
+
+Use a fresh file for each run and disjoint ranges of game IDs. Include multiple
+files as positional arguments to `training.fit`. Every game whose ID is
+divisible by 20 goes to validation. Rotations and reflections transform the
+training inputs and action labels together. Leave match openings out of
+training and choose them independently of model selection.
+
+## Inspect and use a checkpoint
+
+The trainer writes a new directory containing run settings, validation metrics
+and the best PyTorch state (`best.pt`) and Rust weights (`best.bin`). Use
+`--resume PATH_TO_BEST_PT` with the same width and block count to initialize
+a new training run. Optimizer state starts fresh. The parity command checks
+the value and every legal action logit on a deterministic set of positions.
+
+The input planes describe friendly and opposing queens, arrows, the shooting
+queen, the shot phase, the two sides' immediate reachable squares and empty
+squares. Each queen move adds origin, destination and direction-distance
+logits. Shots use a destination logit. The model normalizes scores over legal
+actions only. A pooled logit gives the win probability for the current player.
+
+With `--territory`, both runtimes add eight planes. These mark adjacent
+destinations, squares reached first by queen movement, squares reached first
+by king movement, and squares reachable by only one side. Each pair lists
+the current player first. The distance maps keep obstacles fixed. Equal
+arrivals are neutral. Resuming an eight-plane model initializes the new
+input weights to zero. The model file identifies the required feature set.
+
+The optional `--arrow-weight` enables a training-only head that predicts which
+side will shoot into each square. The labels come from later boards in the
+same game. Already blocked squares, unused squares and the unobserved last
+shot are excluded. The exported model has the same shape with or without
+this loss. Validation and checkpoint selection use the policy and value only.
+
+Use `--device cpu` for a CPU run. On CUDA, `--memory-fraction` limits the
+PyTorch caching allocator's share of device memory. `--duty-cycle` inserts
+rest periods between groups of training batches. Both accept fractions in
+(0, 1] and default to 1. Neither setting enforces a hardware power limit.
+
+To run the model locally in PowerShell, set the path for the player process.
+
+```powershell
+$env:CRYSTAPLY_NN_MODEL = (Resolve-Path checkpoints/demo/best.bin).Path
+@('1', '-1 -1 -1 -1 -1 -1') | target/release/crystaply-botzone.exe
+Remove-Item Env:CRYSTAPLY_NN_MODEL
+```
+
+With a model configured, PUCT uses both outputs by default. Set
+`CRYSTAPLY_NN_MODE=policy` to pair the learned prior with the Rust static
+evaluation, or `CRYSTAPLY_NN_MODE=value` to use uniform priors with the
+learned value. These modes still run the full network. The local
+[arena](arena.md) passes environment variables to both children. Use separate
+launch environments or a frozen opponent that ignores the model variable.
+The single-file source packager does not include the checkpoint.
+
+The public settings are intended for small demonstrations. The local adapter
+accepts optional nonnegative overrides in `CRYSTAPLY_PUCT_EXPLORATION`
+and `CRYSTAPLY_PUCT_FPU`. The former scales prior-guided exploration and the
+latter reduces the initial value assigned to an unvisited action. Keep
+competition settings and trained weights outside version control.

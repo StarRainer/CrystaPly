@@ -18,7 +18,7 @@ A game chooses its own player and action types. A position exposes
 
 In Amazons, a queen move leaves the moving player in control. The board remembers
 which queen must shoot. The shot places an arrow and passes control to the
-opponent. A future search must check the player at both ends of an edge before
+opponent. Search checks the player at both ends of an edge before
 changing the perspective of a value estimate.
 
 The [board](../games/amazons/src/board.rs) stores three 64-bit masks for black
@@ -71,3 +71,15 @@ Backpropagation changes the sign only when control changes. Simulation
 combines a cached position estimate with short random continuations.
 In Amazons, a bitboard rank selects a random action without allocating the
 whole list. The bot follows the most visited path until both phases finish.
+
+The [PUCT search](../engine/src/policy.rs) accepts a function that scores legal
+actions and estimates the position for the player to move. Each node stores
+its own player's value. Selection and backup convert child values to the
+parent's perspective. One proven winning action solves a node as a win. A
+loss requires every legal action to lose. At the time limit, a proven win
+takes priority over a more frequently visited, unresolved action.
+
+The [Amazons model](../games/amazons/src/neural.rs) handles spatial features,
+action indexing and CPU inference. It reads frozen weights exported from
+[Python](training.md). The shared search has no knowledge of board size,
+piece types or network architecture.
