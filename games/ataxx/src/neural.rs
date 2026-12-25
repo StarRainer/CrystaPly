@@ -1,7 +1,7 @@
 //! Policy plane zero scores clones. The other 16 planes score jumps by
 //! source offset. The final plane pools to a value for the side to move.
 use super::{Action, Board, bootstrap};
-use crystaply_engine::neural::Residual;
+use crystaply_engine::neural::{LoadModel, Projection, Residual};
 
 trait Predictor: Sync {
     fn predict(&self, board: &Board, actions: &mut [(Action, f32)]) -> f32;
@@ -10,22 +10,22 @@ trait Predictor: Sync {
 impl<const C: usize> Predictor for Residual<C, 18> {
     fn predict(&self, board: &Board, actions: &mut [(Action, f32)]) -> f32 {
         let mut scores = [[0.; 18]; 49];
-        let mut total = 0.;
-        self.forward::<7, 8>(board.features(), |i, row, weights, mut out| {
-            for (&a, w) in row.iter().zip(weights) {
-                for j in 0..18 {
-                    out[j] += a * w[j];
-                }
+        let masks = board.features();
+        let value = self.predict::<7, 8>(masks, &mut scores, |i| {
+            let bit = 1 << i;
+            if masks[5] & bit != 0 {
+                Projection::All
+            } else if masks[3] & bit != 0 {
+                Projection::Single(0)
+            } else {
+                Projection::ValueOnly
             }
-            scores[i] = out;
-            total += out[17];
         });
         for (action, score) in actions {
             let index = action.policy_index();
             *score = scores[index % 49][index / 49];
         }
-        // Convert the mean win logit to a signed expectation.
-        (total / 98.).tanh()
+        value
     }
 }
 
@@ -34,21 +34,21 @@ impl<const C: usize> Predictor for Residual<C, 18> {
 #[derive(Default)]
 pub struct Evaluator(Option<Box<dyn Predictor>>);
 
-impl Evaluator {
-    pub fn load(bytes: &[u8]) -> Result<Self, &'static str> {
+impl LoadModel for Evaluator {
+    fn load_width<const C: usize>(bytes: &[u8]) -> Result<Self, &'static str> {
         let global = match bytes.get(..8).ok_or("short model")? {
             b"CPAXNET1" => false,
             b"CPAXNET2" => true,
             _ => return Err("unknown Ataxx model"),
         };
-        let model: Box<dyn Predictor> = match bytes.get(8..12) {
-            Some([16, 0, 0, 0]) => Box::new(Residual::<16, 18>::load(bytes, 8, global)?),
-            Some([24, 0, 0, 0]) => Box::new(Residual::<24, 18>::load(bytes, 8, global)?),
-            Some([32, 0, 0, 0]) => Box::new(Residual::<32, 18>::load(bytes, 8, global)?),
-            Some([48, 0, 0, 0]) => Box::new(Residual::<48, 18>::load(bytes, 8, global)?),
-            _ => return Err("unsupported Ataxx model width"),
-        };
-        Ok(Self(Some(model)))
+        let model = Residual::<C, 18>::load(bytes, 8, global)?;
+        Ok(Self(Some(Box::new(model))))
+    }
+}
+
+impl Evaluator {
+    pub fn load(bytes: &[u8]) -> Result<Self, &'static str> {
+        Self::from_weights(bytes)
     }
 
     /// Write raw logits only for the actions selected by the rules engine.

@@ -363,6 +363,34 @@ fn clear_padding<const SIDE: usize, const C: usize>(grid: &mut Grid<C>) {
     }
 }
 
+/// Select the compiled channel count once when reading the file header.
+/// Each game validates its own signature and input layout in `load_width`.
+pub trait LoadModel: Sized {
+    fn load_width<const C: usize>(bytes: &[u8]) -> Result<Self, &'static str>;
+
+    fn from_weights(bytes: &[u8]) -> Result<Self, &'static str> {
+        match bytes.get(8..12) {
+            Some([16, 0, 0, 0]) => Self::load_width::<16>(bytes),
+            Some([24, 0, 0, 0]) => Self::load_width::<24>(bytes),
+            Some([32, 0, 0, 0]) => Self::load_width::<32>(bytes),
+            Some([48, 0, 0, 0]) => Self::load_width::<48>(bytes),
+            Some(_) => Err("unsupported model width"),
+            None => Err("short model"),
+        }
+    }
+}
+
+/// The final output channel contributes to value on every square.
+#[derive(Clone, Copy)]
+pub enum Projection {
+    /// Project all policy channels.
+    All,
+    /// Only the given policy channel is used on this square.
+    Single(usize),
+    /// No legal action uses policy logits on this square.
+    ValueOnly,
+}
+
 /// Frozen residual blocks and a pointwise linear head.
 pub struct Residual<const C: usize, const OUT: usize> {
     stem: Layer<C>,
@@ -410,6 +438,49 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
 
     pub fn inputs(&self) -> usize {
         self.stem.weights.len() / 9
+    }
+
+    /// Fill the requested policy logits and return the signed expectation.
+    /// Only read the chosen channels. Skipped channels retain the layer bias.
+    pub fn predict<const SIDE: usize, const I: usize>(
+        &self,
+        masks: [u64; I],
+        scores: &mut [[f32; OUT]],
+        project: impl Fn(usize) -> Projection,
+    ) -> f32 {
+        assert_eq!(scores.len(), SIDE * SIDE);
+        let last = OUT - 1;
+        let mut total = 0.;
+        self.forward::<SIDE, I>(masks, |i, row, weights, mut out| {
+            match project(i) {
+                Projection::All => {
+                    for (&a, w) in row.iter().zip(weights) {
+                        for j in 0..OUT {
+                            out[j] += a * w[j];
+                        }
+                    }
+                }
+                Projection::Single(channel) => {
+                    assert!(channel < last);
+                    let (mut policy, mut value) = (out[channel], out[last]);
+                    for (&a, w) in row.iter().zip(weights) {
+                        policy += a * w[channel];
+                        value += a * w[last];
+                    }
+                    out[channel] = policy;
+                    out[last] = value;
+                }
+                Projection::ValueOnly => {
+                    for (&a, w) in row.iter().zip(weights) {
+                        out[last] += a * w[last];
+                    }
+                }
+            }
+            total += out[last];
+            scores[i] = out;
+        });
+        // Map the mean win logit z to 2 * sigmoid(z) - 1.
+        (total / (2 * SIDE * SIDE) as f32).tanh()
     }
 
     /// Evaluate bit planes in row-major order. The game may project just
@@ -488,6 +559,35 @@ mod tests {
         check_kernel::<32, 32>();
         check_kernel::<8, 48>();
         check_kernel::<48, 48>();
+    }
+
+    #[test]
+    fn sparse_policy_channels_preserve_dense_logits_and_value() {
+        let mut bytes = b"testhead".to_vec();
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for i in 0..(73 * 16 + 17 * 4) {
+            bytes.extend_from_slice(&((i % 23) as f32 / 128.).to_le_bytes());
+        }
+        let model = Residual::<16, 4>::load(&bytes, 8, false).unwrap();
+        let input = [u64::MAX; 8];
+        let mut dense = [[0.; 4]; 49];
+        let mut sparse = dense;
+        let full_value = model.predict::<7, 8>(input, &mut dense, |_| Projection::All);
+        let sparse_value = model.predict::<7, 8>(input, &mut sparse, |i| match i % 3 {
+            0 => Projection::All,
+            1 => Projection::Single(2),
+            _ => Projection::ValueOnly,
+        });
+        assert_eq!(full_value, sparse_value);
+        for (i, (actual, expected)) in sparse.iter().zip(dense).enumerate() {
+            assert_eq!(actual[3], expected[3]);
+            match i % 3 {
+                0 => assert_eq!(*actual, expected),
+                1 => assert_eq!(actual[2], expected[2]),
+                _ => assert_eq!(actual[..3], model.head.bias[..3]),
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! Convolution weights include frozen batch normalization and are stored HWIO.
 use crate::evaluation::{distance_map, reach};
 use crate::{Action, Board};
-use crystaply_engine::neural::Residual;
+use crystaply_engine::neural::{LoadModel, Projection, Residual};
 
 /// Width-independent inference for a frozen network shared by CPU workers.
 pub trait Predictor: Sync {
@@ -12,13 +12,12 @@ pub trait Predictor: Sync {
 /// Select the compiled width from the file header once. Each network keeps
 /// its specialized kernels, and the caller can release the source bytes.
 pub fn load_model(bytes: &[u8]) -> Result<Box<dyn Predictor>, &'static str> {
-    match bytes.get(8..12) {
-        Some([16, 0, 0, 0]) => Ok(Box::new(Network::<16>::load(bytes)?)),
-        Some([24, 0, 0, 0]) => Ok(Box::new(Network::<24>::load(bytes)?)),
-        Some([32, 0, 0, 0]) => Ok(Box::new(Network::<32>::load(bytes)?)),
-        Some([48, 0, 0, 0]) => Ok(Box::new(Network::<48>::load(bytes)?)),
-        Some(_) => Err("unsupported model width"),
-        None => Err("short model"),
+    Box::<dyn Predictor>::from_weights(bytes)
+}
+
+impl LoadModel for Box<dyn Predictor> {
+    fn load_width<const C: usize>(bytes: &[u8]) -> Result<Self, &'static str> {
+        Ok(Box::new(Network::<C>::load(bytes)?))
     }
 }
 
@@ -113,36 +112,17 @@ impl<const C: usize> Network<C> {
 
     fn forward<const I: usize>(&self, masks: [u64; I]) -> Prediction {
         let mut scores = [[0.; 60]; 64];
-        let mut total = 0.0;
-        // Only our four queens can use the source and direction logits.
-        // The shot policy and all other squares need just one destination
-        // channel and the value channel. Keep the dense accumulation order.
+        // Only our queens need origin and direction scores during a move.
         let shooting = masks[3] != 0;
         let destination = if shooting { 2 } else { 1 };
-        self.inner
-            .forward::<8, I>(masks, |i, row, weights, mut out| {
-                if !shooting && masks[0] & (1 << i) != 0 {
-                    for (&a, w) in row.iter().zip(weights) {
-                        for j in 0..60 {
-                            out[j] += a * w[j];
-                        }
-                    }
-                } else {
-                    let (mut policy, mut value) = (out[destination], out[59]);
-                    for (&a, w) in row.iter().zip(weights) {
-                        policy += a * w[destination];
-                        value += a * w[59];
-                    }
-                    out[destination] = policy;
-                    out[59] = value;
-                }
-                total += out[59];
-                scores[i] = out;
-            });
-        Prediction {
-            scores,
-            value: (total / 128.0).tanh(),
-        }
+        let value = self.inner.predict::<8, I>(masks, &mut scores, |i| {
+            if !shooting && masks[0] & (1 << i) != 0 {
+                Projection::All
+            } else {
+                Projection::Single(destination)
+            }
+        });
+        Prediction { scores, value }
     }
 }
 

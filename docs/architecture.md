@@ -113,4 +113,8 @@ each define their spatial features, model signatures and policy projections.
 Both use the [CPU kernels](../engine/src/neural.rs) to evaluate frozen weights
 exported from [Python](training.md). The kernels clear the extra row and
 column after each convolution on a 7×7 board, and global context pools only
-playable squares. Search is independent of board size and network architecture.
+playable squares. Both games select a compiled width once at load time.
+On each square, the shared output layer computes all policy channels,
+one channel, or just the value. The game selects these channels according
+to its action encoding. All squares contribute to the value estimate.
+Search is independent of board size and network architecture.
