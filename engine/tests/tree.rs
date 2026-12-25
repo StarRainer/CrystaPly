@@ -1,4 +1,4 @@
-use crystaply_engine::{Game, TreePosition, Uct, tree_search};
+use crystaply_engine::{Game, TreePosition, Uct, tree_policy, tree_search};
 use std::time::Duration;
 
 // A wins only by choosing action 1 twice. Otherwise B has one winning reply.
@@ -71,4 +71,18 @@ fn zero_budget_finishes_a_turn_and_terminal_has_no_moves() {
     assert_eq!(run(Split::Start), [0, 0]);
     assert_eq!(run(Split::Reply), [0]);
     assert!(run(Split::Lost(true)).is_empty());
+}
+
+#[test]
+fn search_targets_preserve_legal_order_and_visit_count() {
+    let run = || tree_policy(Split::Start, 1000, Uct::default(), 123).unwrap();
+    let target = run();
+    assert_eq!(target.actions, run().actions);
+    assert_eq!(target.actions[0].0, 0);
+    assert_eq!(target.actions[1].0, 1);
+    assert_eq!(target.actions.iter().map(|e| e.1).sum::<u32>(), 1000);
+    assert!(target.actions[1].1 > target.actions[0].1);
+    assert!(target.value > 0.0);
+    assert!(tree_policy(Split::Start, 0, Uct::default(), 123).is_none());
+    assert!(tree_policy(Split::Lost(false), 10, Uct::default(), 123).is_none());
 }

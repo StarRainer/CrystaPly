@@ -166,18 +166,15 @@ impl<A: Copy> Tree<A> {
     }
 }
 
-/// Return the most visited sequence through the end of this player's turn.
-/// A tiny budget falls back to legal actions before the tree reaches a reply.
-pub fn tree_search<P: TreePosition>(
-    mut board: P,
+fn build<P: TreePosition>(
+    board: P,
     budget: Duration,
     max_visits: u32,
     policy: Uct,
-) -> Vec<P::Action> {
+    seed: u64,
+) -> Option<Tree<P::Action>> {
     let started = Instant::now();
-    let Some(first) = board.legal_actions().next() else {
-        return Vec::new();
-    };
+    let first = board.legal_actions().next()?;
     // Reserve enough space to keep child ranges contiguous without resizing.
     let max_edges = if budget.is_zero() || max_visits == 0 {
         1
@@ -187,7 +184,7 @@ pub fn tree_search<P: TreePosition>(
     let mut tree = Tree {
         edges: Vec::with_capacity(max_edges),
         max_edges,
-        rng: 0x616d617a6f6e73,
+        rng: seed.max(1),
         policy,
     };
     tree.edges.push(Edge::new(first));
@@ -200,6 +197,57 @@ pub fn tree_search<P: TreePosition>(
         tree.descend(0, board);
         tree.edges[0].visits += 1;
     }
+    Some(tree)
+}
+
+/// Root statistics for a single action, including unvisited legal alternatives.
+pub struct Visits<A> {
+    pub actions: Vec<(A, u32)>,
+    pub value: f32,
+}
+
+/// Deterministic self-play targets. The result is always relative to the root player.
+pub fn tree_policy<P: TreePosition>(
+    board: P,
+    visits: u32,
+    policy: Uct,
+    seed: u64,
+) -> Option<Visits<P::Action>> {
+    if visits == 0 {
+        return None;
+    }
+    let tree = build(board, Duration::MAX, visits, policy, seed)?;
+    let mut sum = 0.0;
+    let mut n = 0;
+    let actions = tree.edges[0]
+        .children()
+        .map(|i| {
+            let e = tree.edges[i];
+            n += e.visits;
+            sum += e.sum;
+            (e.action, e.visits)
+        })
+        .collect();
+    if n == 0 {
+        return None;
+    }
+    Some(Visits {
+        actions,
+        value: sum / n as f32,
+    })
+}
+
+/// Return the most visited sequence through the end of this player's turn.
+/// A tiny budget falls back to legal actions before the tree reaches a reply.
+pub fn tree_search<P: TreePosition>(
+    mut board: P,
+    budget: Duration,
+    max_visits: u32,
+    policy: Uct,
+) -> Vec<P::Action> {
+    let Some(tree) = build(board, budget, max_visits, policy, 0x616d617a6f6e73) else {
+        return Vec::new();
+    };
     let player = board.to_move();
     let mut path = Vec::new();
     let mut node = Some(0);
