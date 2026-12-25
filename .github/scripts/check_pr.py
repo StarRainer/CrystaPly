@@ -1,5 +1,6 @@
-"""Validate a GitHub pull request using its event file and local Git history."""
+"""Check commits locally before pushing, or validate a pull request event in CI."""
 
+import argparse
 import json
 import os
 import re
@@ -17,7 +18,14 @@ LOCAL_DIRS = {
     ".ruff_cache", "artifacts", "build", "checkpoints", "datasets", "dist",
     "experiments", "exports", "submissions", "target",
 }
-LOCAL_SUFFIXES = (".pyc", ".pyo", ".pyd", ".rs.bk", ".pt", ".pth", ".ckpt", ".onnx", ".safetensors")
+LOCAL_FILES = {
+    ".env", ".ds_store", "thumbs.db", "id_rsa", "id_ed25519",
+    "runtime.json", "search.cfg", "submission.rs",
+}
+LOCAL_SUFFIXES = (
+    ".pyc", ".pyo", ".pyd", ".rs.bk", ".pt", ".pth", ".ckpt", ".onnx",
+    ".safetensors", ".bin", ".npz", ".npy",
+)
 
 
 def sections(body):
@@ -33,10 +41,14 @@ def sections(body):
     return filled
 
 
+def branch_errors(branch):
+    if BRANCH.fullmatch(branch):
+        return []
+    return ["Use a type/lowercase-slug branch, for example feat/match-runner."]
+
+
 def metadata_errors(branch, title, body):
-    errors = []
-    if not BRANCH.fullmatch(branch):
-        errors.append("Use a type/lowercase-slug branch, for example feat/match-runner.")
+    errors = branch_errors(branch)
     match = SUBJECT.fullmatch(title)
     if not match or title.endswith("."):
         errors.append("Use a conventional English title such as feat(arena): add match runner")
@@ -53,7 +65,7 @@ def local_file(path):
     return (
         bool(LOCAL_DIRS.intersection(dirs))
         or any(d.endswith(".egg-info") for d in dirs)
-        or name in {".env", ".ds_store", "thumbs.db", "id_rsa", "id_ed25519"}
+        or name in LOCAL_FILES
         or (name.startswith(".env.") and name != ".env.example")
         or name.endswith(LOCAL_SUFFIXES)
     )
@@ -74,24 +86,42 @@ def change_errors(base, head):
             sha, _, subject = line.partition("\t")
             if not SUBJECT.fullmatch(subject) or subject.endswith("."):
                 errors.append(f"Commit {sha} needs a conventional subject, e.g. fix: handle empty input")
-    paths = git("diff", "--no-renames", "--diff-filter=ACMT", "--name-only", "-z", f"{base}...{head}")
-    for path in paths.split("\0"):
+    # A file deleted in a later commit is still present in the pushed history.
+    paths = git(
+        "log", "--format=", "--name-only", "-z", "--no-renames", "--diff-filter=ACMT",
+        "--diff-merges=first-parent", f"{base}..{head}",
+    )
+    for path in sorted(set(paths.split("\0"))):
         if path and local_file(path):
-            errors.append(f"Remove the local or generated file {ascii(path)} from the PR.")
+            errors.append(f"Remove the local or generated file {ascii(path)} from the commit history.")
     return errors
 
 
 def main():
-    # Keep contributor-controlled strings out of shell commands and workflow directives.
-    pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))["pull_request"]
-    errors = metadata_errors(pr["head"]["ref"], pr["title"], pr.get("body") or "")
-    errors.extend(change_errors(pr["base"]["sha"], pr["head"]["sha"]))
-    if len(pr["title"]) > 72:
-        print("::warning::Prefer a PR title of 72 characters or fewer.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", help="Check committed changes from this ref to HEAD locally")
+    args = parser.parse_args()
+    if args.base is not None:
+        try:
+            base = git("rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}").strip()
+        except subprocess.CalledProcessError:
+            parser.error("Cannot resolve the base commit. Fetch the branch or use a local ref.")
+        errors = branch_errors(git("branch", "--show-current").strip())
+        errors.extend(change_errors(base, git("rev-parse", "--verify", "HEAD").strip()))
+    elif "GITHUB_EVENT_PATH" in os.environ:
+        # Keep contributor-controlled data out of commands and workflow directives.
+        event = Path(os.environ["GITHUB_EVENT_PATH"])
+        pr = json.loads(event.read_text(encoding="utf-8"))["pull_request"]
+        errors = metadata_errors(pr["head"]["ref"], pr["title"], pr.get("body") or "")
+        errors.extend(change_errors(pr["base"]["sha"], pr["head"]["sha"]))
+        if len(pr["title"]) > 72:
+            print("::warning::Prefer a PR title of 72 characters or fewer.")
+    else:
+        parser.error("For local checks, specify --base origin/main")
     for message in errors:
         print(f"PR check failed - {message}", file=sys.stderr)
     if not errors:
-        print("PR checks passed.")
+        print("Branch and commit checks passed." if args.base is not None else "PR checks passed.")
     return int(bool(errors))
 
 

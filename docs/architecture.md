@@ -5,10 +5,22 @@ has four packages and uses only the Rust standard library.
 
 | Package | Responsibility | Depends on |
 | --- | --- | --- |
-| [crystaply-engine](../engine/src/game.rs) | Shared `Game` interface | — |
-| [crystaply-amazons](../games/amazons/src/lib.rs) | Board, legal actions, and transitions | engine |
-| [crystaply-botzone](../botzone/src/main.rs) | Parse a request, replay history, and print a turn | engine, amazons |
+| [crystaply-engine](../engine/src/lib.rs) | Game interfaces, alpha-beta, UCT and PUCT | — |
+| [crystaply-amazons](../games/amazons/src/lib.rs) | Board, turns, evaluation and neural inference | engine |
+| [crystaply-botzone](../botzone/src/main.rs) | Player settings, history, per-turn clocks and process I/O | engine, amazons |
 | [crystaply-arena](arena.md) | Launch local players and validate paired games | engine, amazons |
+
+## Follow one turn
+
+1. The [adapter](../botzone/src/main.rs) reads the full history at startup.
+   A persistent process then accepts one opponent turn per request.
+2. [`Turn`](../games/amazons/src/turn.rs) parses the coordinates, and
+   `Board::play` checks the move and shot. The arena uses the same checks
+   for live replies and recorded games.
+3. The search returns a complete turn or a sequence of actions. For an
+   action sequence, `Turn::try_from` requires a move followed by a shot.
+4. The adapter applies its own turn and flushes the reply. Persistent
+   sessions reuse the board and model. Each search starts a new tree.
 
 ## Actions and turns
 
@@ -39,12 +51,21 @@ in a single sequence. Always check for legal turns before using the score.
 
 ## Extending the workspace
 
-For a new game, add a package under `games/`, register it in the root workspace,
-implement `Game`, and test its turn boundaries. Add the corresponding platform
-format and a training configuration when needed. Keep game identifiers out of
-the shared engine.
+Start with a package under `games/` and register it in the root workspace.
+Choose the interfaces needed for the game. The search algorithms currently
+assume two opponents and a loss when the side to move has no legal option.
 
-The arena keeps process handling separate from Amazons turn encoding.
+| Goal | Interface | Contract to test |
+| --- | --- | --- |
+| Validate actions | [`Game`](../engine/src/game.rs) | Illegal actions return `None`. Only the game decides when control changes. |
+| Use alpha-beta | [`Position`](../engine/src/search.rs) | Each generated turn switches players. Its fast transition agrees with checked play. |
+| Use UCT or PUCT | [`TreePosition`](../engine/src/tree.rs) extends `Game` | The value is for the player to move, including intermediate phases. A terminal loss scores −1. |
+
+Use the [Amazons board](../games/amazons/src/board.rs) and
+[opening tests](../games/amazons/tests/opening.rs) as examples. Keep game
+identifiers, coordinate formats and feature planes out of the engine.
+The current arena and Botzone binary both select Amazons explicitly.
+Adding another rules package alone leaves those binaries unchanged.
 
 ## Search
 

@@ -1,5 +1,8 @@
 //! Stream complete self-play games and search distributions into a local shard.
-use crystaply_amazons::{Action, Board, Square, neural::Network};
+use crystaply_amazons::{
+    Action, Board, Square,
+    neural::{Predictor, load_model},
+};
 use crystaply_engine::{Game, Puct, TreePosition, Uct, Visits, policy_search, tree_policy};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -14,11 +17,6 @@ fn next(state: &mut u64) -> u64 {
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);
     *state
-}
-
-fn square(s: Square) -> u8 {
-    let (x, y) = s.xy();
-    8 * y + x
 }
 
 // Sample directly from the recorded search distribution.
@@ -39,16 +37,13 @@ fn encode(bytes: &mut Vec<u8>, board: Board, id: u64, target: &Visits<Action>) -
     for bits in [id, a, b, obstacles] {
         bytes.extend_from_slice(&bits.to_le_bytes());
     }
-    bytes.push(shooter.map(square).unwrap_or(64));
+    bytes.push(shooter.map(Square::index).unwrap_or(64));
     let offset = bytes.len();
     bytes.push(0);
     bytes.extend_from_slice(&(target.actions.len() as u16).to_le_bytes());
     bytes.extend_from_slice(&target.value.to_le_bytes());
     for &(action, visits) in &target.actions {
-        let (src, dst) = match action {
-            Action::Move { from, to } => (square(from), square(to)),
-            Action::Shoot { to } => (64, square(to)),
-        };
+        let (src, dst) = action.policy_indices();
         bytes.extend_from_slice(&[src, dst]);
         bytes.extend_from_slice(&visits.to_le_bytes());
     }
@@ -57,7 +52,7 @@ fn encode(bytes: &mut Vec<u8>, board: Board, id: u64, target: &Visits<Action>) -
 
 type Teacher = dyn Fn(Board, u32, u64) -> Visits<Action> + Sync;
 
-fn student<const C: usize>(model: Network<C>) -> Box<Teacher> {
+fn neural_teacher(model: Box<dyn Predictor>) -> Box<Teacher> {
     Box::new(move |board, visits, _| {
         let result = policy_search(
             board,
@@ -181,14 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let teacher: Box<Teacher> = if let Some(path) = model {
-        let bytes = std::fs::read(path)?;
-        match bytes.get(8..12) {
-            Some([16, 0, 0, 0]) => student(Network::<16>::load(&bytes)?),
-            Some([24, 0, 0, 0]) => student(Network::<24>::load(&bytes)?),
-            Some([32, 0, 0, 0]) => student(Network::<32>::load(&bytes)?),
-            Some([48, 0, 0, 0]) => student(Network::<48>::load(&bytes)?),
-            _ => return Err("unsupported model width".into()),
-        }
+        neural_teacher(load_model(&std::fs::read(path)?)?)
     } else {
         Box::new(|board, visits, seed| tree_policy(board, visits, Uct::default(), seed).unwrap())
     };

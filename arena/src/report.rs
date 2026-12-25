@@ -1,5 +1,5 @@
-use crate::{decode, opening};
-use crystaply_amazons::Board;
+use crate::opening;
+use crystaply_amazons::{Board, Turn};
 use crystaply_engine::Game;
 use std::collections::BTreeMap;
 use std::fs;
@@ -50,7 +50,7 @@ fn replay(data: &str) -> Result<Record> {
         let fields: Vec<_> = line.split('\t').collect();
         let turn = match fields[..] {
             ["opening", text] if !playing && prefix.len() < 8 => {
-                let t = decode(text).ok_or("invalid opening")?;
+                let t = text.parse::<Turn>()?;
                 prefix.push(t);
                 t
             }
@@ -59,7 +59,7 @@ fn replay(data: &str) -> Result<Record> {
                 if elapsed.parse::<u128>()? > u128::from(limit) * 1000 {
                     return Err("late move accepted".into());
                 }
-                decode(text).ok_or("invalid turn")?
+                text.parse::<Turn>()?
             }
             ["result", id, reason] => {
                 let winner = id.parse::<usize>()?;

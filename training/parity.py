@@ -1,6 +1,7 @@
 """Compare Rust action logits and values with the original FP32 PyTorch model."""
 
 import argparse
+import math
 import subprocess
 from pathlib import Path
 
@@ -8,7 +9,39 @@ import numpy as np
 import torch
 
 from .fit import load_frozen
-from .records import reach, symmetry_tables, territory
+from .records import ray_masks, reach, symmetry_tables, territory
+
+
+def parse_prediction(line):
+    """Check the Rust action list independently before indexing Python logits."""
+    us, them, walls, shooter, value, *pairs = line.split()
+    us, them, walls, shooter = map(int, (us, them, walls, shooter))
+    value = float(value)
+    if not 0 <= shooter <= 64 or (shooter < 64 and not us & (1 << shooter)):
+        raise ValueError("Invalid shooting queen")
+    if not pairs or len(pairs) % 2:
+        raise ValueError("Expected action ID and logit pairs")
+    ids = list(map(int, pairs[::2]))
+    logits = list(map(float, pairs[1::2]))
+    if not math.isfinite(value) or not all(map(math.isfinite, logits)):
+        raise ValueError("Non-finite Rust prediction")
+
+    # A missing action must fail even if the remaining scores agree exactly.
+    shot = 1 << shooter if shooter < 64 else 0
+    origins = shot or us
+    occupied = us | them | walls
+    rays = ray_masks()
+    expected = set()
+    for source in range(64):
+        if not origins & (1 << source):
+            continue
+        for target in range(64):
+            ray = rays[64 * source + target]
+            if ray and not ray & occupied:
+                expected.add(64 * (64 if shot else source) + target)
+    if len(ids) != len(expected) or set(ids) != expected:
+        raise ValueError("Expected every legal action exactly once")
+    return (us, them, walls, shot), value, (ids, logits)
 
 
 @torch.no_grad()
@@ -17,13 +50,17 @@ def compare(executable, directory):
     lines = subprocess.check_output(
         [executable, directory / "best.bin"], text=True
     ).splitlines()
+    if not lines:
+        raise ValueError("Rust inference returned no positions")
     positions, values, actions = [], [], []
-    for line in lines:
-        us, them, walls, shooter, value, *pairs = line.split()
-        shot = (1 << int(shooter)) if int(shooter) < 64 else 0
-        positions.append((int(us), int(them), int(walls), shot))
-        values.append(float(value))
-        actions.append((list(map(int, pairs[::2])), list(map(float, pairs[1::2]))))
+    for number, line in enumerate(lines, start=1):
+        try:
+            position, value, policy = parse_prediction(line)
+        except ValueError as error:
+            raise ValueError(f"Invalid Rust prediction on line {number}: {error}") from error
+        positions.append(position)
+        values.append(value)
+        actions.append(policy)
     us, them, walls, shot = np.asarray(positions, dtype=np.uint64).T
     free = ~(us | them | walls)
     phase = np.where(shot, np.uint64(2**64 - 1), np.uint64(0))
@@ -38,6 +75,8 @@ def compare(executable, directory):
         .numpy()
         .reshape(len(lines), -1)
     )
+    if not np.isfinite(out).all():
+        raise ValueError("Non-finite PyTorch prediction")
     expected = np.tanh(out[:, -64:].mean(1) / 2)
     value_err = np.max(np.abs(expected - values))
     _, mapping = symmetry_tables()

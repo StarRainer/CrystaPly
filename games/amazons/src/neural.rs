@@ -1,7 +1,7 @@
 //! Single-position inference for the 8x8 Amazons policy and value network.
 //! Convolution weights include frozen batch normalization and are stored HWIO.
 use crate::evaluation::{distance_map, reach};
-use crate::{Action, Board, Square};
+use crate::{Action, Board};
 use std::convert::TryInto;
 
 type Grid<const C: usize> = [[f32; C]; 100];
@@ -354,6 +354,31 @@ impl<const C: usize> Context<C> {
     }
 }
 
+/// Width-independent inference for a frozen network shared by CPU workers.
+pub trait Predictor: Sync {
+    fn predict(&self, board: &Board) -> Prediction;
+}
+
+/// Select the compiled width from the file header once. Each network keeps
+/// its specialized kernels, and the caller can release the source bytes.
+pub fn load_model(bytes: &[u8]) -> Result<Box<dyn Predictor>, &'static str> {
+    match bytes.get(8..12) {
+        Some([16, 0, 0, 0]) => Ok(Box::new(Network::<16>::load(bytes)?)),
+        Some([24, 0, 0, 0]) => Ok(Box::new(Network::<24>::load(bytes)?)),
+        Some([32, 0, 0, 0]) => Ok(Box::new(Network::<32>::load(bytes)?)),
+        Some([48, 0, 0, 0]) => Ok(Box::new(Network::<48>::load(bytes)?)),
+        Some(_) => Err("unsupported model width"),
+        None => Err("short model"),
+    }
+}
+
+impl<const C: usize> Predictor for Network<C> {
+    fn predict(&self, board: &Board) -> Prediction {
+        Network::predict(self, board)
+    }
+}
+
+/// Fixed-width evaluator. Use [`load_model`] when loading an exported file.
 pub struct Network<const C: usize> {
     stem: Layer<C>,
     blocks: Vec<(Layer<C>, Layer<C>)>,
@@ -366,16 +391,11 @@ pub struct Prediction {
     pub value: f32,
 }
 
-fn index(s: Square) -> usize {
-    let (x, y) = s.xy();
-    (8 * y + x) as usize
-}
-
 impl Prediction {
     /// Unnormalized logit. Only call on legal actions for this position.
     pub fn logit(&self, action: Action) -> f32 {
         match action {
-            Action::Shoot { to } => self.scores[index(to)][2],
+            Action::Shoot { to } => self.scores[usize::from(to.index())][2],
             Action::Move { from, to } => {
                 let (x, y) = from.xy();
                 let (u, v) = to.xy();
@@ -384,8 +404,8 @@ impl Prediction {
                 let direction = (dy.signum() + 1) * 3 + dx.signum() + 1;
                 let ray = (direction - i8::from(direction > 4)) as usize;
                 let distance = dx.unsigned_abs().max(dy.unsigned_abs()) as usize;
-                let row = &self.scores[index(from)];
-                row[0] + self.scores[index(to)][1] + row[3 + 7 * ray + distance - 1]
+                let row = &self.scores[usize::from(from.index())];
+                row[0] + self.scores[usize::from(to.index())][1] + row[3 + 7 * ray + distance - 1]
             }
         }
     }
@@ -438,7 +458,7 @@ impl<const C: usize> Network<C> {
     pub fn predict(&self, board: &Board) -> Prediction {
         let (us, them, walls, shooter) = board.planes();
         let free = !(us | them | walls);
-        let shot = shooter.map_or(0, |s| 1u64 << index(s));
+        let shot = shooter.map_or(0, |s| s.bit());
         let phase = if shot == 0 { 0 } else { u64::MAX };
         if self.stem.weights.len() == 72 {
             return self.forward([
@@ -601,6 +621,23 @@ mod tests {
         let last = bytes.len() - 4;
         bytes[last..].copy_from_slice(&f32::INFINITY.to_le_bytes());
         assert!(Network::<16>::load(&bytes).is_err());
+    }
+
+    #[test]
+    fn exported_widths_load_and_reject_truncated_weights() {
+        for width in [16u32, 24, 32, 48] {
+            let mut bytes = b"CPAZNET1".to_vec();
+            bytes.extend_from_slice(&width.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            let channels = width as usize;
+            bytes.resize(16 + 4 * (73 * channels + (channels + 1) * 60), 0);
+            let model = load_model(&bytes).unwrap();
+            assert_eq!(model.predict(&Board::default()).value, 0.0);
+            bytes.pop();
+            assert!(load_model(&bytes).is_err());
+        }
+        assert!(load_model(b"CPAZNET1").is_err());
+        assert!(load_model(b"CPAZNET1xxxx").is_err());
     }
 
     #[test]

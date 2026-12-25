@@ -20,6 +20,11 @@ impl Square {
         (self.0 % 8, self.0 / 8)
     }
 
+    /// Row-major bit index shared by training records and inference.
+    pub fn index(self) -> u8 {
+        self.0
+    }
+
     pub(crate) fn bit(self) -> u64 {
         1 << self.0
     }
@@ -35,6 +40,17 @@ pub enum Player {
 pub enum Action {
     Move { from: Square, to: Square },
     Shoot { to: Square },
+}
+
+impl Action {
+    /// The extra source row (64) represents a shot. Its origin is already
+    /// fixed by the board. The flat policy index is `64 * source + target`.
+    pub fn policy_indices(self) -> (u8, u8) {
+        match self {
+            Self::Move { from, to } => (from.index(), to.index()),
+            Self::Shoot { to } => (64, to.index()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

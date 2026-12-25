@@ -27,12 +27,15 @@ cargo build --locked --release -p crystaply-amazons --examples
 cargo build --locked --release -p crystaply-botzone
 python -c "from pathlib import Path; Path('datasets').mkdir(exist_ok=True)"
 target/release/examples/distill datasets/demo.bin 0 40 128 2
-python -m training.fit datasets/demo.bin --epochs 2 --output checkpoints/demo
+python -m training.fit datasets/demo.bin --device cpu --epochs 2 --output checkpoints/demo
 python -m training.parity target/release/examples/infer checkpoints/demo
 ```
 
 On Windows, append `.exe` to the executable names. The example exercises the
-pipeline with a small sample. Measure playing strength separately.
+pipeline with a small sample. A successful parity report lists the number of
+positions, legal actions and maximum errors. It rejects missing or duplicated
+actions and non-finite predictions. Measure playing strength separately.
+Use fresh dataset and output paths when repeating the example.
 
 `distill FILE START_ID GAMES VISITS WORKERS [MODEL]` starts from the standard
 board, varies the opening and generates one record per decision. It uses UCT
@@ -144,9 +147,13 @@ rest periods between groups of training batches. Both accept fractions in
 To run the model locally in PowerShell, set the path for the player process.
 
 ```powershell
-$env:CRYSTAPLY_NN_MODEL = (Resolve-Path checkpoints/demo/best.bin).Path
-@('1', '-1 -1 -1 -1 -1 -1') | target/release/crystaply-botzone.exe
-Remove-Item Env:CRYSTAPLY_NN_MODEL
+$previousModel = $env:CRYSTAPLY_NN_MODEL
+try {
+    $env:CRYSTAPLY_NN_MODEL = (Resolve-Path checkpoints/demo/best.bin).Path
+    @('1', '-1 -1 -1 -1 -1 -1') | .\target\release\crystaply-botzone.exe
+} finally {
+    $env:CRYSTAPLY_NN_MODEL = $previousModel
+}
 ```
 
 With a model configured, PUCT uses both outputs by default. Set
@@ -165,12 +172,18 @@ competition settings and trained weights outside version control.
 
 ## Botzone user storage
 
-With a version of `botzone-deploy` that supports `--data-version`, run the
-following from this repository. Use a fresh version name for each pair of
-files. Keep the output directory private.
+This optional step requires a separate installation of `botzone-deploy`
+with storage and persistent mode support. A fresh clone contains no
+`.agents/skills` directory. Check the tool's `prepare --help` output for
+`--data-version` and `--persistent`. Use `--single-run` instead for a Bot
+that exits after each turn. The CI packager only checks a local single-file
+build. Keep the output directory private and use a fresh version name.
+
+After creating a local runtime JSON file as described below, run the
+following commands from the repository root. They prepare and verify local files.
 
 ```sh
-python .agents/skills/botzone-deploy/scripts/deploy.py prepare --project . --game Amazons --name CrystaPly --data-version demo-01 --model checkpoints/demo/best.bin --runtime artifacts/demo/runtime.json --out submissions/demo-01 --smoke
+python .agents/skills/botzone-deploy/scripts/deploy.py prepare --project . --game Amazons --name CrystaPly --visibility private --persistent --data-version demo-01 --model checkpoints/demo/best.bin --runtime artifacts/demo/runtime.json --out submissions/demo-01 --smoke
 python .agents/skills/botzone-deploy/scripts/deploy.py verify submissions/demo-01
 ```
 
