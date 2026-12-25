@@ -59,6 +59,17 @@ impl Default for Board {
 }
 
 impl Board {
+    /// Piece masks in side-to-move order, obstacles and the pending shooter.
+    pub fn planes(&self) -> (u64, u64, u64, Option<Square>) {
+        let side = self.player as usize;
+        (
+            self.queens[side],
+            self.queens[1 - side],
+            self.arrows,
+            self.shooter,
+        )
+    }
+
     pub(crate) fn pieces(&self, player: Player) -> u64 {
         self.queens[player as usize]
     }

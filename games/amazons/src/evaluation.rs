@@ -52,12 +52,19 @@ struct Control {
     shared: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct Map {
+    pub(crate) first: [u64; 2],
+    pub(crate) immediate: [u64; 2],
+    pub(crate) seen: [u64; 2],
+}
+
 /// Flood both distance maps in lockstep. A tie contributes to neither side.
 /// Previously visited empty squares still transmit a queen ray.
-fn control(mut a: u64, mut b: u64, empty: u64, queen: bool) -> Control {
+pub(crate) fn distance_map(mut a: u64, mut b: u64, empty: u64, queen: bool) -> Map {
     let mut seen_a = 0;
     let mut seen_b = 0;
-    let mut result = Control::default();
+    let mut result = Map::default();
     let step = |bits| {
         if queen {
             reach(bits, empty)
@@ -73,9 +80,10 @@ fn control(mut a: u64, mut b: u64, empty: u64, queen: bool) -> Control {
             break;
         }
         if unclaimed == empty {
-            result.immediate = balance(a, b);
+            result.immediate = [a, b];
         }
-        result.first += balance(a & unclaimed, b & unclaimed);
+        result.first[0] |= a & !b & unclaimed;
+        result.first[1] |= b & !a & unclaimed;
         unclaimed &= !(a | b);
         seen_a |= a;
         seen_b |= b;
@@ -83,9 +91,18 @@ fn control(mut a: u64, mut b: u64, empty: u64, queen: bool) -> Control {
             break;
         }
     }
-    result.exclusive = balance(seen_a, seen_b);
-    result.shared = seen_a & seen_b;
+    result.seen = [seen_a, seen_b];
     result
+}
+
+fn control(a: u64, b: u64, empty: u64, queen: bool) -> Control {
+    let map = distance_map(a, b, empty, queen);
+    Control {
+        first: balance(map.first[0], map.first[1]),
+        immediate: balance(map.immediate[0], map.immediate[1]),
+        exclusive: balance(map.seen[0], map.seen[1]),
+        shared: map.seen[0] & map.seen[1],
+    }
 }
 
 // Diminishing returns for extra exits on a queen that is already free.
