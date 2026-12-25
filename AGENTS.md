@@ -23,8 +23,10 @@
 - Use the Rust toolchain pinned in `rust-toolchain.toml` and Python 3.11+.
   Run the relevant [local checks](CONTRIBUTING.md#local-checks) and report
   results, failures, and anything skipped. Add regression tests for rule changes.
-  When the adapter or crate layout changes, check the single-file build using
-  the packager pinned in [CI](.github/workflows/ci.yml). No account is needed.
+  When the adapter or crate layout changes, use the repository's
+  [offline packager](docs/botzone.md#build-a-submission) for both games and
+  process modes. Keep compilation, resource layout and smoke tests here.
+  Platform tools consume the finished bundle. No account is needed to build.
 
 ## Branches and review
 

@@ -32,6 +32,17 @@ printf '1\n-1 -1 -1 -1 -1 -1\n' | cargo run --quiet --release --locked -p crysta
 
 输入和输出的四个数依次是起点和终点的横纵坐标。详见[同化棋的循环规则、策略编码和验证方法](docs/ataxx.md)。按[自对弈训练指南](docs/ataxx.md#train-and-play)生成模型后，将 `CRYSTAPLY_NN_MODEL` 设为同化棋 `best.bin` 的路径即可加载。
 
+## 打包 Botzone 提交文件
+
+装好 Python 3.11 或更新版本和项目指定的 Rust 工具链后，在仓库根目录任选一条命令。打包全程离线，无需账号、Skill 或第三方 Python 库。
+
+```sh
+python -m botzone.package --game Amazons --single-run --out build/amazons
+python -m botzone.package --game Ataxx --persistent --out build/ataxx
+```
+
+第一条生成亚马逊棋的单次运行版，第二条生成同化棋的长时运行版。脚本会编译 `submission.rs`，实际运行并验证走法，通过后才写入 `build.json`。每次请选择新的输出目录。[打包指南](docs/botzone.md#build-a-submission)介绍了如何选择运行模式、单独存放模型和配置，以及交给发版工具的步骤。
+
 ## 接下来可以做什么
 
 - [运行一组本地换边对局并校验回放](docs/arena.md)，让两个棋手在同一开局下各执一次黑棋。
@@ -48,7 +59,7 @@ printf '1\n-1 -1 -1 -1 -1 -1\n' | cargo run --quiet --release --locked -p crysta
 | [arena](docs/arena.md) | 本地换边对战、回放校验与统计 |
 | [games/amazons](games/amazons/) | 位棋盘、规则、走法生成和回归测试 |
 | [games/ataxx](games/ataxx/) | 同化棋位棋盘、循环禁手、动作编码和对称变换 |
-| [botzone](botzone/) | 简单交互适配器，支持单次请求和长时运行 |
+| [botzone](botzone/) | 简单交互适配器和离线打包脚本 |
 | [training](training/) 和 [configs](configs/) | [配置检查、模型训练和导出](docs/training.md) |
 
 ## 许可证

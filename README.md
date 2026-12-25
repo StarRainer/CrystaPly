@@ -43,6 +43,21 @@ See the [Ataxx guide](docs/ataxx.md) for Bash, the repetition rule and
 the policy layout. [Train an Ataxx network](docs/ataxx.md#train-and-play)
 and load it with `CRYSTAPLY_NN_MODEL`. The default binary still plays Amazons.
 
+## Build a Botzone submission
+
+With Python 3.11+ and the pinned Rust toolchain installed, run either command
+from the repository root. Both work offline without an account or a Skill.
+
+```sh
+python -m botzone.package --game Amazons --single-run --out build/amazons
+python -m botzone.package --game Ataxx --persistent --out build/ataxx
+```
+
+The builder compiles `submission.rs` and runs the player before writing
+`build.json`. Choose a fresh output directory each time. See the [build
+guide](docs/botzone.md#build-a-submission) for process modes, private model
+files and optional handoff to a deployment tool.
+
 ## Next steps
 
 - [Play a local match and check the replay](docs/arena.md). Try a pair of games with colors swapped.
@@ -62,7 +77,7 @@ validates the game metadata using only the standard library.
 | [engine](engine/) | Shared game interfaces and search algorithms |
 | [games/amazons](games/amazons/) | Bitboards, rules, move generation, and regression tests |
 | [games/ataxx](games/ataxx/) | Ataxx rules, repetition history, policy encoding and symmetries |
-| [botzone](botzone/) | Simple I/O adapter for single requests and persistent play |
+| [botzone](botzone/) | Simple I/O adapters and offline submission builder |
 | [arena](docs/arena.md) | Paired local matches and replay validation |
 | [training](training/) and [configs](configs/) | [Configuration checks, training and export](docs/training.md) |
 

@@ -129,7 +129,11 @@ for each export before comparing strength under matched search budgets.
 
 To try the second checkpoint in PowerShell, set the variable below and
 run the first-turn command above. Clear it before playing without weights
-or switching games. The local arena and automated packager target Amazons.
+or switching games. The local arena targets Amazons. To [build Ataxx
+offline](botzone.md#build-a-submission), use `python -m botzone.package
+--game Ataxx --persistent --out build/ataxx`. To package this checkpoint,
+add the [storage options](training.md#botzone-user-storage) with the Ataxx
+model path, a private runtime file and a new version.
 
 ```powershell
 $env:CRYSTAPLY_NN_MODEL = "checkpoints/second/best.bin"
