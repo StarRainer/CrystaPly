@@ -1,6 +1,9 @@
 //! A search player for Amazons in Botzone's Simple I/O mode.
 
-use crystaply_amazons::{Board, Turn, neural::Network};
+use crystaply_amazons::{
+    Board, Turn,
+    neural::{Predictor, load_model},
+};
 use crystaply_engine::{Limits, Puct, TreePosition, Uct, policy_search, search, tree_search};
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
@@ -124,9 +127,9 @@ fn stored_settings(model: &[u8], bytes: &[u8]) -> Result<NeuralSettings, &'stati
     })
 }
 
-fn neural<const C: usize>(
+fn neural(
     board: Board,
-    model: &Network<C>,
+    model: &dyn Predictor,
     started: Instant,
     settings: NeuralSettings,
 ) -> Result<Turn, &'static str> {
@@ -156,13 +159,13 @@ fn neural<const C: usize>(
         },
     )
     .ok_or("no legal turn")?;
-    Turn::from_actions(&result.path).ok_or("incomplete turn")
+    Turn::try_from(result.path.as_slice())
 }
 
 fn reply(board: Board, budget: Duration, use_tree: bool) -> Option<Turn> {
     if use_tree {
         let path = tree_search(board, budget, u32::MAX, Uct::default());
-        Turn::from_actions(&path)
+        Turn::try_from(path.as_slice()).ok()
     } else {
         let limits = Limits {
             time: Some(budget),
@@ -208,22 +211,6 @@ fn play(
     }
 }
 
-fn play_neural<const C: usize>(
-    bytes: &[u8],
-    started: Instant,
-    settings: NeuralSettings,
-    keep_running: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let model = Network::<C>::load(bytes)?;
-    play(
-        io::stdin().lock(),
-        io::stdout().lock(),
-        started,
-        keep_running,
-        |board, clock| neural(board, &model, clock, settings),
-    )
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let (bytes, settings, keep_running) = if let Some(directory) = BOTZONE_DATA {
@@ -254,13 +241,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         (std::fs::read(path)?, local_settings(budget)?, keep_running)
     };
-    match bytes.get(8..12) {
-        Some([16, 0, 0, 0]) => play_neural::<16>(&bytes, started, settings, keep_running),
-        Some([24, 0, 0, 0]) => play_neural::<24>(&bytes, started, settings, keep_running),
-        Some([32, 0, 0, 0]) => play_neural::<32>(&bytes, started, settings, keep_running),
-        Some([48, 0, 0, 0]) => play_neural::<48>(&bytes, started, settings, keep_running),
-        _ => Err("unsupported model width".into()),
-    }
+    let model = load_model(&bytes)?;
+    drop(bytes);
+    play(
+        io::stdin().lock(),
+        io::stdout().lock(),
+        started,
+        keep_running,
+        |board, clock| neural(board, model.as_ref(), clock, settings),
+    )
 }
 
 #[cfg(test)]
@@ -377,11 +366,11 @@ mod tests {
         bytes.extend_from_slice(&16u32.to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.resize(16 + 4 * (73 * 16 + 17 * 60), 0);
-        let model = Network::<16>::load(&bytes).unwrap();
+        let model = load_model(&bytes).unwrap();
         for ms in [0, 10] {
-            let turn = neural::<16>(
+            let turn = neural(
                 Board::default(),
-                &model,
+                model.as_ref(),
                 Instant::now(),
                 local_settings(Duration::from_millis(ms)).unwrap(),
             )
@@ -391,7 +380,7 @@ mod tests {
                 Player::White
             );
         }
-        assert!(Network::<16>::load(&[]).is_err());
+        assert!(load_model(&[]).is_err());
     }
 
     #[test]

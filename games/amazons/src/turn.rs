@@ -1,7 +1,7 @@
 use crate::movegen::{squares, targets};
 use crate::{Action, Board, Square};
 use crystaply_engine::Game;
-use std::{fmt, str::FromStr};
+use std::{convert::TryFrom, fmt, str::FromStr};
 
 /// A queen move and a shot, in that order.
 ///
@@ -21,14 +21,16 @@ pub struct Turn {
     pub arrow: Square,
 }
 
-impl Turn {
+impl TryFrom<&[Action]> for Turn {
+    type Error = &'static str;
+
     /// Convert one complete action-search path into a turn.
-    pub fn from_actions(path: &[Action]) -> Option<Self> {
+    fn try_from(path: &[Action]) -> Result<Self, Self::Error> {
         match *path {
             [Action::Move { from, to }, Action::Shoot { to: arrow }] => {
-                Some(Self { from, to, arrow })
+                Ok(Self { from, to, arrow })
             }
-            _ => None,
+            _ => Err("expected a queen move followed by a shot"),
         }
     }
 }
@@ -99,9 +101,9 @@ mod tests {
             assert_eq!(turn.to_string().parse(), Ok(turn));
             let Turn { from, to, arrow } = turn;
             let path = [Action::Move { from, to }, Action::Shoot { to: arrow }];
-            assert_eq!(Turn::from_actions(&path), Some(turn));
-            assert_eq!(Turn::from_actions(&path[..1]), None);
-            assert_eq!(Turn::from_actions(&[path[1], path[0]]), None);
+            assert_eq!(Turn::try_from(path.as_slice()), Ok(turn));
+            assert!(Turn::try_from(&path[..1]).is_err());
+            assert!(Turn::try_from([path[1], path[0]].as_slice()).is_err());
         }
     }
 
