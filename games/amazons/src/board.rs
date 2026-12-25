@@ -57,6 +57,14 @@ impl Default for Board {
 }
 
 impl Board {
+    pub(crate) fn pieces(&self, player: Player) -> u64 {
+        self.queens[player as usize]
+    }
+
+    pub(crate) fn at_turn_start(&self) -> bool {
+        self.shooter.is_none()
+    }
+
     pub(crate) fn occupied(&self) -> u64 {
         self.queens[0] | self.queens[1] | self.arrows
     }
@@ -103,5 +111,31 @@ impl Game for Board {
             }
         }
         Some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_perspective_negates_static_score() {
+        let mut board = Board::default();
+        for i in 1..=56 {
+            let turns: Vec<_> = board.turns().collect();
+            if turns.is_empty() {
+                break;
+            }
+            board = board.play(turns[i * 137 % turns.len()]).unwrap();
+            let other = match board.player {
+                Player::Black => Player::White,
+                Player::White => Player::Black,
+            };
+            let flipped = Board {
+                player: other,
+                ..board
+            };
+            assert_eq!(board.evaluate().unwrap(), -flipped.evaluate().unwrap());
+        }
     }
 }
