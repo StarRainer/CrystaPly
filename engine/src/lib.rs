@@ -1,4 +1,11 @@
 //! Shared interfaces for turn-based games with one or more actions per turn.
+//!
+//! - Implement [`Game`] for checked, individual actions. Control can stay
+//!   with the same player after an action.
+//! - Extend it with [`TreePosition`] for [`tree_search`] and [`policy_search`].
+//!   Both follow actions until the player changes.
+//! - Implement [`Position`] independently for [`search`]. Each edge is a
+//!   complete turn and must pass control to the opponent.
 
 mod game;
 mod policy;

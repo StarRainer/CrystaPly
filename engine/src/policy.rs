@@ -19,7 +19,9 @@ impl Default for Puct {
 }
 
 pub struct PolicyResult<A> {
+    /// A complete continuation to the end of this player's turn.
     pub path: Vec<A>,
+    /// Visit counts for the first decision only.
     pub root: Visits<A>,
     /// -1 is a proved loss, 1 a proved win, 0 an unresolved position.
     pub solved: i8,

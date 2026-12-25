@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 /// Scores refer to the side to move and must lie strictly within +/- WIN.
 pub trait Position: Copy + Eq + Hash {
     type Turn: Copy + Eq;
+    /// Generate every legal turn. An empty iterator means a terminal loss.
     fn moves(&self) -> impl Iterator<Item = Self::Turn> + '_;
+    /// Fast path for a legal turn on this position. Validate external input first.
     fn play_generated(&self, turn: Self::Turn) -> Self;
     /// A cheap ordering hint, with larger values searched first.
     fn priority(&self, _turn: Self::Turn) -> i32 {
@@ -17,6 +19,7 @@ pub trait Position: Copy + Eq + Hash {
     fn legal(&self, t: Self::Turn) -> bool {
         self.moves().any(|m| m == t)
     }
+    /// Estimate a nonterminal position from the current player's perspective.
     fn static_score(&self) -> i32;
     fn can_play(&self) -> bool {
         self.moves().next().is_some()
@@ -26,9 +29,11 @@ pub trait Position: Copy + Eq + Hash {
 pub const WIN: i32 = 1_000_000;
 const INF: i32 = WIN + 1;
 
+/// Search stops at the first limit reached. `None` disables a limit.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub time: Option<Duration>,
+    /// Maximum number of complete turns, including the root move.
     pub depth: u8,
     pub nodes: Option<u64>,
 }
@@ -36,8 +41,11 @@ pub struct Limits {
 #[derive(Debug)]
 pub struct Choice<T> {
     pub best: T,
+    /// Deepest fully completed iteration, or zero for the legal fallback.
     pub depth: u8,
+    /// Score for the root player. Absent when no iteration completed.
     pub score: Option<i32>,
+    /// Includes work from an interrupted iteration.
     pub nodes: u64,
 }
 

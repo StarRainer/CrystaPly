@@ -19,7 +19,7 @@ moves first, the first history line contains six `-1` values.
 Run the example in PowerShell.
 
 ```powershell
-@('1', '-1 -1 -1 -1 -1 -1') | cargo run --quiet --locked -p crystaply-botzone
+@('1', '-1 -1 -1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone
 ```
 
 The response format is `x0 y0 x1 y1 x2 y2`. From the top-left corner, x
@@ -37,21 +37,20 @@ for each subsequent turn. EOF ends the session. The adapter keeps the board
 and neural network in memory and starts a new search clock after each input.
 It uses no saved data or global data.
 
-For a storage-backed submission, set `BOTZONE_KEEP_RUNNING` in the generated
-source to match the Bot's keep-running setting. The default is `false`.
-Check the marker and a second response with stdin still open before deploying
-a persistent build. The storage-backed player ignores local environment options.
+For a [storage-backed submission](training.md#botzone-user-storage), select
+the process mode when packaging. Match the Bot's keep-running setting.
+Check the marker and a second response with stdin still open before deploying.
+The storage-backed player ignores local environment options.
 
 ## Search
 
-The binary checks terminal positions before static evaluation
-and uses iterative deepening with a default budget of 900 milliseconds.
-Set `CRYSTAPLY_TIME_MS=0` for the deterministic first legal turn. The CI
-workflow also runs full paired games between a packed binary and the release
-adapter with a short nonzero budget. No upload or account access is involved.
+| Local environment | How a turn is chosen |
+| --- | --- |
+| Defaults or `CRYSTAPLY_SEARCH=alpha-beta` | Iterative deepening over complete turns with territory evaluation |
+| `CRYSTAPLY_SEARCH=uct` | Tree search over individual actions, with up to 64 MiB for edges |
+| `CRYSTAPLY_NN_MODEL` set to an [exported model](training.md#inspect-and-use-a-checkpoint) | PUCT with neural evaluation, taking precedence over either search setting |
 
-The default is `CRYSTAPLY_SEARCH=alpha-beta`. Set `CRYSTAPLY_SEARCH=uct` to
-try action-level tree search. Both return one complete turn. For local match
-commands, the arena passes environment variables through to both executables.
-The UCT player allocates up to 64 MiB for edges and rebuilds the tree for each
-request.
+The default per-turn budget is 900 milliseconds. Set `CRYSTAPLY_TIME_MS=0`
+for the first legal turn without search. The arena passes these variables
+to both executables. Its separate `--timeout-ms` limit determines forfeits.
+Leave time for setup and I/O when choosing the player budget.

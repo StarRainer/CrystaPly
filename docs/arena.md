@@ -1,15 +1,39 @@
 # Local Amazons matches
 
+## Run a quick pair
+
 Build with `cargo build --workspace --release --locked`. Use only trusted
-executables. They run with your account's permissions. The example runs two
-opening pairs using the same program on both sides. On Windows append `.exe`
-to each executable path.
+executables. They run with your account's permissions. In a fresh shell,
+run one example below. Both players use the same binary and a short time
+budget to check the connection. Choose a new output directory on each run.
+
+**PowerShell**
+
+```powershell
+$bot = '.\target\release\crystaply-botzone.exe'
+$arena = '.\target\release\crystaply-arena.exe'
+$oldBudget = $env:CRYSTAPLY_TIME_MS
+try {
+    $env:CRYSTAPLY_TIME_MS = '20'
+    & $arena $bot $bot artifacts/check --seed 43
+    & $arena --report artifacts/check
+} finally {
+    $env:CRYSTAPLY_TIME_MS = $oldBudget
+}
+```
+
+**Bash**
 
 ```sh
 bot=target/release/crystaply-botzone
-target/release/crystaply-arena "$bot" "$bot" artifacts/check --pairs 2 --seed 43
+CRYSTAPLY_TIME_MS=20 target/release/crystaply-arena "$bot" "$bot" artifacts/check --seed 43
 target/release/crystaply-arena --report artifacts/check
 ```
+
+Look for `pairs=1` and `faults_A=0 faults_B=0`. This checks that both games
+finished and replayed cleanly. Two games cannot establish playing strength.
+
+## Choose openings
 
 A is player 0 and B is player 1. Each pair uses the same sequence of uniformly
 sampled legal turns twice with colors swapped. The seed, pair index and number
@@ -19,6 +43,15 @@ split a run. Each game creates a new TSV file and refuses to overwrite an
 existing game. Keep separate builds and settings in different directories.
 
 ## Process protocol
+
+For a fast persistent smoke test in Bash, use the same release build.
+
+```sh
+bot=target/release/crystaply-botzone
+CRYSTAPLY_KEEP_RUNNING=1 CRYSTAPLY_TIME_MS=20 target/release/crystaply-arena \
+  "$bot" "$bot" artifacts/keep --keep-a --keep-b --seed 43
+target/release/crystaply-arena --report artifacts/keep
+```
 
 The default is the [single-request protocol](botzone.md). Use `--keep-a`
 or `--keep-b` for persistent processes. The first request includes the full

@@ -6,19 +6,27 @@ tested. Small fixes can go straight to a pull request.
 
 ## Local checks
 
-Run these checks from the repository root. The [CI workflow](.github/workflows/ci.yml)
-uses Ruff 0.14.14 and also compiles a single-file Botzone submission on Linux.
+Start in the repository root with the pinned Rust toolchain, Python 3.11+
+and Ruff 0.14.14. Install the linter with `python -m pip install ruff==0.14.14`.
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo test --workspace --all-targets --locked
+cargo test --workspace --doc --locked
+cargo doc --workspace --no-deps --locked
 cargo build --release --workspace --locked
 ruff check training .github/scripts
 python -m unittest discover -s .github/scripts
 python -m unittest discover -s training
 python -m training configs/amazons.toml
 ```
+
+Without the optional Python dependencies, the neural tests are skipped.
+For model, export or inference changes, also run the
+[CPU training and parity example](docs/training.md#build-a-small-training-run).
+For player changes, run a [local pair](docs/arena.md#run-a-quick-pair)
+and check that neither bot forfeits.
 
 Include a regression test for a rule change. For performance results, report the
 CPU, build profile, time budget, and positions used. Distinguish fixed-time
@@ -28,8 +36,35 @@ games from fixed-count searches.
 
 - Use a branch like `feat/match-runner` and English titles and commit subjects
   like `feat(arena): add a match runner`. See the [accepted types](AGENTS.md#branches-and-review).
+- Before pushing, check the commits against an up-to-date base. Substitute
+  the upstream ref if your fork uses a different remote.
+
+  ```sh
+  python .github/scripts/check_pr.py --base origin/main
+  git log --stat origin/main..HEAD
+  ```
+
+  The script checks the branch name, commit subjects and filenames in each
+  commit, including files deleted later. Review the contents of each commit
+  separately. A filename check cannot detect secrets embedded in source.
 - Fill in Summary, Changes and Testing in the [template](.github/pull_request_template.md).
   Add Performance for `perf` and `experiment` PRs. Issue links are optional.
 - Keep board rules under `games/` and platform protocols under `botzone/`.
 - Update both README files when changing the quick start.
 - Leave credentials, generated submissions, and large training files out of Git.
+
+## GitHub checks
+
+The [CI workflow](.github/workflows/ci.yml) runs on pull requests and pushes
+to `main`. Use **Run workflow** for an earlier check of a development branch.
+The [PR policy](.github/workflows/pr-check.yml) also checks the PR title and
+description when opening or editing a PR.
+
+| Required check | What it exercises |
+| --- | --- |
+| Rust (ubuntu-latest) | Formatting, Clippy, all targets, doctests, release build, Rustdoc links, single-file compilation and paired games in both process modes |
+| Rust (windows-latest) | Formatting, Clippy, all targets, doctests and release build |
+| Python checks | Lint, metadata without extra packages, CPU training tests and Rust/PyTorch parity |
+| PR policy | Branch, commits, filenames, title and description |
+
+The workflows use generated samples. They require no Botzone account or GPU.
