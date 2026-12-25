@@ -1,4 +1,4 @@
-# Training configuration
+# Local training and inference
 
 Use Python 3.11 or later from the repository root. The configuration checker
 uses the standard library and runs on a CPU.
@@ -15,6 +15,180 @@ Invalid configuration produces a diagnostic and a nonzero exit code.
 dimensions, and ordered decision phases. These describe the Rust ruleset.
 Changing the metadata alone cannot change the board or the legal moves.
 
-The current Python entry point only validates configuration. Model architecture,
-training, and weight export are pending. Keep local datasets in `datasets/`,
-checkpoints in `checkpoints/`, and generated artifacts in `artifacts/`.
+## Build a small training run
+
+Use an isolated Python environment. Install the optional dependencies with
+`python -m pip install ".[neural]"`. A CPU can run the small example below.
+For larger runs, use a CUDA-enabled PyTorch installation. Keep generated
+data and models in the ignored directories below.
+
+```sh
+cargo build --locked --release -p crystaply-amazons --examples
+cargo build --locked --release -p crystaply-botzone
+python -c "from pathlib import Path; Path('datasets').mkdir(exist_ok=True)"
+target/release/examples/distill datasets/demo.bin 0 40 128 2
+python -m training.fit datasets/demo.bin --epochs 2 --output checkpoints/demo
+python -m training.parity target/release/examples/infer checkpoints/demo
+```
+
+On Windows, append `.exe` to the executable names. The example exercises the
+pipeline with a small sample. Measure playing strength separately.
+
+`distill FILE START_ID GAMES VISITS WORKERS [MODEL]` starts from the standard
+board, varies the opening and generates one record per decision. It uses UCT
+by default. An optional exported model switches the teacher to neural PUCT.
+The visit count applies to queen moves. Shots receive half as many simulations,
+with a minimum of one. Solved winning positions put their target mass on a
+proven win. Both stages of a turn receive the same game outcome.
+
+The following optional switches change self-play while preserving the shard
+format and the full search distribution for each decision. A turn consists
+of a queen move and its shot. Count turns from zero, including the random
+opening.
+
+- `--deepen BEFORE ONE_IN FACTOR` multiplies the budget by `FACTOR` on
+  average once per `ONE_IN` decisions before turn `BEFORE`. The teacher
+  draws separately for each move and shot.
+- `--sharpen AFTER ONE_IN` starts at turn `AFTER`. Sample proportionally
+  to visits once per `ONE_IN` decisions on average and take the most
+  visited action otherwise.
+
+Use positive integers for the frequencies and multiplier. With both switches
+omitted, the default sampler keeps its original seed sequence. Compare models
+on the same held-out games when changing the sampling distribution.
+
+Use a fresh file for each run and disjoint ranges of game IDs. Include multiple
+files as positional arguments to `training.fit`. Every game whose ID is
+divisible by 20 goes to validation. Rotations and reflections transform the
+training inputs and action labels together. Leave match openings out of
+training and choose them independently of model selection.
+
+## Distill a larger network
+
+Pass a frozen PyTorch checkpoint to `training.fit` with `--teacher PATH`.
+Set `--teacher-policy` and `--teacher-value` independently to the fraction
+of each training target supplied by the teacher. Both default to zero.
+At least one must be positive when using a teacher. A fraction of one
+replaces the corresponding training target completely.
+
+The teacher evaluates each training row once before optimization. Its policy
+is normalized over the recorded legal actions. The value is the win
+probability for the player to move, including the shot after a queen move.
+The blended labels stay in memory and follow the same symmetry transforms
+as the original samples. The shard files and validation targets stay intact.
+Keep validation games out of the teacher's training history too.
+
+Choose the student's depth, width and input planes independently. A teacher
+can use territory planes even if the student omits them. Use `--resume`
+for the student's starting weights. Only the student is exported. Compare
+against an undistilled student with the same initialization and training
+schedule, then play paired games at equal time against the teacher.
+
+## Inspect and use a checkpoint
+
+The trainer writes a new directory containing run settings, validation metrics
+and the best PyTorch state (`best.pt`) and Rust weights (`best.bin`). Use
+`--resume PATH_TO_BEST_PT` with the same width and block count to initialize
+a new training run. Optimizer state starts fresh. The parity command checks
+the value and every legal action logit on a deterministic set of positions.
+
+The input planes describe friendly and opposing queens, arrows, the shooting
+queen, the shot phase, the two sides' immediate reachable squares and empty
+squares. Each queen move adds origin, destination and direction-distance
+logits. Shots use a destination logit. The model normalizes scores over legal
+actions only. A pooled logit gives the win probability for the current player.
+
+On x86-64 CPUs with AVX2 and FMA, the Rust evaluator transforms 32- and 48-channel
+residual kernels into the Winograd domain at load time. This trades temporary
+memory and startup work for faster repeated inference. The serialized model
+format is unchanged. Use the parity check after exporting each new model and
+measure both single-position latency and complete turns, including startup.
+
+To study model capacity, combine `--grow` with `--resume` and increase
+`--width`, `--blocks`, or both. New channels start disconnected from the
+old outputs. Additional residual blocks initially pass their inputs through.
+The source must fit inside the requested shape. A checkpoint with global
+context still needs `--context`. Compare checkpoints at equal numbers of
+training examples, then compare search at equal visits and at equal time.
+
+With `--territory`, both runtimes add eight planes. These mark adjacent
+destinations, squares reached first by queen movement, squares reached first
+by king movement, and squares reachable by only one side. Each pair lists
+the current player first. The distance maps keep obstacles fixed. Equal
+arrivals are neutral. Resuming an eight-plane model initializes the new
+input weights to zero. The model file identifies the required feature set.
+
+With `--context`, each residual block pools the mean and scaled maximum of
+each channel over all 64 squares. A linear projection predicts a gain and
+bias for each channel before the second convolution. Only the interior is
+modulated. Resuming a plain network initializes these projections to zero
+and preserves its predictions. Use at least one block and keep the flag when
+resuming a context model.
+
+The exported formats `CPAZNET3` and `CPAZNET4` correspond to the standard and
+territory inputs with context enabled. Both append one input-major projection
+and bias per block after the original head. Check local inference and verify
+that any deployment tool supports the selected format before packaging it.
+
+The optional `--arrow-weight` enables a training-only head that predicts which
+side will shoot into each square. The labels come from later boards in the
+same game. Already blocked squares, unused squares and the unobserved last
+shot are excluded. The exported model has the same shape with or without
+this loss. Validation and checkpoint selection use the policy and value only.
+
+Use `--device cpu` for a CPU run. On CUDA, `--memory-fraction` limits the
+PyTorch caching allocator's share of device memory. `--duty-cycle` inserts
+rest periods between groups of training batches. Both accept fractions in
+(0, 1] and default to 1. Neither setting enforces a hardware power limit.
+
+To run the model locally in PowerShell, set the path for the player process.
+
+```powershell
+$env:CRYSTAPLY_NN_MODEL = (Resolve-Path checkpoints/demo/best.bin).Path
+@('1', '-1 -1 -1 -1 -1 -1') | target/release/crystaply-botzone.exe
+Remove-Item Env:CRYSTAPLY_NN_MODEL
+```
+
+With a model configured, PUCT uses both outputs by default. Set
+`CRYSTAPLY_NN_MODE=policy` to pair the learned prior with the Rust static
+evaluation, or `CRYSTAPLY_NN_MODE=value` to use uniform priors with the
+learned value. These modes still run the full network. The local
+[arena](arena.md) passes environment variables to both children. Use separate
+launch environments or a frozen opponent that ignores the model variable.
+The single-file source packager does not include the checkpoint.
+
+The public settings are intended for small demonstrations. The local adapter
+accepts optional nonnegative overrides in `CRYSTAPLY_PUCT_EXPLORATION`
+and `CRYSTAPLY_PUCT_FPU`. The former scales prior-guided exploration and the
+latter reduces the initial value assigned to an unvisited action. Keep
+competition settings and trained weights outside version control.
+
+## Botzone user storage
+
+With a version of `botzone-deploy` that supports `--data-version`, run the
+following from this repository. Use a fresh version name for each pair of
+files. Keep the output directory private.
+
+```sh
+python .agents/skills/botzone-deploy/scripts/deploy.py prepare --project . --game Amazons --name CrystaPly --data-version demo-01 --model checkpoints/demo/best.bin --runtime artifacts/demo/runtime.json --out submissions/demo-01 --smoke
+python .agents/skills/botzone-deploy/scripts/deploy.py verify submissions/demo-01
+```
+
+The local runtime JSON requires nonnegative finite values for both PUCT
+settings above and a positive integer for `CRYSTAPLY_TIME_MS`. Numeric
+strings are accepted. A local `CRYSTAPLY_NN_MODEL` path is ignored.
+The packager uses the exported model passed to `--model`.
+
+The generated source selects `data/amazons/demo-01/`. It loads `model.bin`
+and `search.cfg` from that directory and uses both network heads. This mode
+ignores local environment overrides and fails on missing or inconsistent
+files. The default build keeps the existing local behavior.
+
+The 24-byte configuration contains the four bytes `CPS1`, two little-endian
+f32 values (exploration, first-play reduction), a little-endian u64 budget in
+milliseconds, and a little-endian CRC-32 of the model followed by the preceding
+20 configuration bytes. This detects accidental corruption. Verify the SHA-256
+digests against the local manifest after downloading the uploaded files into
+a separate directory with `verify submissions/demo-01 --download-dir <directory>`.
+All Bots on the account can read and write its [user storage](https://www.botzone.org.cn/userfiles).
+Keep old directories for previous versions and never publish the local bundle.

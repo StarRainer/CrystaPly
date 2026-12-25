@@ -59,6 +59,17 @@ impl Default for Board {
 }
 
 impl Board {
+    /// Piece masks in side-to-move order, obstacles and the pending shooter.
+    pub fn planes(&self) -> (u64, u64, u64, Option<Square>) {
+        let side = self.player as usize;
+        (
+            self.queens[side],
+            self.queens[1 - side],
+            self.arrows,
+            self.shooter,
+        )
+    }
+
     pub(crate) fn pieces(&self, player: Player) -> u64 {
         self.queens[player as usize]
     }
@@ -102,6 +113,29 @@ impl Game for Board {
 }
 
 impl TreePosition for Board {
+    fn proven_win(&self) -> Option<bool> {
+        if self.shooter.is_some() {
+            return None;
+        }
+        let (us, them, walls, _) = self.planes();
+        // Flood through queens as well as empty cells. A queen may later
+        // vacate its square, so it cannot act as a permanent barrier.
+        let ours = component(us, !walls);
+        if ours & them != 0 {
+            return None;
+        }
+        let a = ours ^ us;
+        let b = component(them, !walls) ^ them;
+        // Every complete turn consumes one empty square. When the two
+        // upper bounds tie, the second player only needs to match the first.
+        let mut remaining = 96;
+        if a.count_ones() > b.count_ones() {
+            can_fill(us, a, b.count_ones() + 1, &mut remaining).then_some(true)
+        } else {
+            can_fill(them, b, a.count_ones(), &mut remaining).then_some(false)
+        }
+    }
+
     fn sample(&self, random: u64) -> Option<Action> {
         let empty = !self.occupied();
         let sources = self.shooter.map_or(self.pieces(self.player), Square::bit);
@@ -156,6 +190,49 @@ impl TreePosition for Board {
     }
 }
 
+fn component(mut reached: u64, allowed: u64) -> u64 {
+    loop {
+        let next = reached | (neighbors(reached) & allowed);
+        if next == reached {
+            return reached;
+        }
+        reached = next;
+    }
+}
+
+// Construct a legal solo sequence by taking adjacent steps and shooting
+// back to the origin. Failure to find such a sequence proves nothing.
+fn can_fill(queens: u64, free: u64, need: u32, remaining: &mut u32) -> bool {
+    if need == 0 {
+        return true;
+    }
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    if (component(queens, free) & free).count_ones() < need {
+        return false;
+    }
+    let mut options = neighbors(queens) & free;
+    while options != 0 {
+        // Visit the least connected square first.
+        let to = squares(options)
+            .min_by_key(|s| (neighbors(s.bit()) & free).count_ones())
+            .unwrap()
+            .bit();
+        options ^= to;
+        for from in squares(neighbors(to) & queens) {
+            if can_fill(queens ^ from.bit() ^ to, free ^ to, need - 1, remaining) {
+                return true;
+            }
+            if *remaining == 0 {
+                return false;
+            }
+        }
+    }
+    false
+}
+
 impl Position for Board {
     type Turn = Turn;
 
@@ -206,6 +283,81 @@ impl Position for Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rooms(free: u64) -> Board {
+        let queens = [0xf, 0xf << 56];
+        Board {
+            queens,
+            arrows: !(free | queens[0] | queens[1]),
+            player: Player::Black,
+            shooter: None,
+        }
+    }
+
+    #[test]
+    fn independent_rooms_require_a_constructive_proof() {
+        assert_eq!(Board::default().proven_win(), None);
+        let tied = rooms(0x10 | (0x10 << 56));
+        assert_eq!(tied.proven_win(), Some(false));
+        let ahead = rooms(0x30 | (0x10 << 56));
+        assert_eq!(ahead.proven_win(), Some(true));
+        assert_eq!(
+            Board {
+                player: Player::White,
+                ..ahead
+            }
+            .proven_win(),
+            Some(false)
+        );
+        let first = ahead.legal_actions().next().unwrap();
+        assert_eq!(ahead.advance(first).proven_win(), None);
+        let adjacent = Board {
+            queens: [15, 240],
+            arrows: !0xff,
+            player: Player::Black,
+            shooter: None,
+        };
+        assert_eq!(adjacent.proven_win(), None);
+        assert!(!can_fill(1, 6, 2, &mut 0));
+    }
+
+    #[test]
+    fn room_proofs_agree_with_exhaustive_small_games() {
+        fn wins(b: Board) -> bool {
+            b.turns().any(|t| !wins(b.play(t).unwrap()))
+        }
+        let mut checked = 0;
+        for a in 0..8 {
+            for b in 0..8 {
+                let board = rooms((a << 4) | (b << 60));
+                if let Some(won) = board.proven_win() {
+                    assert_eq!(won, wins(board));
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 48);
+    }
+
+    #[test]
+    fn a_proven_win_still_returns_a_legal_move_and_shot() {
+        use crystaply_engine::{Puct, policy_search};
+        use std::time::Duration;
+        let b = rooms(0x30 | (0x10 << 56));
+        let result = policy_search(b, Duration::MAX, 100, Puct::default(), |p, _| {
+            assert_eq!(p.to_move(), Player::Black);
+            0.0
+        })
+        .unwrap();
+        assert_eq!(result.solved, 1);
+        assert_eq!(result.path.len(), 2);
+        let next = b
+            .after(result.path[0])
+            .unwrap()
+            .after(result.path[1])
+            .unwrap();
+        assert_eq!(next.proven_win(), Some(false));
+    }
 
     #[test]
     fn switching_perspective_negates_static_score() {

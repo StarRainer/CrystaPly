@@ -3,6 +3,7 @@
 mod board;
 mod evaluation;
 mod movegen;
+pub mod neural;
 mod turn;
 
 pub use self::turn::Turn;

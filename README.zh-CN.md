@@ -4,7 +4,7 @@
 
 CrystaPly 是一套面向多种棋类游戏的 Rust 引擎。不同游戏独立实现规则，后续可共用搜索和评估模块。首个支持的游戏是 [Botzone 的 8×8 亚马逊棋](https://wiki.botzone.org.cn/index.php?title=Amazons)。
 
-当前版本能回放历史局面，结合领地评估和迭代加深搜索选择走法。神经网络推理和模型训练尚未实现。本地检查无需 GPU 或 Botzone 账号。
+默认使用领地评估和迭代加深搜索。可选的[神经网络棋手](docs/training.md)使用 Python 训练策略和价值网络，由 Rust 在 CPU 上推理。本地基础检查无需 GPU 或 Botzone 账号。
 
 ## 快速开始
 
@@ -41,7 +41,7 @@ printf '1\n-1 -1 -1 -1 -1 -1\n' | cargo run --quiet --locked -p crystaply-botzon
 | [arena](docs/arena.md) | 本地换边对战、回放校验与统计 |
 | [games/amazons](games/amazons/) | 位棋盘、规则、走法生成和回归测试 |
 | [botzone](botzone/) | 本地简单交互适配器，每次处理一个请求 |
-| [training](training/) 和 [configs](configs/) | [Python 配置检查](docs/training.md) |
+| [training](training/) 和 [configs](configs/) | [配置检查、模型训练和导出](docs/training.md) |
 
 ## 许可证
 
