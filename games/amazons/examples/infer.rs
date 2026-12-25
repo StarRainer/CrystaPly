@@ -54,6 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match bytes.get(8..12) {
         Some([24, 0, 0, 0]) => run::<24>(&bytes)?,
         Some([32, 0, 0, 0]) => run::<32>(&bytes)?,
+        Some([48, 0, 0, 0]) => run::<48>(&bytes)?,
         Some([16, 0, 0, 0]) => run::<16>(&bytes)?,
         _ => return Err("unsupported width".into()),
     }

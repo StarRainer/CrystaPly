@@ -105,6 +105,32 @@ class RecordTests(unittest.TestCase):
     HAS_ARRAYS and importlib.util.find_spec("torch"), "install neural extra"
 )
 class ModelTests(unittest.TestCase):
+    def test_growth_preserves_features_and_allows_new_gradients(self):
+        import torch
+        from training.fit import Net
+
+        old = Net(16, 2, context=True).eval()
+        with torch.no_grad():
+            for layer in old.context:
+                layer.weight.normal_(0, 0.1)
+                layer.bias.normal_(0, 0.1)
+        x = torch.rand(4, 8, 8, 8)
+        bigger = Net(48, 3, 16, context=True).eval()
+        bigger.grow_from(old.state_dict())
+        output = bigger(torch.cat((x, x), 1))
+        torch.testing.assert_close(output, old(x))
+        output.sum().backward()
+        self.assertGreater(bigger.head.weight.grad[:, 16:].abs().sum().item(), 0)
+        self.assertGreater(bigger.blocks[-1][2][1].bias.grad.abs().sum().item(), 0)
+        with self.assertRaises(ValueError):
+            old.grow_from(bigger.state_dict())
+        with self.assertRaises(ValueError):
+            Net(16, 2).grow_from(old.state_dict())
+        broken = old.state_dict()
+        del broken["blocks.0.0.0.weight"]
+        with self.assertRaises(RuntimeError):
+            bigger.grow_from(broken)
+
     def test_global_context_is_identity_on_warm_start(self):
         import torch
         from training.fit import Net, export

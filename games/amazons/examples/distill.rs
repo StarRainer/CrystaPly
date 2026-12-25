@@ -186,6 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some([16, 0, 0, 0]) => student(Network::<16>::load(&bytes)?),
             Some([24, 0, 0, 0]) => student(Network::<24>::load(&bytes)?),
             Some([32, 0, 0, 0]) => student(Network::<32>::load(&bytes)?),
+            Some([48, 0, 0, 0]) => student(Network::<48>::load(&bytes)?),
             _ => return Err("unsupported model width".into()),
         }
     } else {

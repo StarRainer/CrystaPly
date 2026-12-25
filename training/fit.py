@@ -59,6 +59,58 @@ class Net(nn.Module):
                 state["context." + key] = torch.zeros_like(tensor)
         self.load_state_dict(state)
 
+    @torch.no_grad()
+    def grow_from(self, state):
+        """Expand a validated checkpoint without changing its initial function."""
+        width, inputs = state["stem.0.weight"].shape[:2]
+        blocks = len({k.split(".")[1] for k in state if k.startswith("blocks.")})
+        context = any(k.startswith("context.") for k in state)
+        size = self.head.in_channels
+        if (
+            width > size
+            or blocks > len(self.blocks)
+            or inputs > self.stem[0].in_channels
+            or (context and not self.context)
+        ):
+            raise ValueError("Growth cannot remove channels, blocks, inputs or context")
+
+        # Validate the complete source before initializing any new parameters.
+        source = Net(width, blocks, inputs, context=context)
+        source.load_state_dict(state)
+        dest = self.state_dict()
+        for key, old in state.items():
+            new = dest[key]
+            if old.shape == new.shape:
+                new.copy_(old)
+            elif key.startswith("context."):
+                # Both input statistics and outputs are packed in two groups.
+                new.zero_()
+                for row in range(2):
+                    a = new[row * size : row * size + width]
+                    b = old[row * width : (row + 1) * width]
+                    if old.ndim == 1:
+                        a.copy_(b)
+                    else:
+                        a[:, :width].copy_(b[:, :width])
+                        a[:, size : size + width].copy_(b[:, width:])
+            elif key == "head.weight":
+                new.zero_()
+                new[:, :width].copy_(old)
+            elif old.ndim == 4:
+                # New filters can respond immediately, but they cannot affect
+                # the old features until the cross-channel weights are trained.
+                new[:width].zero_()
+                new[:width, : old.shape[1]].copy_(old)
+            else:
+                new[:width].copy_(old)
+
+        for block in self.blocks[blocks:]:
+            block[2][1].weight.zero_()
+            block[2][1].bias.zero_()
+        for layer in self.context[blocks if context else 0 :]:
+            layer.weight.zero_()
+            layer.bias.zero_()
+
     def features(self, x):
         x = F.relu(self.stem(x))
         for i, block in enumerate(self.blocks):
@@ -233,7 +285,10 @@ def train(args):
     ).to(device=device, memory_format=torch.channels_last)
     if args.resume:
         state = torch.load(args.resume, map_location=device, weights_only=True)
-        model.warm_start(state)
+        if args.grow:
+            model.grow_from(state)
+        else:
+            model.warm_start(state)
     params = list(model.parameters())
     auxiliary = None
     if args.arrow_weight > 0:
@@ -301,7 +356,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs="+")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--width", type=int, choices=(16, 24, 32), default=16)
+    parser.add_argument("--width", type=int, choices=(16, 24, 32, 48), default=16)
     parser.add_argument("--blocks", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--batch", type=int, default=256)
@@ -317,9 +372,14 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--resume", type=Path)
     parser.add_argument(
+        "--grow", action="store_true", help="allow a wider or deeper model on resume"
+    )
+    parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
     args = parser.parse_args()
+    if args.grow and not args.resume:
+        parser.error("--grow requires --resume")
     if not (0 <= args.blocks <= 64 and args.epochs > 0 and args.batch > 0):
         parser.error("expected 0..64 blocks and positive epochs and batch size")
     if not (args.lr > 0 and args.value_weight >= 0 and args.arrow_weight >= 0):

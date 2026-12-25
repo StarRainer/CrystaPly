@@ -96,5 +96,5 @@ jobs:
               --territory --arrow-weight 1 --output target/extended
           python -m training.parity "$examples/infer" target/extended
           python -m training.fit target/selfplay.bin --device cpu --resume target/demo/best.pt \
-            --context --output target/context
+            --grow --width 48 --blocks 3 --context --output target/context
           python -m training.parity "$examples/infer" target/context

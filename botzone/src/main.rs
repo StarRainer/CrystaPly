@@ -222,6 +222,7 @@ fn neural_reply(
         Some([16, 0, 0, 0]) => neural::<16>(board, bytes, started, settings),
         Some([24, 0, 0, 0]) => neural::<24>(board, bytes, started, settings),
         Some([32, 0, 0, 0]) => neural::<32>(board, bytes, started, settings),
+        Some([48, 0, 0, 0]) => neural::<48>(board, bytes, started, settings),
         _ => Err("unsupported model width"),
     }
 }

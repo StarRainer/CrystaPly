@@ -36,7 +36,7 @@ mod tiles {
     }
 
     pub fn pack<const N: usize>(w: &[[f32; N]]) -> Vec<[f32; 16]> {
-        if N != 32
+        if !matches!(N, 32 | 48)
             || w.len() != 9 * N
             || !is_x86_feature_detected!("avx2")
             || !is_x86_feature_detected!("fma")
@@ -94,7 +94,7 @@ mod tiles {
         bias: &[f32; N],
         residual: bool,
     ) {
-        assert!(N == 32 && M == N && weights.len() == 36 * 2 * M);
+        assert!(matches!(N, 32 | 48) && M == N && weights.len() == 36 * (N / 16) * M);
         let mut xform = [[[0.; M]; 4]; 36];
         let mut prod = [[[0.; N]; 4]; 36];
         for (tile, offset) in [0, 4, 40, 44].iter().copied().enumerate() {
@@ -118,9 +118,9 @@ mod tiles {
             }
         }
         for t in 0..36 {
-            for block in 0..2 {
+            for block in 0..N / 16 {
                 let mut acc = [[_mm256_setzero_ps(); 2]; 4];
-                let begin = (t * 2 + block) * M;
+                let begin = (t * (N / 16) + block) * M;
                 for (i, w) in weights[begin..begin + M].iter().enumerate() {
                     // SAFETY: loads fit two consecutive vectors in a 16-lane row.
                     let (lo, hi) = unsafe {
@@ -136,7 +136,7 @@ mod tiles {
                     }
                 }
                 for (slot, v) in prod[t].iter_mut().zip(acc.iter()) {
-                    // SAFETY: each block writes 16 disjoint lanes of a 32-channel pixel.
+                    // SAFETY: the blocks partition each pixel into 16-lane groups.
                     unsafe {
                         let p = slot.as_mut_ptr().add(block * 16);
                         _mm256_storeu_ps(p, v[0]);
@@ -207,13 +207,13 @@ impl<const N: usize> Layer<N> {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             // SAFETY: feature detection guards the direct and transformed kernels.
             unsafe {
-                if M == N && N == 32 && !self.transformed.is_empty() {
+                if M == N && !self.transformed.is_empty() {
                     return tiles::convolve(src, dst, &self.transformed, &self.bias, residual);
                 }
                 if N == 24 {
                     return self.vectorized::<M, 3>(src, dst, residual);
                 }
-                if N == 16 || N == 32 {
+                if matches!(N, 16 | 32 | 48) {
                     return self.vectorized::<M, 2>(src, dst, residual);
                 }
             }
@@ -548,7 +548,11 @@ mod tests {
             layer.portable(&input, &mut a, residual);
             layer.apply(&input, &mut b, residual);
             for (x, y) in a.as_flattened().iter().zip(b.as_flattened()) {
-                let tolerance = if I == 32 && O == 32 { 1e-4 } else { 1e-5 };
+                let tolerance = if I == O && matches!(O, 32 | 48) {
+                    1e-4
+                } else {
+                    1e-5
+                };
                 assert!((x - y).abs() < tolerance, "scalar {x}, accelerated {y}");
             }
         }
@@ -559,6 +563,8 @@ mod tests {
         check_kernel::<8, 16>();
         check_kernel::<24, 24>();
         check_kernel::<32, 32>();
+        check_kernel::<8, 48>();
+        check_kernel::<48, 48>();
     }
 
     #[test]

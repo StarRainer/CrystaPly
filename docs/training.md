@@ -77,11 +77,18 @@ squares. Each queen move adds origin, destination and direction-distance
 logits. Shots use a destination logit. The model normalizes scores over legal
 actions only. A pooled logit gives the win probability for the current player.
 
-On x86-64 CPUs with AVX2 and FMA, the Rust evaluator transforms the 32-channel
+On x86-64 CPUs with AVX2 and FMA, the Rust evaluator transforms 32- and 48-channel
 residual kernels into the Winograd domain at load time. This trades temporary
 memory and startup work for faster repeated inference. The serialized model
 format is unchanged. Use the parity check after exporting each new model and
 measure both single-position latency and complete turns, including startup.
+
+To study model capacity, combine `--grow` with `--resume` and increase
+`--width`, `--blocks`, or both. New channels start disconnected from the
+old outputs. Additional residual blocks initially pass their inputs through.
+The source must fit inside the requested shape. A checkpoint with global
+context still needs `--context`. Compare checkpoints at equal numbers of
+training examples, then compare search at equal visits and at equal time.
 
 With `--territory`, both runtimes add eight planes. These mark adjacent
 destinations, squares reached first by queen movement, squares reached first
