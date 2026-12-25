@@ -1,7 +1,7 @@
 //! A search player for Amazons in Botzone's single-request Simple I/O mode.
 
-use crystaply_amazons::{Action, Board, Square, Turn};
-use crystaply_engine::{Game, Limits, Uct, search, tree_search};
+use crystaply_amazons::{Action, Board, Square, Turn, neural::Network};
+use crystaply_engine::{Game, Limits, Puct, TreePosition, Uct, policy_search, search, tree_search};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,65 @@ fn position(input: &str) -> Result<Board, &'static str> {
     Ok(board)
 }
 
+fn search_parameter(key: &str, fallback: f32) -> Result<f32, &'static str> {
+    match std::env::var(key) {
+        Err(std::env::VarError::NotPresent) => Ok(fallback),
+        Ok(raw) => raw
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or("expected a finite nonnegative PUCT parameter"),
+        Err(_) => Err("invalid PUCT parameter"),
+    }
+}
+
+fn neural<const C: usize>(
+    board: Board,
+    bytes: &[u8],
+    started: Instant,
+    budget: Duration,
+) -> Result<String, &'static str> {
+    let model = Network::<C>::load(bytes)?;
+    let (policy, value) = match std::env::var("CRYSTAPLY_NN_MODE").as_deref() {
+        Ok("policy") => (true, false),
+        Ok("value") => (false, true),
+        Ok("both") | Err(std::env::VarError::NotPresent) => (true, true),
+        _ => return Err("invalid neural search mode"),
+    };
+    let defaults = Puct::default();
+    let config = Puct {
+        exploration: search_parameter("CRYSTAPLY_PUCT_EXPLORATION", defaults.exploration)?,
+        first_play_reduction: search_parameter(
+            "CRYSTAPLY_PUCT_FPU",
+            defaults.first_play_reduction,
+        )?,
+    };
+    let result = policy_search(
+        board,
+        budget.saturating_sub(started.elapsed()),
+        u32::MAX,
+        config,
+        |position, actions| {
+            let output = model.predict(position);
+            if policy {
+                for (action, logit) in actions {
+                    *logit = output.logit(*action);
+                }
+            }
+            if value {
+                output.value
+            } else {
+                position.value()
+            }
+        },
+    )
+    .ok_or("no legal turn")?;
+    let [Action::Move { from, to }, Action::Shoot { to: arrow }] = result.path[..] else {
+        return Err("incomplete turn");
+    };
+    Ok(format_turn(Turn { from, to, arrow }))
+}
+
 fn reply(board: Board, budget: Duration, use_tree: bool) -> Option<String> {
     let turn = if use_tree {
         let path = tree_search(board, budget, u32::MAX, Uct::default());
@@ -60,10 +119,14 @@ fn reply(board: Board, budget: Duration, use_tree: bool) -> Option<String> {
         };
         search(&board, limits)?.best
     };
+    Some(format_turn(turn))
+}
+
+fn format_turn(turn: Turn) -> String {
     let (x0, y0) = turn.from.xy();
     let (x1, y1) = turn.to.xy();
     let (x2, y2) = turn.arrow.xy();
-    Some(format!("{x0} {y0} {x1} {y1} {x2} {y2}"))
+    format!("{x0} {y0} {x1} {y1} {x2} {y2}")
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -76,12 +139,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let input = io::read_to_string(io::stdin())?;
     let board = position(&input)?;
-    let response = reply(
-        board,
-        Duration::from_millis(budget).saturating_sub(started.elapsed()),
-        use_tree,
-    )
-    .ok_or("no legal turn")?;
+    let budget = Duration::from_millis(budget);
+    let response = if let Some(path) = std::env::var_os("CRYSTAPLY_NN_MODEL") {
+        let bytes = std::fs::read(path)?;
+        match bytes.get(8..12) {
+            Some([16, 0, 0, 0]) => neural::<16>(board, &bytes, started, budget)?,
+            Some([24, 0, 0, 0]) => neural::<24>(board, &bytes, started, budget)?,
+            Some([32, 0, 0, 0]) => neural::<32>(board, &bytes, started, budget)?,
+            _ => return Err("unsupported model width".into()),
+        }
+    } else {
+        reply(board, budget.saturating_sub(started.elapsed()), use_tree).ok_or("no legal turn")?
+    };
     println!("{response}");
     Ok(())
 }
@@ -90,6 +159,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use crystaply_amazons::Player;
+
+    #[test]
+    fn neural_turns_are_legal_even_at_the_deadline() {
+        let mut bytes = b"CPAZNET1".to_vec();
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.resize(16 + 4 * (73 * 16 + 17 * 60), 0);
+        for ms in [0, 10] {
+            let turn = neural::<16>(
+                Board::default(),
+                &bytes,
+                Instant::now(),
+                Duration::from_millis(ms),
+            )
+            .unwrap();
+            assert_eq!(
+                position(&format!("1\n{turn}")).unwrap().to_move(),
+                Player::White
+            );
+        }
+        assert!(neural::<16>(Board::default(), &[], Instant::now(), Duration::ZERO).is_err());
+    }
 
     #[test]
     fn replies_can_be_replayed_by_either_player() {
