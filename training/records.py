@@ -8,6 +8,7 @@ import numpy as np
 
 HEADER = struct.Struct("<QQQQBBHf")
 ENTRY = struct.Struct("<BBI")
+SIDE = 8
 MAX_ACTIONS = 108
 PAD = 65 * 64
 DIRECTIONS = ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1))

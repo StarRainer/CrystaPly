@@ -7,7 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+default-run = "crystaply-botzone"
+
+[[bin]]
+name = "crystaply-ataxx-bot"
+path = "src/ataxx.rs"
 
 [dependencies]
 crystaply-engine.workspace = true
 crystaply-amazons.workspace = true
+crystaply-ataxx.workspace = true

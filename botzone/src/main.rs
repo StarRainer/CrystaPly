@@ -1,5 +1,7 @@
 //! A search player for Amazons in Botzone's Simple I/O mode.
 
+mod protocol;
+
 use crystaply_amazons::{
     Board, Turn,
     neural::{Predictor, load_model},
@@ -11,7 +13,6 @@ use std::time::{Duration, Instant};
 // Bind the storage path and protocol when preparing a submission.
 const BOTZONE_DATA: Option<&str> = None;
 const BOTZONE_KEEP_RUNNING: bool = false;
-const MARKER: &str = ">>>BOTZONE_REQUEST_KEEP_RUNNING<<<";
 
 fn apply_line(board: Board, line: &str, first: bool) -> Result<Board, &'static str> {
     // Only Black's first history entry may stand for an absent opponent.
@@ -19,27 +20,6 @@ fn apply_line(board: Board, line: &str, first: bool) -> Result<Board, &'static s
         return Ok(board);
     }
     board.play(line.parse()?).ok_or("illegal turn in history")
-}
-
-fn read_position(input: &mut impl BufRead) -> Result<Board, Box<dyn std::error::Error>> {
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    let history_len = line
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .and_then(|round| round.checked_mul(2))
-        .and_then(|count| count.checked_sub(1))
-        .ok_or("invalid round number")?;
-    let mut board = Board::default();
-    for index in 0..history_len {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            return Err("incomplete move history".into());
-        }
-        board = apply_line(board, &line, index == 0)?;
-    }
-    Ok(board)
 }
 
 fn search_parameter(key: &str, fallback: f32) -> Result<f32, &'static str> {
@@ -177,38 +157,13 @@ fn reply(board: Board, budget: Duration, use_tree: bool) -> Option<Turn> {
 }
 
 fn play(
-    mut input: impl BufRead,
-    mut output: impl Write,
-    mut started: Instant,
+    input: impl BufRead,
+    output: impl Write,
+    started: Instant,
     keep_running: bool,
-    mut choose: impl FnMut(Board, Instant) -> Result<Turn, &'static str>,
+    choose: impl FnMut(Board, Instant) -> Result<Turn, &'static str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut board = read_position(&mut input)?;
-    let mut line = String::new();
-    loop {
-        let turn = choose(board, started)?;
-        board = board.play(turn).ok_or("illegal reply")?;
-        writeln!(output, "{turn}")?;
-        if !keep_running {
-            return Ok(output.flush()?);
-        }
-        writeln!(output, "{MARKER}")?;
-        output.flush()?;
-
-        // The first request can end in empty data and globaldata lines.
-        loop {
-            line.clear();
-            if input.read_line(&mut line)? == 0 {
-                return Ok(());
-            }
-            if !line.trim().is_empty() {
-                break;
-            }
-        }
-        // Botzone may suspend the process while it waits for the opponent.
-        started = Instant::now();
-        board = apply_line(board, &line, false)?;
-    }
+    protocol::play(input, output, started, keep_running, apply_line, choose)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -254,12 +209,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    use super::protocol::MARKER;
     use super::*;
     use crystaply_amazons::Player;
     use crystaply_engine::Game;
 
     fn position(input: &str) -> Result<Board, Box<dyn std::error::Error>> {
-        read_position(&mut input.as_bytes())
+        protocol::read_position(&mut input.as_bytes(), apply_line)
     }
 
     #[test]

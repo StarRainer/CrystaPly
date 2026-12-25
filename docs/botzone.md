@@ -5,6 +5,10 @@ for [Botzone Amazons](https://wiki.botzone.org.cn/index.php?title=Amazons).
 It reads the declared history and writes six space-separated coordinates.
 The executable makes no network requests.
 
+The [Ataxx binary](ataxx.md) shares the protocol loop and uses four
+coordinates. It can load [Ataxx weights](ataxx.md#train-and-play) through
+`CRYSTAPLY_NN_MODEL`. The examples below apply to Amazons.
+
 ## Example
 
 The first line is the player's round number `n`. The next `2n − 1` lines

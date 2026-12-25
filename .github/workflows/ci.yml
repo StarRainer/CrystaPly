@@ -92,6 +92,7 @@ jobs:
         run: |
           python -S -m unittest discover -s training
           python -S -m training configs/amazons.toml
+          python -S -m training configs/ataxx.toml
       - name: Install CPU training dependencies
         run: |
           python -m pip install numpy==2.3.5
@@ -112,3 +113,14 @@ jobs:
           python -m training.fit target/selfplay.bin --device cpu --resume target/demo/best.pt \
             --grow --width 48 --blocks 3 --context --output target/context
           python -m training.parity "$examples/infer" target/context
+      - name: Train Ataxx, replay neural games and verify both exports
+        run: |
+          cargo build --release --locked -p crystaply-ataxx --examples
+          examples=target/release/examples
+          "$examples/ataxx_selfplay" target/ataxx.bin 0 40 32 2
+          python -m training.fit --game ataxx target/ataxx.bin --device cpu --output target/ataxx
+          python -m training.parity "$examples/ataxx_infer" target/ataxx
+          "$examples/ataxx_selfplay" target/next.bin 40 40 8 2 target/ataxx/best.bin
+          python -m training.fit --game ataxx target/next.bin --device cpu --resume target/ataxx/best.pt \
+            --context --output target/next
+          python -m training.parity "$examples/ataxx_infer" target/next

@@ -1,4 +1,4 @@
-//! PUCT with a joint policy/value evaluator. A terminal loss is exact.
+//! PUCT with a joint policy/value evaluator and exact terminal scores.
 //! Values at each node belong to its player, even for multi-action turns.
 use super::{TreePosition, Visits};
 use std::time::{Duration, Instant};
@@ -23,8 +23,10 @@ pub struct PolicyResult<A> {
     pub path: Vec<A>,
     /// Visit counts for the first decision only.
     pub root: Visits<A>,
-    /// -1 is a proved loss, 1 a proved win, 0 an unresolved position.
+    /// -1 is a proved loss, 1 a proved win, 0 a draw or an unresolved position.
     pub solved: i8,
+    /// Distinguishes a proved draw from an unresolved zero.
+    pub proven_draw: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -36,7 +38,7 @@ struct Node<A> {
     start: u32,
     len: u16,
     flip: bool,
-    solved: i8,
+    solved: Option<i8>,
 }
 
 impl<A> Node<A> {
@@ -49,7 +51,7 @@ impl<A> Node<A> {
             start: 0,
             len: 0,
             flip: false,
-            solved: 0,
+            solved: None,
         }
     }
 
@@ -61,8 +63,9 @@ impl<A> Node<A> {
         if self.flip { -1.0 } else { 1.0 }
     }
 
-    fn proof(&self) -> i8 {
-        if self.flip { -self.solved } else { self.solved }
+    fn proof(&self) -> Option<i8> {
+        self.solved
+            .map(|score| if self.flip { -score } else { score })
     }
 }
 
@@ -75,7 +78,7 @@ struct Search<A, F> {
 }
 
 impl<A: Copy, F> Search<A, F> {
-    fn expand<P: TreePosition<Action = A>>(&mut self, i: usize, board: P) -> f32
+    fn expand<P: TreePosition<Action = A>>(&mut self, i: usize, board: &P) -> f32
     where
         F: FnMut(&P, &mut [(A, f32)]) -> f32,
     {
@@ -88,14 +91,15 @@ impl<A: Copy, F> Search<A, F> {
         };
         if let Some(won) = proof {
             let result = if won { 1 } else { -1 };
-            self.nodes[i].solved = result;
+            self.nodes[i].solved = Some(result);
             return f32::from(result);
         }
         self.work.clear();
         self.work.extend(board.legal_actions().map(|a| (a, 0.0)));
         if self.work.is_empty() {
-            self.nodes[i].solved = -1;
-            return -1.0;
+            let score = board.no_moves() as i8;
+            self.nodes[i].solved = Some(score);
+            return f32::from(score);
         }
         if self.work.len() > u16::MAX as usize
             || self.nodes.len() + self.work.len()
@@ -104,7 +108,7 @@ impl<A: Copy, F> Search<A, F> {
             self.full = true;
             return board.value();
         }
-        let value = (self.eval)(&board, &mut self.work);
+        let value = (self.eval)(board, &mut self.work);
         let high = self
             .work
             .iter()
@@ -125,7 +129,7 @@ impl<A: Copy, F> Search<A, F> {
         value
     }
 
-    fn visit<P: TreePosition<Action = A>>(&mut self, i: usize, board: P) -> f32
+    fn visit<P: TreePosition<Action = A>>(&mut self, i: usize, board: &P) -> f32
     where
         F: FnMut(&P, &mut [(A, f32)]) -> f32,
     {
@@ -139,7 +143,7 @@ impl<A: Copy, F> Search<A, F> {
             let mut selected = node.start as usize;
             for k in node.children() {
                 let child = &self.nodes[k];
-                if child.solved != 0 {
+                if child.solved.is_some() {
                     continue;
                 }
                 let q = if child.visits == 0 {
@@ -155,14 +159,17 @@ impl<A: Copy, F> Search<A, F> {
             }
             let next = board.advance(self.nodes[selected].action);
             self.nodes[selected].flip = next.to_move() != board.to_move();
-            let sample = self.visit(selected, next);
+            let sample = self.visit(selected, &next);
             let edge = self.nodes[selected];
-            if edge.proof() == 1 {
-                self.nodes[i].solved = 1;
-            } else if edge.proof() == -1 && node.children().all(|k| self.nodes[k].proof() == -1) {
-                self.nodes[i].solved = -1;
+            if edge.proof() == Some(1) {
+                self.nodes[i].solved = Some(1);
+            } else if edge.solved.is_some() {
+                // A draw is exact only once every alternative is resolved.
+                self.nodes[i].solved = node.children().try_fold(-1, |best, k| {
+                    self.nodes[k].proof().map(|score| best.max(score))
+                });
             }
-            sample * edge.sign()
+            self.nodes[i].solved.map_or(sample * edge.sign(), f32::from)
         };
         let node = &mut self.nodes[i];
         node.sum += value;
@@ -192,12 +199,12 @@ pub fn policy_search<P: TreePosition>(
     };
     search.nodes.push(Node::new(first, 1.0));
     if !budget.is_zero() {
-        search.visit(0, board);
+        search.visit(0, &board);
         for _ in 0..visits.min(u32::MAX - 1) {
-            if search.nodes[0].solved != 0 || search.full || started.elapsed() >= budget {
+            if search.nodes[0].solved.is_some() || search.full || started.elapsed() >= budget {
                 break;
             }
-            search.visit(0, board);
+            search.visit(0, &board);
         }
     }
     let root = search.nodes[0];
@@ -208,8 +215,8 @@ pub fn policy_search<P: TreePosition>(
             (child.action, child.visits)
         })
         .collect();
-    let value = if root.solved != 0 {
-        root.solved as f32
+    let value = if let Some(score) = root.solved {
+        f32::from(score)
     } else {
         root.sum / root.visits.max(1) as f32
     };
@@ -221,8 +228,8 @@ pub fn policy_search<P: TreePosition>(
             search.nodes[i].children().max_by(|&a, &b| {
                 let a = &search.nodes[a];
                 let b = &search.nodes[b];
-                (a.proof(), a.visits)
-                    .cmp(&(b.proof(), b.visits))
+                (a.proof().unwrap_or(0), a.visits)
+                    .cmp(&(b.proof().unwrap_or(0), b.visits))
                     .then_with(|| a.prior.total_cmp(&b.prior))
             })
         });
@@ -238,6 +245,7 @@ pub fn policy_search<P: TreePosition>(
     Some(PolicyResult {
         path,
         root: Visits { actions, value },
-        solved: root.solved,
+        solved: root.solved.unwrap_or(0),
+        proven_draw: root.solved == Some(0),
     })
 }

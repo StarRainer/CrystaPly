@@ -13,7 +13,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .records import PAD, future_arrows, make_cache, symmetry_tables, territory_cache
+from . import ataxx, records
+from .records import future_arrows, territory_cache
 
 
 def conv(inputs, outputs):
@@ -23,11 +24,9 @@ def conv(inputs, outputs):
 
 
 class Net(nn.Module):
-    """Shared 8x8 trunk. Planes 0/1 are source/destination, 2 is arrow,
-    3..58 encode the direction and distance, 59 is the pooled value logit.
-    """
+    """Spatial residual trunk. The last head plane is the pooled value logit."""
 
-    def __init__(self, width=16, blocks=2, inputs=8, *, context=False):
+    def __init__(self, width=16, blocks=2, inputs=8, *, context=False, game="amazons"):
         super().__init__()
         if inputs not in (8, 16):
             raise ValueError("Expected 8 or 16 feature planes")
@@ -36,7 +35,10 @@ class Net(nn.Module):
             nn.Sequential(conv(width, width), nn.ReLU(), conv(width, width))
             for _ in range(blocks)
         )
-        self.head = nn.Conv2d(width, 60, 1)
+        if game not in ("ataxx", "amazons") or (game == "ataxx" and inputs != 8):
+            raise ValueError("Invalid game or input shape")
+        self.game = game
+        self.head = nn.Conv2d(width, 18 if game == "ataxx" else 60, 1)
         self.context = nn.ModuleList()
         if context:
             if not blocks:
@@ -75,7 +77,7 @@ class Net(nn.Module):
             raise ValueError("Growth cannot remove channels, blocks, inputs or context")
 
         # Validate the complete source before initializing any new parameters.
-        source = Net(width, blocks, inputs, context=context)
+        source = Net(width, blocks, inputs, context=context, game=self.game)
         source.load_state_dict(state)
         dest = self.state_dict()
         for key, old in state.items():
@@ -116,7 +118,7 @@ class Net(nn.Module):
         for i, block in enumerate(self.blocks):
             h = block[1](block[0](x))
             if self.context:
-                # Pool the playable 8x8 area before the second convolution.
+                # Pool the playable area before the second convolution.
                 stats = torch.cat([h.mean((2, 3)), h.amax((2, 3)) / 4], 1)
                 gain, bias = self.context[i](stats).chunk(2, dim=1)
                 h = torch.addcmul(
@@ -137,6 +139,8 @@ def export(model, path):
         magic = b"CPAZNET2" if model.stem[0].in_channels == 16 else b"CPAZNET1"
         if model.context:
             magic = b"CPAZNET4" if model.stem[0].in_channels == 16 else b"CPAZNET3"
+        if model.game == "ataxx":
+            magic = b"CPAXNET2" if model.context else b"CPAXNET1"
         f.write(struct.pack("<8sII", magic, model.head.in_channels, len(model.blocks)))
         for layer in [*layers, model.head]:
             fused = (
@@ -153,8 +157,16 @@ def export(model, path):
 
 
 class Shards:
-    def __init__(self, paths, device, *, arrows=False, territory=False):
-        files = [make_cache(p) for p in paths]
+    def __init__(self, paths, device, *, arrows=False, territory=False, game="amazons"):
+        if game not in ("ataxx", "amazons") or (
+            game == "ataxx" and (arrows or territory)
+        ):
+            raise ValueError("Invalid features for this game")
+        self.game = game
+        rules = ataxx if game == "ataxx" else records
+        self.side = rules.SIDE
+        self.pad = rules.PAD
+        files = [rules.make_cache(p) for p in paths]
         arrays = []
         game_ids = set()
         for f in files:
@@ -184,7 +196,7 @@ class Shards:
         self.valid = torch.where(split)[0]
         if not len(self.valid) or not len(self.train):
             raise ValueError("Need both training and held-out games")
-        inverse, actions = symmetry_tables()
+        inverse, actions = rules.symmetry_tables()
         self.inverse = torch.tensor(inverse, device=device)
         self.actions = torch.tensor(actions, device=device)
         self.device = device
@@ -198,7 +210,7 @@ class Shards:
     def batch(self, rows, transform):
         planes = self.data["planes"].index_select(0, rows)
         x = ((planes.unsqueeze(1) >> self.inverse[transform, :, None]) & 1).float()
-        x = x.view(-1, 8, 8, planes.size(1)).permute(0, 3, 1, 2)
+        x = x.view(-1, self.side, self.side, planes.size(1)).permute(0, 3, 1, 2)
         ids = self.data["ids"].index_select(0, rows).long()
         target = self.data["weights"].index_select(0, rows).float()
         result = self.data["outcome"].index_select(0, rows).float()
@@ -208,12 +220,12 @@ class Shards:
             future = (
                 (masks.unsqueeze(1) >> self.inverse[transform, :, None]) & 1
             ).float()
-        return x, self.actions[transform, ids], ids == PAD, target, result, future
+        return x, self.actions[transform, ids], ids == self.pad, target, result, future
 
 
 def policy_value(output, indices, pad):
     flat = output.float().flatten(1)
-    value = flat[:, -64:].mean(1)
+    value = output[:, -1].float().mean((1, 2))
     raw = F.pad(flat, (0, 1)).gather(1, indices.flatten(1)).view_as(indices)
     logits = raw.sum(2).masked_fill(pad, -1e9)
     return logits, value
@@ -242,17 +254,19 @@ def losses(model, batch, mixed, auxiliary=None):
 @torch.no_grad()
 def validate(model, data, batch_size):
     model.eval()
-    stats = torch.zeros(8, device=data.device)
+    stats = torch.zeros(9, device=data.device)
     for rows in data.valid.split(batch_size):
         batch = data.batch(rows, 0)
         pol, val, scores, v, target, result, _ = losses(model, batch, False)
         correct = (scores.argmax(1) == target.argmax(1)).float()
-        mask = batch[0][:, 4, 0, 0]
+        mask = batch[0][:, 4, 0, 0] if data.game == "amazons" else torch.zeros_like(v)
+        decisive = result != 0.5
         stats += torch.stack(
             [
                 pol.sum(),
                 val.sum(),
-                ((v >= 0) == (result > 0)).sum(),
+                (((v >= 0) == (result > 0.5)) & decisive).sum(),
+                decisive.sum(),
                 (correct * (1 - mask)).sum(),
                 (correct * mask).sum(),
                 mask.sum(),
@@ -260,13 +274,15 @@ def validate(model, data, batch_size):
                 (v.sigmoid() - result).square().sum(),
             ]
         )
-    p, v, acc, move, shot, nshot, uniform, brier = (stats / len(data.valid)).tolist()
+    p, v, acc, fraction, move, shot, nshot, uniform, brier = (
+        stats / len(data.valid)
+    ).tolist()
     return dict(
         policy_ce=p,
         value_bce=v,
-        value_acc=acc,
+        value_acc=acc / fraction if fraction else None,
         move_top1=move / max(1 - nshot, 1e-9),
-        shot_top1=shot / max(nshot, 1e-9),
+        shot_top1=shot / max(nshot, 1e-9) if data.game == "amazons" else None,
         uniform_ce=uniform,
         value_brier=brier,
     )
@@ -281,6 +297,7 @@ def load_frozen(path):
             len({k.split(".")[1] for k in state if k.startswith("blocks.")}),
             state["stem.0.weight"].size(1),
             context=any(k.startswith("context.") for k in state),
+            game="ataxx" if state["head.weight"].size(0) == 18 else "amazons",
         )
     model.load_state_dict(state)
     return model.eval().requires_grad_(False)
@@ -300,6 +317,8 @@ def distill(data, teacher, batch_size, policy_mix, value_mix, duty_cycle=1.0):
     if not (0 <= policy_mix <= 1 and 0 <= value_mix <= 1):
         raise ValueError("Teacher fractions must be in [0, 1]")
     teacher.eval()
+    if teacher.game != data.game:
+        raise ValueError("Teacher and replay games differ")
     inputs = teacher.stem[0].in_channels
     if inputs > data.data["planes"].size(1):
         raise ValueError("Missing teacher input planes")
@@ -338,6 +357,7 @@ def train(args):
         args.files,
         device,
         arrows=args.arrow_weight > 0,
+        game=args.game,
         territory=args.territory
         or (teacher is not None and teacher.stem[0].in_channels == 16),
     )
@@ -354,7 +374,11 @@ def train(args):
         if not args.territory:
             data.data["planes"] = data.data["planes"][:, :8].contiguous()
     model = Net(
-        args.width, args.blocks, 16 if args.territory else 8, context=args.context
+        args.width,
+        args.blocks,
+        16 if args.territory else 8,
+        context=args.context,
+        game=args.game,
     ).to(device=device, memory_format=torch.channels_last)
     if args.resume:
         state = torch.load(args.resume, map_location=device, weights_only=True)
@@ -422,6 +446,7 @@ def train(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs="+")
+    parser.add_argument("--game", choices=("amazons", "ataxx"), default="amazons")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--width", type=int, choices=(16, 24, 32, 48), default=16)
     parser.add_argument("--blocks", type=int, default=2)
@@ -448,6 +473,8 @@ if __name__ == "__main__":
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
     args = parser.parse_args()
+    if args.game == "ataxx" and (args.arrow_weight or args.territory):
+        parser.error("arrow and territory targets require Amazons")
     if not (0 <= args.teacher_policy <= 1 and 0 <= args.teacher_value <= 1):
         parser.error("teacher fractions must be in [0, 1]")
     if bool(args.teacher) != bool(args.teacher_policy or args.teacher_value):

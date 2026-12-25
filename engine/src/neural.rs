@@ -1,0 +1,614 @@
+//! Single-position inference for small residual networks with an HWIO export.
+//! The game defines the input masks, file signature and policy projection.
+use std::convert::TryInto;
+
+type Grid<const C: usize> = [[f32; C]; 100];
+
+// Winograd F(4x4,3x3), Lavin & Gray, eq. 15, https://arxiv.org/abs/1509.09308.
+// Four 6x6 tiles cover the padded 8x8 field, each yielding 4x4 outputs.
+#[cfg(target_arch = "x86_64")]
+mod tiles {
+    use super::Grid;
+    use std::arch::x86_64::*;
+
+    // Interpolation nodes 0, ±A, ±B and infinity. Keeping both nonzero
+    // magnitudes near one limits cancellation in the inverse transform.
+    const A: f32 = 0.5;
+    const B: f32 = 1.5;
+    const U: f32 = A * A;
+    const V: f32 = B * B;
+
+    #[inline(always)]
+    fn filter([x, y, z]: [f64; 3]) -> [f64; 6] {
+        let (a, b, u, v) = (A as f64, B as f64, U as f64, V as f64);
+        let left = 2. * u * (u - v);
+        let right = 2. * v * (v - u);
+        [
+            x / (u * v),
+            (x + u * z + a * y) / left,
+            (x + u * z - a * y) / left,
+            (x + v * z + b * y) / right,
+            (x + v * z - b * y) / right,
+            z,
+        ]
+    }
+
+    pub fn pack<const N: usize>(w: &[[f32; N]]) -> Vec<[f32; 16]> {
+        if !matches!(N, 32 | 48)
+            || w.len() != 9 * N
+            || !is_x86_feature_detected!("avx2")
+            || !is_x86_feature_detected!("fma")
+        {
+            return Vec::new();
+        }
+        let mut weights = vec![[0.; 16]; 36 * N * N / 16];
+        for ic in 0..N {
+            for oc in 0..N {
+                let row =
+                    |y: usize| filter(std::array::from_fn(|x| w[(3 * y + x) * N + ic][oc] as f64));
+                let rows = [row(0), row(1), row(2)];
+                for x in 0..6 {
+                    let col = filter(rows.map(|r| r[x]));
+                    for (y, k) in col.iter().copied().enumerate() {
+                        weights[((6 * y + x) * (N / 16) + oc / 16) * N + ic][oc % 16] = k as f32;
+                    }
+                }
+            }
+        }
+        weights
+    }
+
+    #[inline(always)]
+    fn input([a, b, c, d, e, f]: [f32; 6]) -> [f32; 6] {
+        let p = e - V * c;
+        let q = A * (d - V * b);
+        let r = e - U * c;
+        let s = B * (d - U * b);
+        [
+            U * V * a - (U + V) * c + e,
+            p + q,
+            p - q,
+            r + s,
+            r - s,
+            U * V * b - (U + V) * d + f,
+        ]
+    }
+
+    #[inline(always)]
+    fn output([a, b, c, d, e, f]: [f32; 6]) -> [f32; 4] {
+        [
+            a + (b + c) + (d + e),
+            A * (b - c) + B * (d - e),
+            U * (b + c) + V * (d + e),
+            f + A * U * (b - c) + B * V * (d - e),
+        ]
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn convolve<const M: usize, const N: usize>(
+        src: &Grid<M>,
+        dst: &mut Grid<N>,
+        weights: &[[f32; 16]],
+        bias: &[f32; N],
+        residual: bool,
+    ) {
+        assert!(matches!(N, 32 | 48) && M == N && weights.len() == 36 * (N / 16) * M);
+        let mut xform = [[[0.; M]; 4]; 36];
+        let mut prod = [[[0.; N]; 4]; 36];
+        for (tile, offset) in [0, 4, 40, 44].iter().copied().enumerate() {
+            let mut tmp = [[[0.; M]; 6]; 6];
+            for y in 0..6 {
+                let row = &src[offset + y * 10..offset + y * 10 + 6];
+                for c in 0..M {
+                    let v = input(std::array::from_fn(|x| row[x][c]));
+                    for x in 0..6 {
+                        tmp[x][y][c] = v[x];
+                    }
+                }
+            }
+            for x in 0..6 {
+                for c in 0..M {
+                    let v = input(std::array::from_fn(|y| tmp[x][y][c]));
+                    for y in 0..6 {
+                        xform[y * 6 + x][tile][c] = v[y];
+                    }
+                }
+            }
+        }
+        for t in 0..36 {
+            for block in 0..N / 16 {
+                let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+                let begin = (t * (N / 16) + block) * M;
+                for (i, w) in weights[begin..begin + M].iter().enumerate() {
+                    // SAFETY: loads fit two consecutive vectors in a 16-lane row.
+                    let (lo, hi) = unsafe {
+                        (
+                            _mm256_loadu_ps(w.as_ptr()),
+                            _mm256_loadu_ps(w.as_ptr().add(8)),
+                        )
+                    };
+                    for j in 0..4 {
+                        let a = _mm256_set1_ps(xform[t][j][i]);
+                        acc[j][0] = _mm256_fmadd_ps(a, lo, acc[j][0]);
+                        acc[j][1] = _mm256_fmadd_ps(a, hi, acc[j][1]);
+                    }
+                }
+                for (slot, v) in prod[t].iter_mut().zip(acc.iter()) {
+                    // SAFETY: the blocks partition each pixel into 16-lane groups.
+                    unsafe {
+                        let p = slot.as_mut_ptr().add(block * 16);
+                        _mm256_storeu_ps(p, v[0]);
+                        _mm256_storeu_ps(p.add(8), v[1]);
+                    }
+                }
+            }
+        }
+        for (tile, offset) in [11, 15, 51, 55].iter().copied().enumerate() {
+            let mut tmp = [[[0.; N]; 6]; 4];
+            for x in 0..6 {
+                for c in 0..N {
+                    let v = output(std::array::from_fn(|y| prod[y * 6 + x][tile][c]));
+                    for y in 0..4 {
+                        tmp[y][x][c] = v[y];
+                    }
+                }
+            }
+            for y in 0..4 {
+                let row = &mut dst[offset + y * 10..offset + y * 10 + 4];
+                for c in 0..N {
+                    let v = output(std::array::from_fn(|x| tmp[y][x][c]));
+                    for x in 0..4 {
+                        let skip = if residual { row[x][c] } else { 0. };
+                        row[x][c] = (bias[c] + v[x] + skip).max(0.);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Layer<const N: usize> {
+    #[cfg(target_arch = "x86_64")]
+    transformed: Vec<[f32; 16]>,
+    weights: Vec<[f32; N]>,
+    bias: [f32; N],
+}
+
+fn read_row<const N: usize>(input: &mut &[u8]) -> Result<[f32; N], &'static str> {
+    let mut result = [0.0; N];
+    for val in &mut result {
+        let (word, tail) = input.split_first_chunk::<4>().ok_or("short model")?;
+        *input = tail;
+        *val = f32::from_le_bytes(*word);
+        if !val.is_finite() {
+            return Err("non-finite weight");
+        }
+    }
+    Ok(result)
+}
+
+impl<const N: usize> Layer<N> {
+    fn read(input: &mut &[u8], count: usize) -> Result<Self, &'static str> {
+        let weights: Vec<[f32; N]> = (0..count)
+            .map(|_| read_row(input))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            #[cfg(target_arch = "x86_64")]
+            transformed: tiles::pack(&weights),
+            weights,
+            bias: read_row(input)?,
+        })
+    }
+
+    fn apply<const M: usize>(&self, src: &Grid<M>, dst: &mut Grid<N>, residual: bool) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: feature detection guards the direct and transformed kernels.
+            unsafe {
+                if M == N && !self.transformed.is_empty() {
+                    return tiles::convolve(src, dst, &self.transformed, &self.bias, residual);
+                }
+                if N == 24 {
+                    return self.vectorized::<M, 3>(src, dst, residual);
+                }
+                if matches!(N, 16 | 32 | 48) {
+                    return self.vectorized::<M, 2>(src, dst, residual);
+                }
+            }
+        }
+        self.portable(src, dst, residual);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn vectorized<const M: usize, const V: usize>(
+        &self,
+        src: &Grid<M>,
+        dst: &mut Grid<N>,
+        residual: bool,
+    ) {
+        use std::arch::x86_64::*;
+        assert!(N.is_multiple_of(V * 8));
+        for y in 0..8 {
+            for x in [0, 4] {
+                for base in (0..N).step_by(V * 8) {
+                    // SAFETY: each group of V vectors fits exactly within one N-float
+                    // pixel or weight row. Loads and stores permit unaligned pointers.
+                    unsafe {
+                        let mut sums = [std::array::from_fn::<_, V, _>(|i| {
+                            _mm256_loadu_ps(self.bias.as_ptr().add(base + 8 * i))
+                        }); 4];
+                        for dy in 0..3 {
+                            let start = (y + dy) * 10 + x;
+                            let strip = src[start..start + 6].as_flattened();
+                            let rows = &self.weights[dy * 3 * M..(dy + 1) * 3 * M];
+                            for (k, row) in rows.iter().enumerate() {
+                                let w = std::array::from_fn::<_, V, _>(|i| {
+                                    _mm256_loadu_ps(row.as_ptr().add(base + 8 * i))
+                                });
+                                for (cell, sum) in sums.iter_mut().enumerate() {
+                                    let a = _mm256_set1_ps(strip[k + M * cell]);
+                                    for i in 0..V {
+                                        sum[i] = _mm256_fmadd_ps(a, w[i], sum[i]);
+                                    }
+                                }
+                            }
+                        }
+                        let at = (y + 1) * 10 + x + 1;
+                        for (out, sum) in dst[at..at + 4].iter_mut().zip(sums) {
+                            for (i, mut v) in sum.iter().copied().enumerate() {
+                                let ptr = out.as_mut_ptr().add(base + 8 * i);
+                                if residual {
+                                    v = _mm256_add_ps(v, _mm256_loadu_ps(ptr));
+                                }
+                                _mm256_storeu_ps(ptr, _mm256_max_ps(v, _mm256_setzero_ps()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn portable<const M: usize>(&self, src: &Grid<M>, dst: &mut Grid<N>, residual: bool) {
+        // Use a one-cell zero border. Reuse each row of weights at four adjacent sites.
+        for y in 0..8 {
+            for x in [0, 4] {
+                let mut sums = [self.bias; 4];
+                let mut rows = self.weights.iter();
+                for dy in 0..3 {
+                    let start = (y + dy) * 10 + x;
+                    let strip = src[start..start + 6].as_flattened();
+                    for i in 0..3 * M {
+                        let w = rows.next().unwrap();
+                        for (cell, sum) in sums.iter_mut().enumerate() {
+                            let a = strip[i + M * cell];
+                            for j in 0..N {
+                                sum[j] += a * w[j];
+                            }
+                        }
+                    }
+                }
+                let at = (y + 1) * 10 + x + 1;
+                for (out, sum) in dst[at..at + 4].iter_mut().zip(sums) {
+                    for (z, v) in out.iter_mut().zip(sum) {
+                        *z = (v + if residual { *z } else { 0.0 }).max(0.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A channel-wise affine transform conditioned on the whole position.
+// The projection is input-major, with gain and bias in consecutive rows.
+struct Context<const C: usize> {
+    weights: Vec<[[f32; C]; 2]>,
+    offset: [[f32; C]; 2],
+}
+
+impl<const C: usize> Context<C> {
+    fn read(input: &mut &[u8]) -> Result<Self, &'static str> {
+        let mut pair = || Ok::<_, &'static str>([read_row(input)?, read_row(input)?]);
+        Ok(Self {
+            weights: (0..2 * C).map(|_| pair()).collect::<Result<_, _>>()?,
+            offset: pair()?,
+        })
+    }
+
+    fn apply<const SIDE: usize>(&self, grid: &mut Grid<C>) {
+        let mut sum = [0.; C];
+        let mut high = [0.0_f32; C];
+        for row in grid.chunks_exact(10).skip(1).take(SIDE) {
+            for cell in &row[1..=SIDE] {
+                for c in 0..C {
+                    sum[c] += cell[c];
+                    high[c] = high[c].max(cell[c]);
+                }
+            }
+        }
+        let stats = sum
+            .iter()
+            .map(|x| x / (SIDE * SIDE) as f32)
+            .chain(high.iter().map(|x| x / 4.));
+        let [mut gain, mut bias] = self.offset;
+        for (w, a) in self.weights.iter().zip(stats) {
+            for c in 0..C {
+                gain[c] += a * w[0][c];
+                bias[c] += a * w[1][c];
+            }
+        }
+        for g in &mut gain {
+            *g = 1. + g.tanh();
+        }
+        // A learned bias must never be added to the zero padding.
+        for row in grid.chunks_exact_mut(10).skip(1).take(SIDE) {
+            for cell in &mut row[1..=SIDE] {
+                for c in 0..C {
+                    cell[c] = bias[c] + gain[c] * cell[c];
+                }
+            }
+        }
+    }
+}
+
+// The optimized kernels always write an 8x8 interior. Reset the extra
+// row and column after *each* convolution so no activation leaks back in.
+fn clear_padding<const SIDE: usize, const C: usize>(grid: &mut Grid<C>) {
+    if SIDE == 7 {
+        for i in 1..=8 {
+            grid[10 * i + 8] = [0.; C];
+            grid[80 + i] = [0.; C];
+        }
+    }
+}
+
+/// Select the compiled channel count once when reading the file header.
+/// Each game validates its own signature and input layout in `load_width`.
+pub trait LoadModel: Sized {
+    fn load_width<const C: usize>(bytes: &[u8]) -> Result<Self, &'static str>;
+
+    fn from_weights(bytes: &[u8]) -> Result<Self, &'static str> {
+        match bytes.get(8..12) {
+            Some([16, 0, 0, 0]) => Self::load_width::<16>(bytes),
+            Some([24, 0, 0, 0]) => Self::load_width::<24>(bytes),
+            Some([32, 0, 0, 0]) => Self::load_width::<32>(bytes),
+            Some([48, 0, 0, 0]) => Self::load_width::<48>(bytes),
+            Some(_) => Err("unsupported model width"),
+            None => Err("short model"),
+        }
+    }
+}
+
+/// The final output channel contributes to value on every square.
+#[derive(Clone, Copy)]
+pub enum Projection {
+    /// Project all policy channels.
+    All,
+    /// Only the given policy channel is used on this square.
+    Single(usize),
+    /// No legal action uses policy logits on this square.
+    ValueOnly,
+}
+
+/// Frozen residual blocks and a pointwise linear head.
+pub struct Residual<const C: usize, const OUT: usize> {
+    stem: Layer<C>,
+    blocks: Vec<(Layer<C>, Layer<C>)>,
+    head: Layer<OUT>,
+    context: Vec<Context<C>>,
+}
+
+impl<const C: usize, const OUT: usize> Residual<C, OUT> {
+    /// The caller must verify the eight-byte game signature first.
+    pub fn load(bytes: &[u8], inputs: usize, global: bool) -> Result<Self, &'static str> {
+        let (header, mut bytes) = bytes.split_first_chunk::<16>().ok_or("short model")?;
+        if header[8..12] != (C as u32).to_le_bytes() {
+            return Err("incompatible model");
+        }
+        let count = u32::from_le_bytes(header[12..].try_into().unwrap());
+        if count > 64 || C == 0 || OUT == 0 || !matches!(inputs, 8 | 16) || (global && count == 0) {
+            return Err("invalid model shape");
+        }
+        let stem = Layer::read(&mut bytes, 9 * inputs)?;
+        let mut blocks = Vec::new();
+        for _ in 0..count {
+            blocks.push((
+                Layer::read(&mut bytes, 9 * C)?,
+                Layer::read(&mut bytes, 9 * C)?,
+            ));
+        }
+        let head = Layer::read(&mut bytes, C)?;
+        let mut context = Vec::new();
+        if global {
+            for _ in 0..count {
+                context.push(Context::read(&mut bytes)?);
+            }
+        }
+        if !bytes.is_empty() {
+            return Err("trailing model data");
+        }
+        Ok(Self {
+            stem,
+            blocks,
+            head,
+            context,
+        })
+    }
+
+    pub fn inputs(&self) -> usize {
+        self.stem.weights.len() / 9
+    }
+
+    /// Fill the requested policy logits and return the signed expectation.
+    /// Only read the chosen channels. Skipped channels retain the layer bias.
+    pub fn predict<const SIDE: usize, const I: usize>(
+        &self,
+        masks: [u64; I],
+        scores: &mut [[f32; OUT]],
+        project: impl Fn(usize) -> Projection,
+    ) -> f32 {
+        assert_eq!(scores.len(), SIDE * SIDE);
+        let last = OUT - 1;
+        let mut total = 0.;
+        self.forward::<SIDE, I>(masks, |i, row, weights, mut out| {
+            match project(i) {
+                Projection::All => {
+                    for (&a, w) in row.iter().zip(weights) {
+                        for j in 0..OUT {
+                            out[j] += a * w[j];
+                        }
+                    }
+                }
+                Projection::Single(channel) => {
+                    assert!(channel < last);
+                    let (mut policy, mut value) = (out[channel], out[last]);
+                    for (&a, w) in row.iter().zip(weights) {
+                        policy += a * w[channel];
+                        value += a * w[last];
+                    }
+                    out[channel] = policy;
+                    out[last] = value;
+                }
+                Projection::ValueOnly => {
+                    for (&a, w) in row.iter().zip(weights) {
+                        out[last] += a * w[last];
+                    }
+                }
+            }
+            total += out[last];
+            scores[i] = out;
+        });
+        // Map the mean win logit z to 2 * sigmoid(z) - 1.
+        (total / (2 * SIDE * SIDE) as f32).tanh()
+    }
+
+    /// Evaluate bit planes in row-major order. The game may project just
+    /// the output channels used on a particular square.
+    pub fn forward<const SIDE: usize, const I: usize>(
+        &self,
+        masks: [u64; I],
+        mut project: impl FnMut(usize, &[f32; C], &[[f32; OUT]], [f32; OUT]),
+    ) {
+        assert!(matches!(SIDE, 7 | 8));
+        assert_eq!(self.inputs(), I);
+        let mut input = [[0.0; I]; 100];
+        for i in 0..SIDE * SIDE {
+            input[11 + 10 * (i / SIDE) + i % SIDE] = masks.map(|m| ((m >> i) & 1) as f32);
+        }
+        let mut state = [[0.0; C]; 100];
+        let mut buffer = [[0.0; C]; 100];
+        self.stem.apply(&input, &mut state, false);
+        clear_padding::<SIDE, C>(&mut state);
+        for (i, (first, second)) in self.blocks.iter().enumerate() {
+            first.apply(&state, &mut buffer, false);
+            clear_padding::<SIDE, C>(&mut buffer);
+            if let Some(layer) = self.context.get(i) {
+                layer.apply::<SIDE>(&mut buffer);
+            }
+            second.apply(&buffer, &mut state, true);
+            clear_padding::<SIDE, C>(&mut state);
+        }
+        for i in 0..SIDE * SIDE {
+            let cell = &state[11 + 10 * (i / SIDE) + i % SIDE];
+            project(i, cell, &self.head.weights, self.head.bias);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_kernel<const I: usize, const O: usize>() {
+        let mut state = 12345u64;
+        let mut draw = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 40) as f32 / (1 << 24) as f32 - 0.5
+        };
+        let weights: Vec<[f32; O]> = (0..9 * I)
+            .map(|_| std::array::from_fn(|_| draw()))
+            .collect();
+        let layer = Layer::<O> {
+            #[cfg(target_arch = "x86_64")]
+            transformed: tiles::pack(&weights),
+            weights,
+            bias: std::array::from_fn(|_| draw()),
+        };
+        let input: Grid<I> = std::array::from_fn(|_| std::array::from_fn(|_| draw()));
+        for residual in [false, true] {
+            let mut a = [[0.25; O]; 100];
+            let mut b = a;
+            layer.portable(&input, &mut a, residual);
+            layer.apply(&input, &mut b, residual);
+            for (x, y) in a.as_flattened().iter().zip(b.as_flattened()) {
+                let tolerance = if I == O && matches!(O, 32 | 48) {
+                    1e-4
+                } else {
+                    1e-5
+                };
+                assert!((x - y).abs() < tolerance, "scalar {x}, accelerated {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn accelerated_convolutions_match_scalar_code() {
+        check_kernel::<8, 16>();
+        check_kernel::<24, 24>();
+        check_kernel::<32, 32>();
+        check_kernel::<8, 48>();
+        check_kernel::<48, 48>();
+    }
+
+    #[test]
+    fn sparse_policy_channels_preserve_dense_logits_and_value() {
+        let mut bytes = b"testhead".to_vec();
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for i in 0..(73 * 16 + 17 * 4) {
+            bytes.extend_from_slice(&((i % 23) as f32 / 128.).to_le_bytes());
+        }
+        let model = Residual::<16, 4>::load(&bytes, 8, false).unwrap();
+        let input = [u64::MAX; 8];
+        let mut dense = [[0.; 4]; 49];
+        let mut sparse = dense;
+        let full_value = model.predict::<7, 8>(input, &mut dense, |_| Projection::All);
+        let sparse_value = model.predict::<7, 8>(input, &mut sparse, |i| match i % 3 {
+            0 => Projection::All,
+            1 => Projection::Single(2),
+            _ => Projection::ValueOnly,
+        });
+        assert_eq!(full_value, sparse_value);
+        for (i, (actual, expected)) in sparse.iter().zip(dense).enumerate() {
+            assert_eq!(actual[3], expected[3]);
+            match i % 3 {
+                0 => assert_eq!(*actual, expected),
+                1 => assert_eq!(actual[2], expected[2]),
+                _ => assert_eq!(actual[..3], model.head.bias[..3]),
+            }
+        }
+    }
+
+    #[test]
+    fn global_context_pools_and_modifies_only_interior_squares() {
+        let mut grid = [[0.; 2]; 100];
+        grid[11][0] = 64.;
+        grid[88][1] = 8.;
+        let mut layer = Context {
+            weights: vec![[[0.; 2]; 2]; 4],
+            offset: [[0.; 2]; 2],
+        };
+        layer.weights[0][1][1] = 3.;
+        layer.weights[3][1][0] = 2.;
+        layer.offset[0][0] = 1.;
+        layer.apply::<8>(&mut grid);
+        assert_eq!(grid[11], [4. + 64. * (1. + 1_f32.tanh()), 3.]);
+        assert_eq!(grid[88], [4., 11.]);
+        for (i, cell) in grid.iter().enumerate() {
+            if matches!(i % 10, 0 | 9) || matches!(i / 10, 0 | 9) {
+                assert_eq!(*cell, [0., 0.]);
+            }
+        }
+    }
+}
