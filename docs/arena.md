@@ -65,6 +65,8 @@ use `--plies 0` or a local opening adapter.
 `--timeout-ms` sets a common wall-clock limit per turn, default 1000.
 Timing starts just before sending the request and ends on receipt of the
 response including any marker. Process creation is outside the clock.
+The arena starts each persistent bot just before its first request, so
+waiting for the opponent's opening move cannot use up its own search time.
 Failure to launch stops the run. A timeout, malformed response or illegal
 turn loses the game. A player without a legal move loses normally.
 
