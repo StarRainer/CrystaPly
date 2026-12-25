@@ -4,13 +4,28 @@
 use super::Game;
 use std::time::{Duration, Instant};
 
-/// Games have finite turns. A player without a legal action has lost.
-pub trait TreePosition: Game + Copy {
+/// An exact score relative to the side to move.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[repr(i8)]
+pub enum Outcome {
+    Loss = -1,
+    Draw = 0,
+    Win = 1,
+}
+
+/// Games have finite turns. Positions may own a game-specific history.
+pub trait TreePosition: Game + Clone {
     /// Only called for actions generated from this position.
     fn advance(&self, action: Self::Action) -> Self;
     /// Estimate in [-1,1] from the current player's perspective, including
-    /// intermediate actions. Return -1 for a terminal loss.
+    /// intermediate actions. Terminal positions must return the exact score.
     fn value(&self) -> f32;
+
+    /// Called only when no legal action remains. Scoring games can override
+    /// the normal-play convention used by Amazons.
+    fn no_moves(&self) -> Outcome {
+        Outcome::Loss
+    }
 
     /// A proof for the side to move at a turn boundary. Unknown positions
     /// must return None. The search still expands the root to obtain a turn.
@@ -138,7 +153,7 @@ impl<A: Copy> Tree<A> {
         }
         let node = self.edges[index];
         if node.count == 0 {
-            return -1.0;
+            return board.no_moves() as i8 as f32;
         }
         // Before expansion, visits measure simulations at this node.
         // After expansion, each visit samples one outgoing edge.
@@ -159,12 +174,9 @@ impl<A: Copy> Tree<A> {
             }
         }
         let child = board.advance(self.edges[chosen].action);
+        let same_player = child.to_move() == board.to_move();
         let reward = self.descend(chosen, child);
-        let score = if child.to_move() == board.to_move() {
-            reward
-        } else {
-            -reward
-        };
+        let score = if same_player { reward } else { -reward };
         let edge = &mut self.edges[chosen];
         edge.sum += score;
         edge.visits += 1;
@@ -200,7 +212,7 @@ fn build<P: TreePosition>(
         if started.elapsed() >= budget || tree.edges.len() == max_edges {
             break;
         }
-        tree.descend(0, board);
+        tree.descend(0, board.clone());
         tree.edges[0].visits += 1;
     }
     Some(tree)
@@ -251,7 +263,7 @@ pub fn tree_search<P: TreePosition>(
     max_visits: u32,
     policy: Uct,
 ) -> Vec<P::Action> {
-    let Some(tree) = build(board, budget, max_visits, policy, 0x616d617a6f6e73) else {
+    let Some(tree) = build(board.clone(), budget, max_visits, policy, 0x616d617a6f6e73) else {
         return Vec::new();
     };
     let player = board.to_move();
