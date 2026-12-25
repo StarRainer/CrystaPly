@@ -61,6 +61,12 @@ squares. Each queen move adds origin, destination and direction-distance
 logits. Shots use a destination logit. The model normalizes scores over legal
 actions only. A pooled logit gives the win probability for the current player.
 
+On x86-64 CPUs with AVX2 and FMA, the Rust evaluator transforms the 32-channel
+residual kernels into the Winograd domain at load time. This trades temporary
+memory and startup work for faster repeated inference. The serialized model
+format is unchanged. Use the parity check after exporting each new model and
+measure both single-position latency and complete turns, including startup.
+
 With `--territory`, both runtimes add eight planes. These mark adjacent
 destinations, squares reached first by queen movement, squares reached first
 by king movement, and squares reachable by only one side. Each pair lists

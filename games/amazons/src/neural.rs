@@ -6,7 +6,172 @@ use std::convert::TryInto;
 
 type Grid<const C: usize> = [[f32; C]; 100];
 
+// Winograd F(4x4,3x3), Lavin & Gray, eq. 15, https://arxiv.org/abs/1509.09308.
+// Four 6x6 tiles cover the padded 8x8 field, each yielding 4x4 outputs.
+#[cfg(target_arch = "x86_64")]
+mod tiles {
+    use super::Grid;
+    use std::arch::x86_64::*;
+
+    // Interpolation nodes 0, ±A, ±B and infinity. Keeping both nonzero
+    // magnitudes near one limits cancellation in the inverse transform.
+    const A: f32 = 0.5;
+    const B: f32 = 1.5;
+    const U: f32 = A * A;
+    const V: f32 = B * B;
+
+    #[inline(always)]
+    fn filter([x, y, z]: [f64; 3]) -> [f64; 6] {
+        let (a, b, u, v) = (A as f64, B as f64, U as f64, V as f64);
+        let left = 2. * u * (u - v);
+        let right = 2. * v * (v - u);
+        [
+            x / (u * v),
+            (x + u * z + a * y) / left,
+            (x + u * z - a * y) / left,
+            (x + v * z + b * y) / right,
+            (x + v * z - b * y) / right,
+            z,
+        ]
+    }
+
+    pub fn pack<const N: usize>(w: &[[f32; N]]) -> Vec<[f32; 16]> {
+        if N != 32
+            || w.len() != 9 * N
+            || !is_x86_feature_detected!("avx2")
+            || !is_x86_feature_detected!("fma")
+        {
+            return Vec::new();
+        }
+        let mut weights = vec![[0.; 16]; 36 * N * N / 16];
+        for ic in 0..N {
+            for oc in 0..N {
+                let row =
+                    |y: usize| filter(std::array::from_fn(|x| w[(3 * y + x) * N + ic][oc] as f64));
+                let rows = [row(0), row(1), row(2)];
+                for x in 0..6 {
+                    let col = filter(rows.map(|r| r[x]));
+                    for (y, k) in col.iter().copied().enumerate() {
+                        weights[((6 * y + x) * (N / 16) + oc / 16) * N + ic][oc % 16] = k as f32;
+                    }
+                }
+            }
+        }
+        weights
+    }
+
+    #[inline(always)]
+    fn input([a, b, c, d, e, f]: [f32; 6]) -> [f32; 6] {
+        let p = e - V * c;
+        let q = A * (d - V * b);
+        let r = e - U * c;
+        let s = B * (d - U * b);
+        [
+            U * V * a - (U + V) * c + e,
+            p + q,
+            p - q,
+            r + s,
+            r - s,
+            U * V * b - (U + V) * d + f,
+        ]
+    }
+
+    #[inline(always)]
+    fn output([a, b, c, d, e, f]: [f32; 6]) -> [f32; 4] {
+        [
+            a + (b + c) + (d + e),
+            A * (b - c) + B * (d - e),
+            U * (b + c) + V * (d + e),
+            f + A * U * (b - c) + B * V * (d - e),
+        ]
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn convolve<const M: usize, const N: usize>(
+        src: &Grid<M>,
+        dst: &mut Grid<N>,
+        weights: &[[f32; 16]],
+        bias: &[f32; N],
+        residual: bool,
+    ) {
+        assert!(N == 32 && M == N && weights.len() == 36 * 2 * M);
+        let mut xform = [[[0.; M]; 4]; 36];
+        let mut prod = [[[0.; N]; 4]; 36];
+        for (tile, offset) in [0, 4, 40, 44].iter().copied().enumerate() {
+            let mut tmp = [[[0.; M]; 6]; 6];
+            for y in 0..6 {
+                let row = &src[offset + y * 10..offset + y * 10 + 6];
+                for c in 0..M {
+                    let v = input(std::array::from_fn(|x| row[x][c]));
+                    for x in 0..6 {
+                        tmp[x][y][c] = v[x];
+                    }
+                }
+            }
+            for x in 0..6 {
+                for c in 0..M {
+                    let v = input(std::array::from_fn(|y| tmp[x][y][c]));
+                    for y in 0..6 {
+                        xform[y * 6 + x][tile][c] = v[y];
+                    }
+                }
+            }
+        }
+        for t in 0..36 {
+            for block in 0..2 {
+                let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+                let begin = (t * 2 + block) * M;
+                for (i, w) in weights[begin..begin + M].iter().enumerate() {
+                    // SAFETY: loads fit two consecutive vectors in a 16-lane row.
+                    let (lo, hi) = unsafe {
+                        (
+                            _mm256_loadu_ps(w.as_ptr()),
+                            _mm256_loadu_ps(w.as_ptr().add(8)),
+                        )
+                    };
+                    for j in 0..4 {
+                        let a = _mm256_set1_ps(xform[t][j][i]);
+                        acc[j][0] = _mm256_fmadd_ps(a, lo, acc[j][0]);
+                        acc[j][1] = _mm256_fmadd_ps(a, hi, acc[j][1]);
+                    }
+                }
+                for (slot, v) in prod[t].iter_mut().zip(acc.iter()) {
+                    // SAFETY: each block writes 16 disjoint lanes of a 32-channel pixel.
+                    unsafe {
+                        let p = slot.as_mut_ptr().add(block * 16);
+                        _mm256_storeu_ps(p, v[0]);
+                        _mm256_storeu_ps(p.add(8), v[1]);
+                    }
+                }
+            }
+        }
+        for (tile, offset) in [11, 15, 51, 55].iter().copied().enumerate() {
+            let mut tmp = [[[0.; N]; 6]; 4];
+            for x in 0..6 {
+                for c in 0..N {
+                    let v = output(std::array::from_fn(|y| prod[y * 6 + x][tile][c]));
+                    for y in 0..4 {
+                        tmp[y][x][c] = v[y];
+                    }
+                }
+            }
+            for y in 0..4 {
+                let row = &mut dst[offset + y * 10..offset + y * 10 + 4];
+                for c in 0..N {
+                    let v = output(std::array::from_fn(|x| tmp[y][x][c]));
+                    for x in 0..4 {
+                        let skip = if residual { row[x][c] } else { 0. };
+                        row[x][c] = (bias[c] + v[x] + skip).max(0.);
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct Layer<const N: usize> {
+    #[cfg(target_arch = "x86_64")]
+    transformed: Vec<[f32; 16]>,
     weights: Vec<[f32; N]>,
     bias: [f32; N],
 }
@@ -25,8 +190,10 @@ impl<const N: usize> Layer<N> {
             }
             Ok(result)
         };
-        let weights = (0..count).map(|_| row()).collect::<Result<_, _>>()?;
+        let weights: Vec<[f32; N]> = (0..count).map(|_| row()).collect::<Result<_, _>>()?;
         Ok(Self {
+            #[cfg(target_arch = "x86_64")]
+            transformed: tiles::pack(&weights),
             weights,
             bias: row()?,
         })
@@ -35,8 +202,11 @@ impl<const N: usize> Layer<N> {
     fn apply<const M: usize>(&self, src: &Grid<M>, dst: &mut Grid<N>, residual: bool) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: feature detection guards both specializations.
+            // SAFETY: feature detection guards the direct and transformed kernels.
             unsafe {
+                if M == N && N == 32 && !self.transformed.is_empty() {
+                    return tiles::convolve(src, dst, &self.transformed, &self.bias, residual);
+                }
                 if N == 24 {
                     return self.vectorized::<M, 3>(src, dst, residual);
                 }
@@ -275,10 +445,13 @@ mod tests {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state >> 40) as f32 / (1 << 24) as f32 - 0.5
         };
+        let weights: Vec<[f32; O]> = (0..9 * I)
+            .map(|_| std::array::from_fn(|_| draw()))
+            .collect();
         let layer = Layer::<O> {
-            weights: (0..9 * I)
-                .map(|_| std::array::from_fn(|_| draw()))
-                .collect(),
+            #[cfg(target_arch = "x86_64")]
+            transformed: tiles::pack(&weights),
+            weights,
             bias: std::array::from_fn(|_| draw()),
         };
         let input: Grid<I> = std::array::from_fn(|_| std::array::from_fn(|_| draw()));
@@ -288,7 +461,8 @@ mod tests {
             layer.portable(&input, &mut a, residual);
             layer.apply(&input, &mut b, residual);
             for (x, y) in a.as_flattened().iter().zip(b.as_flattened()) {
-                assert!((x - y).abs() < 1e-5);
+                let tolerance = if I == 32 && O == 32 { 1e-4 } else { 1e-5 };
+                assert!((x - y).abs() < tolerance, "scalar {x}, accelerated {y}");
             }
         }
     }
