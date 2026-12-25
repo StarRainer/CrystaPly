@@ -1,49 +1,58 @@
-//! A search player for Amazons in Botzone's single-request Simple I/O mode.
+//! A search player for Amazons in Botzone's Simple I/O mode.
 
 use crystaply_amazons::{Action, Board, Square, Turn, neural::Network};
-use crystaply_engine::{Game, Limits, Puct, TreePosition, Uct, policy_search, search, tree_search};
-use std::io;
+use crystaply_engine::{Limits, Puct, TreePosition, Uct, policy_search, search, tree_search};
+use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 
-// The offline packager sets only this directory for storage-backed submissions.
+// Bind the storage path and protocol when preparing a submission.
 const BOTZONE_DATA: Option<&str> = None;
+const BOTZONE_KEEP_RUNNING: bool = false;
+const MARKER: &str = ">>>BOTZONE_REQUEST_KEEP_RUNNING<<<";
 
-fn position(input: &str) -> Result<Board, &'static str> {
-    let mut lines = input.lines();
-    let history_len = lines
-        .next()
-        .and_then(|s| s.trim().parse::<usize>().ok())
+fn apply_line(board: Board, line: &str, first: bool) -> Result<Board, &'static str> {
+    let mut fields = line.split_whitespace();
+    let mut coords = [0_i16; 6];
+    for coord in &mut coords {
+        *coord = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or("expected six coordinates")?;
+    }
+    if fields.next().is_some() {
+        return Err("unexpected extra coordinate");
+    }
+    if first && coords == [-1; 6] {
+        return Ok(board);
+    }
+    let square = |x, y| Square::new(u8::try_from(x).ok()?, u8::try_from(y).ok()?);
+    let [x0, y0, x1, y1, x2, y2] = coords;
+    board
+        .play(Turn {
+            from: square(x0, y0).ok_or("invalid source")?,
+            to: square(x1, y1).ok_or("invalid destination")?,
+            arrow: square(x2, y2).ok_or("invalid arrow")?,
+        })
+        .ok_or("illegal turn in history")
+}
+
+fn read_position(input: &mut impl BufRead) -> Result<Board, Box<dyn std::error::Error>> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let history_len = line
+        .trim()
+        .parse::<usize>()
+        .ok()
         .and_then(|round| round.checked_mul(2))
         .and_then(|count| count.checked_sub(1))
         .ok_or("invalid round number")?;
     let mut board = Board::default();
     for index in 0..history_len {
-        let mut fields = lines
-            .next()
-            .ok_or("incomplete move history")?
-            .split_whitespace();
-        let mut coords = [0_i16; 6];
-        for coord in &mut coords {
-            *coord = fields
-                .next()
-                .and_then(|s| s.parse().ok())
-                .ok_or("expected six coordinates")?;
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Err("incomplete move history".into());
         }
-        if fields.next().is_some() {
-            return Err("unexpected extra coordinate");
-        }
-        if index == 0 && coords == [-1; 6] {
-            continue;
-        }
-        let square = |x, y| Square::new(u8::try_from(x).ok()?, u8::try_from(y).ok()?);
-        let [x0, y0, x1, y1, x2, y2] = coords;
-        let from = square(x0, y0).ok_or("invalid source")?;
-        let to = square(x1, y1).ok_or("invalid destination")?;
-        let arrow = square(x2, y2).ok_or("invalid arrow")?;
-        board = board
-            .after(Action::Move { from, to })
-            .and_then(|moved| moved.after(Action::Shoot { to: arrow }))
-            .ok_or("illegal turn in history")?;
+        board = apply_line(board, &line, index == 0)?;
     }
     Ok(board)
 }
@@ -60,6 +69,7 @@ fn search_parameter(key: &str, fallback: f32) -> Result<f32, &'static str> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct NeuralSettings {
     budget: Duration,
     search: Puct,
@@ -134,11 +144,10 @@ fn stored_settings(model: &[u8], bytes: &[u8]) -> Result<NeuralSettings, &'stati
 
 fn neural<const C: usize>(
     board: Board,
-    bytes: &[u8],
+    model: &Network<C>,
     started: Instant,
     settings: NeuralSettings,
-) -> Result<String, &'static str> {
-    let model = Network::<C>::load(bytes)?;
+) -> Result<Turn, &'static str> {
     let NeuralSettings {
         budget,
         search,
@@ -168,25 +177,24 @@ fn neural<const C: usize>(
     let [Action::Move { from, to }, Action::Shoot { to: arrow }] = result.path[..] else {
         return Err("incomplete turn");
     };
-    Ok(format_turn(Turn { from, to, arrow }))
+    Ok(Turn { from, to, arrow })
 }
 
-fn reply(board: Board, budget: Duration, use_tree: bool) -> Option<String> {
-    let turn = if use_tree {
+fn reply(board: Board, budget: Duration, use_tree: bool) -> Option<Turn> {
+    if use_tree {
         let path = tree_search(board, budget, u32::MAX, Uct::default());
         let [Action::Move { from, to }, Action::Shoot { to: arrow }] = path[..] else {
             return None;
         };
-        Turn { from, to, arrow }
+        Some(Turn { from, to, arrow })
     } else {
         let limits = Limits {
             time: Some(budget),
             depth: 56,
             nodes: None,
         };
-        search(&board, limits)?.best
-    };
-    Some(format_turn(turn))
+        Some(search(&board, limits)?.best)
+    }
 }
 
 fn format_turn(turn: Turn) -> String {
@@ -196,58 +204,175 @@ fn format_turn(turn: Turn) -> String {
     format!("{x0} {y0} {x1} {y1} {x2} {y2}")
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let started = Instant::now();
-    let input = io::read_to_string(io::stdin())?;
-    let board = position(&input)?;
-    let response = if let Some(directory) = BOTZONE_DATA {
-        let path = std::path::Path::new(directory);
-        let bytes = std::fs::read(path.join("model.bin"))?;
-        let settings = stored_settings(&bytes, &std::fs::read(path.join("search.cfg"))?)?;
-        neural_reply(board, &bytes, started, settings)?
-    } else {
-        local_reply(board, started)?
-    };
-    println!("{response}");
-    Ok(())
-}
+fn play(
+    mut input: impl BufRead,
+    mut output: impl Write,
+    mut started: Instant,
+    keep_running: bool,
+    mut choose: impl FnMut(Board, Instant) -> Result<Turn, &'static str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut board = read_position(&mut input)?;
+    let mut line = String::new();
+    loop {
+        let turn = choose(board, started)?;
+        board = board.play(turn).ok_or("illegal reply")?;
+        writeln!(output, "{}", format_turn(turn))?;
+        if !keep_running {
+            return Ok(output.flush()?);
+        }
+        writeln!(output, "{MARKER}")?;
+        output.flush()?;
 
-fn neural_reply(
-    board: Board,
-    bytes: &[u8],
-    started: Instant,
-    settings: NeuralSettings,
-) -> Result<String, &'static str> {
-    match bytes.get(8..12) {
-        Some([16, 0, 0, 0]) => neural::<16>(board, bytes, started, settings),
-        Some([24, 0, 0, 0]) => neural::<24>(board, bytes, started, settings),
-        Some([32, 0, 0, 0]) => neural::<32>(board, bytes, started, settings),
-        Some([48, 0, 0, 0]) => neural::<48>(board, bytes, started, settings),
-        _ => Err("unsupported model width"),
+        // The first request can end in empty data and globaldata lines.
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            if !line.trim().is_empty() {
+                break;
+            }
+        }
+        // Botzone may suspend the process while it waits for the opponent.
+        started = Instant::now();
+        board = apply_line(board, &line, false)?;
     }
 }
 
-fn local_reply(board: Board, started: Instant) -> Result<String, Box<dyn std::error::Error>> {
-    let budget = std::env::var("CRYSTAPLY_TIME_MS").map_or(Ok(900), |s| s.parse::<u64>())?;
-    let use_tree = match std::env::var("CRYSTAPLY_SEARCH").as_deref() {
-        Ok("uct") => true,
-        Ok("alpha-beta") | Err(std::env::VarError::NotPresent) => false,
-        _ => return Err("CRYSTAPLY_SEARCH must be alpha-beta or uct".into()),
-    };
-    let budget = Duration::from_millis(budget);
-    let response = if let Some(path) = std::env::var_os("CRYSTAPLY_NN_MODEL") {
-        let bytes = std::fs::read(path)?;
-        neural_reply(board, &bytes, started, local_settings(budget)?)?
+fn play_neural<const C: usize>(
+    bytes: &[u8],
+    started: Instant,
+    settings: NeuralSettings,
+    keep_running: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let model = Network::<C>::load(bytes)?;
+    play(
+        io::stdin().lock(),
+        io::stdout().lock(),
+        started,
+        keep_running,
+        |board, clock| neural(board, &model, clock, settings),
+    )
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let (bytes, settings, keep_running) = if let Some(directory) = BOTZONE_DATA {
+        let path = std::path::Path::new(directory);
+        let bytes = std::fs::read(path.join("model.bin"))?;
+        let settings = stored_settings(&bytes, &std::fs::read(path.join("search.cfg"))?)?;
+        (bytes, settings, BOTZONE_KEEP_RUNNING)
     } else {
-        reply(board, budget.saturating_sub(started.elapsed()), use_tree).ok_or("no legal turn")?
+        let keep_running = std::env::var("CRYSTAPLY_KEEP_RUNNING").as_deref() == Ok("1");
+        let budget = std::env::var("CRYSTAPLY_TIME_MS").map_or(Ok(900), |s| s.parse::<u64>())?;
+        let use_tree = match std::env::var("CRYSTAPLY_SEARCH").as_deref() {
+            Ok("uct") => true,
+            Ok("alpha-beta") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("CRYSTAPLY_SEARCH must be alpha-beta or uct".into()),
+        };
+        let budget = Duration::from_millis(budget);
+        let Some(path) = std::env::var_os("CRYSTAPLY_NN_MODEL") else {
+            return play(
+                io::stdin().lock(),
+                io::stdout().lock(),
+                started,
+                keep_running,
+                |board, clock| {
+                    reply(board, budget.saturating_sub(clock.elapsed()), use_tree)
+                        .ok_or("no legal turn")
+                },
+            );
+        };
+        (std::fs::read(path)?, local_settings(budget)?, keep_running)
     };
-    Ok(response)
+    match bytes.get(8..12) {
+        Some([16, 0, 0, 0]) => play_neural::<16>(&bytes, started, settings, keep_running),
+        Some([24, 0, 0, 0]) => play_neural::<24>(&bytes, started, settings, keep_running),
+        Some([32, 0, 0, 0]) => play_neural::<32>(&bytes, started, settings, keep_running),
+        Some([48, 0, 0, 0]) => play_neural::<48>(&bytes, started, settings, keep_running),
+        _ => Err("unsupported model width".into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crystaply_amazons::Player;
+    use crystaply_engine::Game;
+
+    fn position(input: &str) -> Result<Board, Box<dyn std::error::Error>> {
+        read_position(&mut input.as_bytes())
+    }
+
+    #[test]
+    fn persistent_turns_match_restarts_for_both_colors() {
+        for first in ["-1 -1 -1 -1 -1 -1", "2 0 0 0 2 0"] {
+            let initial = format!("1\n{first}\n");
+            let mut history = format!("{first}\n");
+            let mut requests = format!("{initial}\r\n\n");
+            let mut expected = String::new();
+            let mut board = position(&initial).unwrap();
+            let us = board.to_move();
+            let mut positions = Vec::new();
+            for round in 1..=4 {
+                assert_eq!(board.to_move(), us);
+                assert_eq!(position(&format!("{round}\n{history}")).unwrap(), board);
+                positions.push(board);
+                let turn = board.turns().next().unwrap();
+                let line = format_turn(turn);
+                history.push_str(&format!("{line}\n"));
+                expected.push_str(&format!("{line}\n{MARKER}\n"));
+                board = board.play(turn).unwrap();
+                if round < 4 {
+                    let opponent = board.turns().next().unwrap();
+                    let line = format_turn(opponent);
+                    history.push_str(&format!("{line}\n"));
+                    requests.push_str(&format!("{line}\r\n"));
+                    board = board.play(opponent).unwrap();
+                }
+            }
+            let mut output = Vec::new();
+            let mut positions = positions.into_iter();
+            let old = Instant::now() - Duration::from_secs(1);
+            let mut first_request = true;
+            play(
+                requests.as_bytes(),
+                &mut output,
+                old,
+                true,
+                |board, started| {
+                    assert_eq!(positions.next(), Some(board));
+                    assert_eq!(started == old, first_request);
+                    first_request = false;
+                    Ok(board.turns().next().unwrap())
+                },
+            )
+            .unwrap();
+            assert_eq!(positions.next(), None);
+            assert_eq!(output, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn single_request_stops_and_persistent_rejects_invalid_continuations() {
+        for bad in ["-1 -1 -1 -1 -1 -1", "1 2", "2 0 2 0 2 0"] {
+            let input = format!("1\n-1 -1 -1 -1 -1 -1\n{bad}\n");
+            for keep in [false, true] {
+                let mut output = Vec::new();
+                let result = play(
+                    input.as_bytes(),
+                    &mut output,
+                    Instant::now(),
+                    keep,
+                    |board, _| Ok(board.turns().next().unwrap()),
+                );
+                assert_eq!(result.is_err(), keep);
+                let text = String::from_utf8(output).unwrap();
+                assert_eq!(text.lines().count(), if keep { 2 } else { 1 });
+                assert_eq!(text.contains(MARKER), keep);
+            }
+        }
+    }
 
     #[test]
     fn storage_requires_a_matching_model_and_valid_config() {
@@ -283,43 +408,38 @@ mod tests {
         bytes.extend_from_slice(&16u32.to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.resize(16 + 4 * (73 * 16 + 17 * 60), 0);
+        let model = Network::<16>::load(&bytes).unwrap();
         for ms in [0, 10] {
             let turn = neural::<16>(
                 Board::default(),
-                &bytes,
+                &model,
                 Instant::now(),
                 local_settings(Duration::from_millis(ms)).unwrap(),
             )
             .unwrap();
             assert_eq!(
-                position(&format!("1\n{turn}")).unwrap().to_move(),
+                Board::default().play(turn).unwrap().to_move(),
                 Player::White
             );
         }
-        assert!(
-            neural::<16>(
-                Board::default(),
-                &[],
-                Instant::now(),
-                local_settings(Duration::ZERO).unwrap()
-            )
-            .is_err()
-        );
+        assert!(Network::<16>::load(&[]).is_err());
     }
 
     #[test]
     fn replies_can_be_replayed_by_either_player() {
         for use_tree in [false, true] {
             let opening = "1\n-1 -1 -1 -1 -1 -1\n";
-            let black = reply(
-                position(opening).unwrap(),
-                Duration::from_millis(10),
-                use_tree,
-            )
-            .unwrap();
+            let black = format_turn(
+                reply(
+                    position(opening).unwrap(),
+                    Duration::from_millis(10),
+                    use_tree,
+                )
+                .unwrap(),
+            );
             let board = position(&format!("1\n{black}")).unwrap();
             assert_eq!(board.to_move(), Player::White);
-            let white = reply(board, Duration::from_millis(10), use_tree).unwrap();
+            let white = format_turn(reply(board, Duration::from_millis(10), use_tree).unwrap());
             let next = position(&format!("2\n-1 -1 -1 -1 -1 -1\n{black}\n{white}")).unwrap();
             assert_eq!(next.to_move(), Player::Black);
         }
