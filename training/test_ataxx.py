@@ -59,6 +59,21 @@ class ReplayTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
 class AtaxxTests(unittest.TestCase):
+    def test_proven_loss_must_play_the_recommended_ataxx_action(self):
+        data = game(0, search=True)
+        played, count = ax.TURN.unpack_from(data, ax.GAME.size)
+        offset = ax.GAME.size + ax.TURN.size
+        actions = rules.Board().moves
+        other = next(action for action in actions if action != played)
+        SEARCH.pack_into(data, offset, -1, count, Proof.LOSS, other)
+        for i, action in enumerate(actions):
+            ax.ENTRY.pack_into(data, offset + SEARCH.size + i * ax.ENTRY.size, action, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "loss.bin"
+            path.write_bytes(b"CPAX02\0\0" + data)
+            with self.assertRaisesRegex(ValueError, "proven loss"):
+                list(ax.samples(path))
+
     def test_search_metadata_preserves_the_original_visits_and_legacy_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "games.bin"

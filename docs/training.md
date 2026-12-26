@@ -80,14 +80,20 @@ before generating new files. A v1 reader cannot open a v2 shard.
 
 To inspect the original search, use `samples()` on the binary file.
 The last item of each row is a [Target](../training/targets.py).
+The UCT demo above reports zero corrections because UCT supplies no proofs.
+Use a neural self-play shard to look for changes made by the PUCT solver.
 
 ```python
 from training import records  # use training.ataxx for Ataxx
 
+searched = corrected = 0
 for *_, target in records.samples("datasets/demo.bin"):
-    if target.visits is not None and target.visits != target.policy_counts:
-        print(target.proof.name, target.best_action, target.played_action)
-        print(list(zip(target.actions, target.visits, target.policy_counts)))
+    if target.visits is None:
+        continue
+    searched += 1
+    if target.visits != target.policy_counts:
+        corrected += 1
+print(f"{searched} decisions with raw visits, {corrected} corrected policies")
 ```
 
 | Field | Meaning |

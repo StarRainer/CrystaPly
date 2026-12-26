@@ -29,6 +29,22 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(target.played_action, 4)
         self.assertEqual(target.policy_counts, (1, 0))
 
+    def test_draw_and_loss_proofs_require_visiting_every_action(self):
+        for proof in (Proof.DRAW, Proof.LOSS):
+            with (
+                self.subTest(proof=proof),
+                self.assertRaisesRegex(ValueError, "unvisited"),
+            ):
+                Target.from_search((4, 5), (1, 0), 0, 4, (float(proof), 1, proof, 4))
+        # A single winning continuation is sufficient.
+        win = Target.from_search((4, 5), (1, 0), 1, 4, (1, 1, Proof.WIN, 4))
+        self.assertEqual(win.policy_counts, (1, 0))
+
+    def test_amazons_can_sample_an_alternative_in_a_proven_loss(self):
+        loss = Target.from_search((4, 5), (2, 1), 0, 5, (-1, 3, Proof.LOSS, 4))
+        self.assertEqual(loss.played_action, 5)
+        self.assertEqual(loss.policy_counts, loss.visits)
+
     def test_reject_inconsistent_search_metadata(self):
         for metadata in [
             (float("nan"), 8, 2, 5),

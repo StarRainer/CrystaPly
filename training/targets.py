@@ -42,6 +42,9 @@ class Target:
             raise ValueError("Invalid root value or inconsistent proof")
         if not 0 < sum(visits) <= budget:
             raise ValueError("Invalid simulation count or budget")
+        # A win needs one solved child. A draw or loss requires all of them.
+        if proof in (Proof.DRAW, Proof.LOSS) and 0 in visits:
+            raise ValueError("Draw or loss proof has an unvisited action")
         if (
             best not in actions
             or played not in actions

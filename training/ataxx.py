@@ -8,7 +8,7 @@ import numpy as np
 
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
-from .targets import SEARCH, Target, policy_weights
+from .targets import SEARCH, Proof, Target, policy_weights
 
 GAME = struct.Struct("<QHB")
 TURN = struct.Struct("<HH")
@@ -79,6 +79,11 @@ def samples(path):
                 outcome = (2 - black if white else black) / 2
                 if v2:
                     target = Target.from_search(ids, visits, outcome, played, metadata)
+                    # Ataxx follows the search recommendation even in a proven loss.
+                    if target.proof == Proof.LOSS and played != target.best_action:
+                        raise ValueError(
+                            "Ataxx move disagrees with the proven loss recommendation"
+                        )
                 else:
                     target = Target(ids, visits, outcome, played, None)
                 training = True
