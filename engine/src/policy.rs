@@ -178,6 +178,20 @@ impl<P: TreePosition> PolicySearch<P> {
         })
     }
 
+    /// Upper bound for node storage while growing the vector. Include the
+    /// previous allocation as well as the doubled capacity. Callers account
+    /// separately for position histories, per-leaf scratch and retained output.
+    pub fn allocation_bound(visits: u32, max_actions: usize) -> usize {
+        let node = std::mem::size_of::<Node<P::Action>>();
+        let initial = (visits.min(1024) as usize + 1) * 32;
+        let possible = (visits as usize)
+            .saturating_add(1)
+            .saturating_mul(max_actions)
+            .saturating_add(1)
+            .min(NODE_BYTES / node);
+        node * (initial.max(3 * possible))
+    }
+
     /// A full tree stops at the same static fallback as synchronous search.
     pub fn full(&self) -> bool {
         self.tree.full

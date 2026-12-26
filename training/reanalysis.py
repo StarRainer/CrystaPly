@@ -13,6 +13,7 @@ import subprocess
 import time
 
 from .annotations import decisions, decode, match_replay, save, validate
+from .batching import add_options, limits
 from .generate import MAGIC, digest, manifest, revision
 from .targets import Proof
 
@@ -187,13 +188,25 @@ def run(args):
     workload_id = workload_digest(expected, args.factor)
     mark("prepare")
 
+    backend = getattr(args, "backend", "cpu")
+    command = [worker, args.model]
+    if backend == "batch-cpu":
+        command.extend(["--batch-cpu", *limits(args, len(batches))])
+    elif backend != "cpu":
+        raise ValueError("Unknown evaluation backend")
+
     def compute(batch):
-        return subprocess.run(
-            [worker, args.model], input=batch, stdout=subprocess.PIPE, check=True
-        ).stdout
+        result = subprocess.run(command, input=batch, capture_output=True)
+        if result.returncode:
+            raise ValueError(
+                f"Worker exited {result.returncode}: {result.stderr[-512:]!r}"
+            )
+        report = json.loads(result.stderr) if backend == "batch-cpu" else {}
+        return result.stdout, report
 
     with ThreadPoolExecutor(max_workers=len(batches)) as pool:
-        payload = b"".join(pool.map(compute, batches))
+        parts, reports = zip(*pool.map(compute, batches), strict=True)
+        payload = b"".join(parts)
     mark("search")
     results = decode(payload, args.game)
     stats = compare(expected, results, args.factor, args.verify)
@@ -212,6 +225,8 @@ def run(args):
         worker_id=worker_id,
         workload_id=workload_id,
         indexed=replay.rows is not None,
+        backend=backend,
+        worker_reports=list(reports),
         workers=args.workers,
         engine_commit=revision(),
         factor=args.factor,
@@ -265,4 +280,5 @@ if __name__ == "__main__":
     parser.add_argument(
         "--verify", action="store_true", help="require exact one-times reproduction"
     )
+    add_options(parser)
     run(parser.parse_args())

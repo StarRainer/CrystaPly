@@ -178,6 +178,18 @@ Windows executable paths need the `.exe` suffix.
   allowance estimates the input and index only. It excludes search workers,
   sampled targets and output. Large inputs fall back to repeated replay.
   Training always validates the original games separately.
+- The default `--backend cpu` searches one root at a time in each worker.
+  Use `--backend batch-cpu` to check the same evaluator with independent
+  searches in flight. Each tree waits for its own leaf before advancing.
+  `--batch-size` bounds the evaluation group, `--active-roots` limits
+  concurrent trees per worker and `--wait-us` caps collection time after
+  the first leaf. Partial groups run immediately when there is no more work.
+  `--tree-mib` is divided across workers. The scheduler reserves space for
+  growth before starting a root and fails if even one tree cannot fit.
+  Input windows, output records and neural weights use additional memory.
+  Worker reports include leaf counts, batch sizes and selection, evaluation
+  and backup times. Queuing overlaps selection. Per-root elapsed times
+  include waits and can overlap, so use command wall time for throughput.
 - Repeat `--reanalysis` for disjoint input shards, with at most one file
   per shard. The trainer checks the checksum, shard digest, game ID, absolute
   decision index, phase, legal actions, budgets and proof compatibility.

@@ -23,7 +23,7 @@ impl<A: Copy> SearchTarget<A> {
         Self::from_policy(result, budget)
     }
 
-    fn from_policy(result: PolicyResult<A>, budget: u32) -> Self {
+    pub fn from_policy(result: PolicyResult<A>, budget: u32) -> Self {
         let proof = match (result.solved, result.proven_draw) {
             (1, false) => Some(Outcome::Win),
             (-1, false) => Some(Outcome::Loss),

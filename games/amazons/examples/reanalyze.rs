@@ -15,7 +15,7 @@ fn initial(fields: &mut std::str::SplitWhitespace<'_>) -> reanalysis::Result<(Bo
 fn main() -> reanalysis::Result<()> {
     let path = std::env::args_os().nth(1).ok_or("expected a model path")?;
     let model = load_model(&std::fs::read(path)?)?;
-    reanalysis::serve(initial, Action::policy_index, |board, actions| {
+    reanalysis::serve(initial, Action::policy_index, 108, |board, actions| {
         model.evaluate(board, actions)
     })
 }

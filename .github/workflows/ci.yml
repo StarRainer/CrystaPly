@@ -127,6 +127,9 @@ jobs:
             local options=("$game" "$dir" --worker "$examples/${prefix}reanalyze"
                            --model "$model/best.bin" --samples 40 --seed 7 --sampling stratified)
             python -m training.reanalysis "${options[@]}" --factor 1 --verify --output "$dir/check.bin"
+            python -m training.reanalysis "${options[@]}" --factor 1 --verify --backend batch-cpu \
+              --batch-size 7 --active-roots 11 --output "$dir/batched.bin"
+            python -m training.compare_search "$dir/check.bin" "$dir/batched.bin" --exact
             python -m training.reanalysis "${options[@]}" --factor 4 --workers 2 --output "$dir/deeper.bin"
             python -m training.fit --game "$game" "$dir/selfplay.bin" --device cpu --epochs 1 \
               --resume "$model/best.pt" --reanalysis "$dir/deeper.bin" --policy-mix 0.5 --output "$dir/run"

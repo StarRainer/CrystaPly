@@ -10,6 +10,7 @@ fn main() -> reanalysis::Result<()> {
     reanalysis::serve(
         |_| Ok((Board::default(), 0)),
         Action::policy_index,
+        408,
         |board, actions| model.evaluate(board, actions),
     )
 }
