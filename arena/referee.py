@@ -18,6 +18,7 @@ class Player:
         self.calls = []
         self.current = self.fault = None
         self.closing = False
+        self.eof = None
         self.process = subprocess.Popen(
             command,
             env=env,
@@ -47,6 +48,7 @@ class Player:
             with self.condition:
                 call = self.current
                 if not chunk:
+                    self.eof = at
                     if not self.closing and (
                         self.persistent or not call or "ended" not in call
                     ):
@@ -126,7 +128,8 @@ class Player:
                     call["writes"].append([sent, 1])
                 except (OSError, ValueError):
                     with self.condition:
-                        self.fail("write")
+                        call["write_error"] = clock()
+                        self.fail("write", call["write_error"])
                     return
                 with self.condition:
                     call["sent"] = sent
@@ -146,8 +149,9 @@ class Player:
                 self.condition.wait(remaining)
             if self.fault:
                 return None
-            if call["chunks"][0][0] < call["sent"]:
-                raise RuntimeError("Indeterminate send and receive order")
+            # The final byte authorizes the reply at write invocation.
+            # A ready child can finish before the writer gets scheduled
+            # again to record the successful return from that syscall.
             if call["sent"] > call["deadline"]:
                 self.fail("timeout")
                 return None
@@ -195,6 +199,7 @@ class Player:
             call["raw"] = call["raw"].hex()
         return dict(
             closed=clock(),
+            eof=self.eof,
             seat=self.seat,
             code=self.process.returncode,
             requests=len(self.calls),

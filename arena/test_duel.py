@@ -47,6 +47,28 @@ class ClockTests(unittest.TestCase):
             proc.close()
         self.assertEqual(proc.fault["reason"], "unsolicited")
 
+    def test_reply_can_precede_writer_rescheduling(self):
+        from arena.evidence import inspect_call
+
+        raw = b"0 0 1 1\n"
+        call = dict(
+            request="1\n",
+            raw=raw.hex(),
+            seat=0,
+            started=1,
+            deadline=1000,
+            writes=[[2, 1], [9, 1]],
+            allowed=3,
+            sent=9,
+            ended=5,
+            chunks=[[5, len(raw)]],
+            persistent=False,
+        )
+        inspect_call(call, None, None)
+        call["allowed"] = 6
+        with self.assertRaises(ValueError):
+            inspect_call(call, None, None)
+
     def test_early_or_late_unsolicited_response(self):
         for early in [True, False]:
             valid = f"0 0 1 1\n{MARKER}\n"
@@ -111,6 +133,38 @@ class ClockTests(unittest.TestCase):
         game["exits"][0]["closed"] = call["deadline"] + 1
         with self.assertRaises(ValueError):
             audit(game)
+
+    def test_accepted_frame_cannot_substantiate_a_process_fault(self):
+        from arena.evidence import inspect_sessions
+
+        raw = b"0 0 1 1\\n"
+        call = dict(
+            seat=0,
+            session=1,
+            fresh=True,
+            request="1\\n",
+            raw=raw.hex(),
+            started=1,
+            deadline=1000,
+            writes=[[2, 1], [4, 1]],
+            allowed=3,
+            sent=4,
+            ended=5,
+            chunks=[[5, len(raw)]],
+            persistent=False,
+            accepted=True,
+        )
+        for reason in ["timeout", "unknown", "marker", "extra_output"]:
+            fault = dict(reason=reason, at=6, seat=0)
+            evidence = dict(
+                calls=[call],
+                exits=[
+                    dict(seat=0, session=1, closed=9, code=0, requests=1, fault=fault)
+                ],
+                fault=fault,
+            )
+            with self.assertRaises(ValueError):
+                inspect_sessions(evidence)
 
     def test_terminal_score_and_openings(self):
         for name in ("ataxx", "amazons"):

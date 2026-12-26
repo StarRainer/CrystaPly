@@ -56,8 +56,6 @@ def inspect_call(call, fault, timeout_ms):
         issue = "output_limit"
     elif events and ("allowed" not in call or first < call["allowed"]):
         issue = "unsolicited"
-    elif events and sent is not None and first < sent:
-        raise ValueError("Indeterminate write order")
     elif failed and fault["reason"] == "timeout" and fault["at"] >= end:
         issue = "timeout"
     elif (
@@ -78,11 +76,22 @@ def inspect_call(call, fault, timeout_ms):
         elif call["persistent"] and lines[1].removesuffix(b"\r") != MARKER.encode():
             issue = "marker"
         else:
-            if call.get("ended") != events[-1][0] or not sent <= call["ended"] <= end:
+            if (
+                call.get("ended") != events[-1][0]
+                or not call["allowed"] <= call["ended"] <= end
+            ):
                 raise ValueError("Inconsistent completion time")
             return
     if not own or fault["reason"] != issue:
         raise ValueError("Unsupported process fault")
+    if issue == "write" and call.get("write_error") != fault["at"]:
+        raise ValueError("Unsubstantiated write error")
+    if (
+        issue in ("extra_output", "marker", "output_limit", "unsolicited")
+        and fault["at"] != events[-1][0]
+    ):
+        raise ValueError("Fault does not match captured output")
+    return issue
 
 
 def inspect_sessions(record, plan=None):
@@ -99,6 +108,7 @@ def inspect_sessions(record, plan=None):
         and all(e["fault"] != fault for e in exits)
     ):
         raise ValueError("Missing fault evidence")
+    supported = set()
     counts = Counter()
     active = {}
     prior = None
@@ -124,7 +134,9 @@ def inspect_sessions(record, plan=None):
         counts[sid] += 1
         if not call["persistent"]:
             del active[seat]
-        inspect_call(call, fault, plan["timeout_ms"] if plan else None)
+        issue = inspect_call(call, fault, plan["timeout_ms"] if plan else None)
+        if issue:
+            supported.add((sid, issue))
     seen = set()
     for e in exits:
         sid = e["session"]
@@ -152,6 +164,23 @@ def inspect_sessions(record, plan=None):
             if c["session"] == sid
         ):
             raise ValueError("Invalid session order")
+        if fault and fault == e["fault"]:
+            if fault["reason"] == "exit" and (e.get("eof") == fault["at"] or e["code"]):
+                supported.add((sid, "exit"))
+            if fault["reason"] == "shutdown" and e["code"]:
+                supported.add((sid, "shutdown"))
+            if (
+                fault["reason"] == "unsolicited"
+                and fault.get("raw")
+                and not counts[sid]
+            ):
+                size = fault["received"]
+                if len(bytes.fromhex(fault["raw"])) == min(CAP, size) and fault[
+                    "truncated"
+                ] == (size > CAP):
+                    supported.add((sid, "unsolicited"))
+            if (sid, fault["reason"]) not in supported:
+                raise ValueError("No evidence for recorded penalty")
         seen.add(sid)
     if not set(counts).issubset(seen):
         raise ValueError("Missing exit evidence")
