@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 const LIMIT: usize = 32 * 1024 * 1024;
 
 pub struct Layout<P: TreePosition> {
+    pub require_reference: bool,
     pub side: u8,
     pub planes: u8,
     pub pad: u16,
@@ -250,7 +251,8 @@ pub fn serve<P: TreePosition>(
     let mut pool = Scheduler::parse(&mut args, layout.max_actions)?;
     let check = match args.next().as_deref() {
         Some("check") => Some(reference),
-        Some("run") => None,
+        Some("run") if !layout.require_reference => None,
+        Some("run") => return Err("native inference checks required".into()),
         _ => return Err("missing comparison mode".into()),
     };
     if args.next().is_some() {

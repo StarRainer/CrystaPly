@@ -202,8 +202,6 @@ class LiveTests(unittest.TestCase):
             path = Path(tmp) / "model"
             path.write_bytes(model)
             cmd = [command(game), path, "--remote", "8", "16", "64", "5000", "check"]
-            if jobs:
-                cmd[-1] = "run"
             with subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
@@ -260,6 +258,30 @@ class LiveTests(unittest.TestCase):
             self.run_worker(game, zeros)
             with self.assertRaises(ValueError):
                 self.run_worker(game, zeros, wrong_model=True)
+
+    def test_amazons_worker_rejects_unchecked_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "teacher"
+            path.write_bytes(weights("amazons"))
+            result = subprocess.run(
+                [command("amazons"), path, "--remote", "8", "16", "64", "5000", "run"],
+                input=b"",
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"native inference checks required", result.stderr)
+
+    def test_finite_prediction_outside_reference_tolerance_is_rejected(self):
+        def skew(batch):
+            data = bytearray(zeros(batch))
+            offset = wire.BATCH.size + len(batch.ids) + wire.ROW.size
+            struct.pack_into("<f", data, offset, 0.000021)
+            return data
+
+        for game in ("amazons", "ataxx"):
+            with self.assertRaisesRegex(ValueError, "rejected"):
+                self.run_worker(game, skew)
 
     def test_reverse_two_predictions_with_identical_policy_indices(self):
         def swap(batch):

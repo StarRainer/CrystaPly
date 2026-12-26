@@ -3,6 +3,7 @@ use crystaply_ataxx::{Action, Board};
 
 pub fn layout(_bytes: &[u8]) -> Layout<Board> {
     Layout {
+        require_reference: false,
         side: 7,
         planes: 8,
         pad: 17 * 49,

@@ -14,7 +14,7 @@ def add_options(parser):
     parser.add_argument(
         "--check-inference",
         action="store_true",
-        help="compare every external evaluation with native Rust",
+        help="compare every external evaluation with Rust (always on for Amazons)",
     )
     parser.add_argument(
         "--fixed-shape",
@@ -116,11 +116,26 @@ def check_scheduler(report, args, workers, decisions=1):
         raise ValueError("Unexpected batch worker accounting")
 
 
+def requires_reference(args):
+    # Transformed CPU convolutions and external FP32 kernels can disagree
+    # beyond the value tolerance on rare Amazons leaves.
+    return args.backend in REMOTE and (args.game == "amazons" or args.check_inference)
+
+
 def check_external(report, decisions, args):
     """Count observed root requests independently of the worker summary."""
     if report.get("wire", {}).get("roots") != decisions:
         raise ValueError("Missing or extra external root evaluations")
     check_scheduler(report["scheduler"], args, 1, decisions)
+    if requires_reference(args):
+        wire = report["wire"]
+        checked = wire.get("checked")
+        if type(checked) is not int or checked != report["scheduler"]["evaluations"]:
+            raise ValueError("Incomplete native inference checks")
+        for key, limit in (("max_value_error", 2e-5), ("max_logit_error", 2e-4)):
+            error = wire.get(key)
+            if type(error) not in (int, float) or not 0 <= error < limit:
+                raise ValueError("Invalid native inference error report")
 
 
 def scheduler_options(args):
@@ -136,10 +151,9 @@ def scheduler_options(args):
             "fixed_shape",
             "profile",
             "gpu_mib",
-            "check_inference",
             "timeout",
         )
-    }
+    } | {"check_inference": requires_reference(args)}
 
 
 def remote(args, model_id, command, payload, *, generation=False):
@@ -148,7 +162,7 @@ def remote(args, model_id, command, payload, *, generation=False):
         *map(str, command),
         "--remote",
         *limits(args, 1),
-        "check" if args.check_inference else "run",
+        "check" if requires_reference(args) else "run",
     ]
     config = dict(
         game=args.game,

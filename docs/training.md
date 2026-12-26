@@ -221,7 +221,11 @@ Windows executable paths need the `.exe` suffix.
   Failure cancels the whole run. Retry in a new process with the original input.
 - `--check-inference` additionally runs the native evaluator on every submitted
   leaf and rejects absolute value errors at or above 0.00002 or logit errors
-  at or above 0.0002. Use this for parity testing and disable it for timings.
+  at or above 0.0002. For Amazons, all external backends enforce this
+  comparison automatically. Differences between FP32 convolution kernels
+  can exceed the value tolerance even when the best action agrees. If a
+  check fails, discard the run and retry with the native CPU backend.
+  For Ataxx the check is optional. Report whether it ran when timing jobs.
   For cross-backend comparisons use `training.compare_search` without
   `--exact`. Exact `--verify` is reserved for CPU search on CPU-generated data.
 - Repeat `--reanalysis` for disjoint input shards, with at most one file

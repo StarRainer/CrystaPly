@@ -54,9 +54,13 @@ def run(root, progress):
         if proc.wait(timeout=5) != 0:
             raise RuntimeError("Search worker exited after its last frame")
     except BaseException as exc:
-        if proc.poll() is None:
+        # A rejected window arrives just before Rust prints its diagnostic.
+        # Bound the grace period for a peer stuck waiting for a reply.
+        try:
+            proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
             proc.kill()
-        proc.wait(timeout=5)
+            proc.wait(timeout=5)
         reader.join(timeout=1)
         if errors:
             exc.add_note(errors[-512:].decode("utf8", "replace"))

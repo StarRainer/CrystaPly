@@ -156,6 +156,36 @@ class Generation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "accounting"):
                 batching.check_scheduler(scheduler, args, 1, 2 - count)
 
+    def test_external_amazons_always_checks_every_leaf(self):
+        for backend in batching.REMOTE:
+            args = self.options("amazons", backend)
+            self.assertFalse(args.check_inference)
+            self.assertTrue(batching.scheduler_options(args)["check_inference"])
+            report = {
+                "wire": {"roots": 1, "checked": 1},
+                "scheduler": {
+                    "batch_sizes": {"1": 2},
+                    "evaluations": 2,
+                    "peak_reserved": 128,
+                },
+            }
+            with self.assertRaisesRegex(ValueError, "native inference"):
+                generate.check_external(report, 1, args)
+            wire = report["wire"]
+            wire.update(checked=2, max_value_error=0, max_logit_error=0)
+            generate.check_external(report, 1, args)
+            for error in (
+                {"max_value_error": 2e-5},
+                {"max_logit_error": 2e-4},
+                {"max_value_error": float("nan")},
+            ):
+                with self.assertRaisesRegex(ValueError, "error report"):
+                    generate.check_external(report | {"wire": wire | error}, 1, args)
+            args.game = "ataxx"
+            self.assertFalse(batching.scheduler_options(args)["check_inference"])
+            args.check_inference = True
+            self.assertTrue(batching.scheduler_options(args)["check_inference"])
+
     def test_zero_search_still_requires_a_complete_report(self):
         args = self.options(backend="cuda")
         empty = {"batch_sizes": {}, "evaluations": 0, "peak_reserved": 0}

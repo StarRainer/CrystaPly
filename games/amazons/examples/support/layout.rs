@@ -3,6 +3,7 @@ use crystaply_amazons::{Action, Board, neural::feature_planes};
 
 pub fn layout(bytes: &[u8]) -> Layout<Board> {
     Layout {
+        require_reference: true,
         side: 8,
         planes: if matches!(&bytes[..8], b"CPAZNET2" | b"CPAZNET4") {
             16
