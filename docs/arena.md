@@ -97,14 +97,15 @@ cargo run --release --locked -p crystaply-amazons --example search_bench -- ms 9
 
 ## Measure search on fixed trajectories
 
-Build `cargo build --release --locked --example trace`. Supply one legal
+Run `cargo build --release --locked --example trace`. The examples use the
+[first Ataxx model](ataxx.md#train-and-play). Supply one legal
 complete turn per line from the initial board. Separate games with a blank
 line. The program searches both seats and advances by the scripted moves
 even when they differ from its recommendations. It never sends scripted
 moves to a running player.
 
 ```sh
-printf '0 0 1 1\n6 0 5 1\n1 1 2 2\n' | target/release/examples/trace ataxx checkpoints/demo/best.bin reuse new 128 --verify
+printf '0 0 1 1\n6 0 5 1\n1 1 2 2\n' | target/release/examples/trace ataxx checkpoints/first/best.bin reuse new 128 --verify
 ```
 
 Use a matching exported model. Choose `amazons` or `ataxx`, then the path,
@@ -131,7 +132,7 @@ For example, after building the workspace with the release profile:
 ```sh
 bot=target/release/crystaply-ataxx-bot
 python -S -m arena.duel ataxx "$bot" "$bot" artifacts/paired-check \
-  --model checkpoints/ataxx/demo/best.bin --seed 451 --pairs 2 \
+  --model checkpoints/first/best.bin --seed 451 --pairs 2 \
   --time-ms 10 --timeout-ms 500 --reuse-b
 ```
 
