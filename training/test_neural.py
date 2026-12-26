@@ -14,6 +14,18 @@ if HAS_ARRAYS:
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
 class RecordTests(unittest.TestCase):
+    def test_large_legacy_game_id_can_be_inspected_but_cannot_be_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.bin"
+            path.write_bytes(
+                b"CPAZ01\0\0"
+                + records.HEADER.pack(2**63, 15, 15 << 60, 0, 64, 1, 1, 0)
+                + records.ENTRY.pack(0, 8, 1)
+            )
+            self.assertEqual(next(records.samples(path))[0], 2**63)
+            with self.assertRaisesRegex(ValueError, "signed 64-bit cache range"):
+                records.make_cache(path)
+
     def test_versions_produce_identical_training_arrays_after_proof_correction(self):
         us, them = 15, 15 << 60
         walls = (2**64 - 1) ^ (us | them | (1 << 8))
@@ -25,8 +37,8 @@ class RecordTests(unittest.TestCase):
                 + records.HEADER.pack(17, us, them, walls, 64, 1, 2, 1)
                 + records.ENTRY.pack(0, 8, 1)
                 + records.ENTRY.pack(1, 8, 0)
-                + records.HEADER.pack(17, 270, them, walls, 8, 1, 1, 0)
-                + records.ENTRY.pack(64, 0, 6)
+                + records.HEADER.pack(17, 270, them, walls, 8, 1, 1, 1)
+                + records.ENTRY.pack(64, 0, 1)
             )
             current.write_bytes(self.search_game())
             with (
@@ -45,12 +57,26 @@ class RecordTests(unittest.TestCase):
             b"CPAZ02\0\0"
             + records.HEADER_V2.pack(17, us, them, walls, 64, 1, 8, 2)
             + SEARCH.pack(1, 12, Proof.WIN, 8)
-            + records.ENTRY.pack(0, 8, 1)
-            + records.ENTRY.pack(1, 8, 5)
+            + records.ENTRY.pack(0, 8, 2)
+            + records.ENTRY.pack(1, 8, 1)
             + records.HEADER_V2.pack(17, 270, them, walls, 8, 1, 4096, 1)
-            + SEARCH.pack(0, 6, Proof.UNKNOWN, 4096)
-            + records.ENTRY.pack(64, 0, 6)
+            + SEARCH.pack(1, 6, Proof.WIN, 4096)
+            + records.ENTRY.pack(64, 0, 1)
         )
+
+    def test_winning_shot_rejects_a_loss_but_allows_uct_without_proofs(self):
+        raw = bytearray(self.search_game())
+        offset = len(raw) - records.ENTRY.size - SEARCH.size
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shots.bin"
+            SEARCH.pack_into(raw, offset, -1, 6, Proof.LOSS, 4096)
+            path.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "terminal"):
+                list(records.samples(path))
+            SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, 1, 3, Proof.UNKNOWN, 8)
+            SEARCH.pack_into(raw, offset, 1, 1, Proof.UNKNOWN, 4096)
+            path.write_bytes(raw)
+            self.assertEqual(list(records.samples(path))[-1][-1].proof, Proof.UNKNOWN)
 
     def test_search_metadata_preserves_the_move_shot_perspective(self):
         us, them = 15, 15 << 60
@@ -62,13 +88,13 @@ class RecordTests(unittest.TestCase):
             move, shot = [row[-1] for row in records.samples(path)]
             self.assertEqual((move.outcome, shot.outcome), (1, 1))
             self.assertEqual((move.budget, shot.budget), (12, 6))
-            self.assertEqual(move.visits, (1, 5))
+            self.assertEqual(move.visits, (2, 1))
             self.assertEqual(move.policy_counts, (1, 0))
             self.assertEqual(shot.played_action, 4096)
-            self.assertEqual(shot.proof, Proof.UNKNOWN)
+            self.assertEqual(shot.proof, Proof.WIN)
             with np.load(records.make_cache(path)) as data:
                 self.assertEqual(data["weights"][0, :2].tolist(), [1, 0])
-                self.assertEqual(data["estimates"].tolist(), [1, 0])
+                self.assertEqual(data["estimates"].tolist(), [1, 1])
             shot_start = (
                 8 + records.HEADER_V2.size + SEARCH.size + 2 * records.ENTRY.size
             )

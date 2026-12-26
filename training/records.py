@@ -58,12 +58,14 @@ def legal_ids(us, occupied, shooter):
     return actions
 
 
-def _check_terminal(expected):
+def _check_terminal(expected, last_target):
     if expected is None:
         return
     us, them, walls, shooter, outcome = expected
     if shooter != 64 or outcome != 0 or legal_ids(us, us | them | walls, shooter):
         raise ValueError("Incomplete Amazons game or incorrect result")
+    # Amazons can use UCT, which never emits a proof.
+    last_target.check_terminal(require_win_proof=False)
 
 
 def _decisions(raw, v2):
@@ -146,10 +148,11 @@ def samples(path):
         raise ValueError("Unknown shard format")
 
     previous_game = expected = None
+    last_target = None
     seen = set()
     for game, us, them, walls, shooter, target in _decisions(raw, v2=True):
         if game != previous_game:
-            _check_terminal(expected)
+            _check_terminal(expected, last_target)
             if shooter != 64 or game in seen or game >= 2**63:
                 raise ValueError("Invalid start of an Amazons game")
             seen.add(game)
@@ -162,8 +165,9 @@ def samples(path):
             expected = moved, them, walls, dst, target.outcome
         else:
             expected = them, us, walls | (1 << dst), 64, 1 - target.outcome
+        last_target = target
         yield game, us, them, walls, shooter, target
-    _check_terminal(expected)
+    _check_terminal(expected, last_target)
 
 
 def records(path):
@@ -219,6 +223,9 @@ def make_cache(path):
     for game, us, them, walls, shooter, outcome, estimate, actions, visits in records(
         path
     ):
+        # Legacy shards used unsigned IDs. They remain readable for inspection.
+        if game >= 2**63:
+            raise ValueError(f"Game ID {game} exceeds the signed 64-bit cache range")
         games.append(game)
         boards.append((us, them, walls, (1 << shooter) if shooter < 64 else 0))
         outcomes.append(outcome)

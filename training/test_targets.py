@@ -6,6 +6,16 @@ from training.targets import Proof, Target
 
 
 class TargetTests(unittest.TestCase):
+    def test_terminal_non_wins_can_leave_alternatives_unresolved(self):
+        for outcome in (0, 0.5):
+            unknown = Target.from_search(
+                (4, 5), (1, 0), outcome, 4, (0, 1, Proof.UNKNOWN, 5)
+            )
+            unknown.check_terminal(require_win_proof=True)
+            win = Target.from_search((4, 5), (1, 0), outcome, 4, (1, 1, Proof.WIN, 4))
+            with self.assertRaisesRegex(ValueError, "terminal result"):
+                win.check_terminal(require_win_proof=True)
+
     def test_only_a_proven_win_or_draw_overrides_the_policy(self):
         for proof, value, policy in [
             (Proof.WIN, 1, (0, 1)),

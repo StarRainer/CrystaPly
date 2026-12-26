@@ -84,6 +84,8 @@ def samples(path):
                         raise ValueError(
                             "Ataxx move disagrees with the proven loss recommendation"
                         )
+                    if ply + 1 == plies:
+                        target.check_terminal(require_win_proof=True)
                 else:
                     target = Target(ids, visits, outcome, played, None)
                 training = True

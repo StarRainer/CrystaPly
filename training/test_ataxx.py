@@ -59,6 +59,23 @@ class ReplayTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
 class AtaxxTests(unittest.TestCase):
+    def test_cannot_erase_the_proof_of_an_immediate_win(self):
+        raw = bytearray(b"CPAX02\0\0" + game(0, search=True))
+        offset = 8 + ax.GAME.size
+        for _ in range(4):
+            _, count = ax.TURN.unpack_from(raw, offset)
+            offset += ax.TURN.size + SEARCH.size + count * ax.ENTRY.size
+        # Leave the winning capture and counts intact, changing only the proof.
+        offset += ax.TURN.size
+        value, budget, proof, best = SEARCH.unpack_from(raw, offset)
+        self.assertEqual(proof, Proof.WIN)
+        SEARCH.pack_into(raw, offset, value, budget, Proof.UNKNOWN, best)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing-proof.bin"
+            path.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "terminal"):
+                ax.make_cache(path)
+
     def test_proven_loss_must_play_the_recommended_ataxx_action(self):
         data = game(0, search=True)
         played, count = ax.TURN.unpack_from(data, ax.GAME.size)
