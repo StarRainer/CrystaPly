@@ -14,7 +14,14 @@ import tempfile
 import time
 
 from .annotations import GAME, SIZE, decisions, decode, match_replay, save, validate
-from .batching import REMOTE, add_options, limits, remote, scheduler_options
+from .batching import (
+    REMOTE,
+    add_options,
+    batch_report,
+    limits,
+    remote,
+    scheduler_options,
+)
 from .generate import MAGIC, digest, manifest, revision
 from .targets import Proof
 
@@ -265,6 +272,8 @@ def run(args):
                 f"Worker exited {result.returncode}: {result.stderr[-512:]!r}"
             )
         stream.seek(0)
+        if backend == "batch-cpu":
+            return batch_report(result.stderr, args, len(batches))
         return json.loads(result.stderr) if result.stderr else {}
 
     if backend in REMOTE:

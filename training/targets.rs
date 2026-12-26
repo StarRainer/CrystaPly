@@ -17,10 +17,26 @@ impl<A: Copy> SearchTarget<A> {
     pub fn search<P: TreePosition<Action = A>>(
         board: P,
         budget: u32,
-        eval: impl FnMut(&P, &mut [(A, f32)]) -> f32,
+        mut eval: impl FnMut(&P, &mut [(A, f32)]) -> f32,
     ) -> Self {
-        let result = policy_search(board, Duration::MAX, budget, Puct::default(), eval)
-            .expect("expected a nonterminal replay position");
+        let result = policy_search(
+            board,
+            Duration::MAX,
+            budget,
+            Puct::default(),
+            |position, actions| {
+                let value = eval(position, actions);
+                // The synchronous teacher must reject the same invalid outputs as
+                // the asynchronous scheduler before softmax or backup can hide them.
+                assert!(
+                    (-1.0..=1.0).contains(&value)
+                        && actions.iter().all(|(_, score)| score.is_finite()),
+                    "invalid teacher prediction"
+                );
+                value
+            },
+        )
+        .expect("expected a nonterminal replay position");
         Self::from_policy(result, budget)
     }
 

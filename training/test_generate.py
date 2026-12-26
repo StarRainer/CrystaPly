@@ -93,6 +93,28 @@ class Generation(unittest.TestCase):
                 generate.generate(args)
         self.assertEqual(list(args.directory.iterdir()), [])
 
+    def test_generation_binds_opening_schedule_and_teacher(self):
+        for game in ("ataxx", "amazons"):
+            args = self.options(game)
+            args.deepen = None
+            original = generate.generate(args)
+            path = args.directory / "selfplay.bin"
+            with self.assertRaisesRegex(ValueError, "budget"):
+                generate.inspect_games(path, original | {"deepen": [401, 1, 3]})
+            if game == "amazons":
+                with self.assertRaisesRegex(ValueError, "UCT"):
+                    generate.inspect_games(path, original | {"search": "uct"})
+
+    def test_old_worker_cannot_claim_batched_search(self):
+        args = self.options(backend="batch-cpu")
+        for raw in (
+            b"",
+            b"{}",
+            b'{"batch_sizes":{"2":1},"evaluations":1,"peak_reserved":1024}',
+        ):
+            with self.assertRaises(ValueError):
+                generate.batch_report(raw, args, 1)
+
     def test_remote_checks_the_full_window_sequence(self):
         args = self.options(backend="cuda")
         with patch.object(generate, "remote", return_value=(b"18 4\n", {})):

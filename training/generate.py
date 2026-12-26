@@ -8,7 +8,14 @@ import subprocess
 import tempfile
 import time
 
-from .batching import REMOTE, add_options, limits, remote, scheduler_options
+from .batching import (
+    REMOTE,
+    add_options,
+    batch_report,
+    limits,
+    remote,
+    scheduler_options,
+)
 from .publish import publish
 
 MAGIC = {"ataxx": b"CPAX02\0\0", "amazons": b"CPAZ02\0\0"}
@@ -76,34 +83,33 @@ def inspect_games(path, info):
     """Replay every move and verify the complete ordered range before publishing."""
     from .annotations import decisions
     from .targets import Proof
+    from .sampling import Schedule
 
     next_id = info["generation_seed"]
-    current = None
+    current = last = None
     searched = training = proved = simulations = early = 0
     for row in decisions(path, info["game"], dataset_id=info["dataset_id"]):
         if current != row.game:
             if row.game != next_id:
                 raise ValueError("Unexpected or missing game ID")
+            if last:
+                last.check_terminal(require_win_proof=info["search"] == "puct")
+            schedule = Schedule(row, info)
             current = row.game
             next_id += 1
+        schedule.check(row)
+        last = row.target
         if row.target is None:
             continue
         target = row.target
-        budget = info["visits"]
-        if row.phase:
-            budget = max(1, budget // 2)
-        schedule = info["deepen"]
-        turn = row.index // 2 if info["game"] == "amazons" else row.index
-        if target.budget != budget and not (
-            schedule and turn < schedule[0] and target.budget == budget * schedule[2]
-        ):
-            raise ValueError("Unexpected self-play search budget")
         searched += 1
         training += row.game % 20 != 0
         proved += target.proof != Proof.UNKNOWN
         count = sum(target.visits)
         early += target.proof == Proof.UNKNOWN and count < target.budget
         simulations += count
+    if last:
+        last.check_terminal(require_win_proof=info["search"] == "puct")
     if next_id != info["generation_seed"] + info["games"]:
         raise ValueError("Missing final game")
     if info["search"] == "puct" and early:
@@ -128,7 +134,7 @@ def run_generator(args, cmd, info):
     if args.backend == "batch-cpu":
         cmd.extend(["--batch-cpu", *limits(args, 1)])
         result = subprocess.run(cmd, check=True, stderr=subprocess.PIPE)
-        return {"scheduler": json.loads(result.stderr)}
+        return {"scheduler": batch_report(result.stderr, args, 1)}
     subprocess.run(cmd, check=True)
     return {}
 

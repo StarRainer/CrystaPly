@@ -93,7 +93,10 @@ Use one worker for a batched generator. For example, append
 games together and writes them in game ID order. Its `stats.training` count
 excludes random openings and held-out games. Different floating-point
 backends can play different moves. Compare search targets on frozen games
-before comparing throughput on fresh trajectories.
+before comparing throughput on fresh trajectories. If the supervisor itself
+is forcibly terminated, its private staging directory can survive beside the
+destination. It can contain model bytes. Keep the parent directory private
+and discard the abandoned temporary directory once the processes have exited.
 
 To inspect the original search, use `samples()` on the binary file.
 The last item of each row is a [Target](../training/targets.py).

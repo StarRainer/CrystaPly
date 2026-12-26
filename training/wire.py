@@ -94,7 +94,7 @@ class Batch:
     def reply(self, projected, scores):
         if projected != self.ids or len(scores) != 4 * self.rows * (self.width + 5):
             raise ValueError("Wrong policy projection or output shape")
-        return b"".join((self.tokens[:BATCH.size], projected, scores))
+        return b"".join((self.tokens[: BATCH.size], projected, scores))
 
 
 def replay_windows(payload):
@@ -112,8 +112,9 @@ def exchange(source, sink, model, game, windows, limit, evaluate, consume, progr
     if receive(source, job) != (b"K", descriptor):
         raise ValueError("Worker model or layout mismatch")
     progress()
-    batches = count = 0
+    batches = count = last_tree = 0
     for count, window in enumerate(windows, start=1):
+        sequences = {}
         serial = NUMBER.pack(count)
         send(sink, b"W", job, serial + window)
         send(sink, b"G", job, serial)
@@ -122,6 +123,7 @@ def exchange(source, sink, model, game, windows, limit, evaluate, consume, progr
             if kind == b"A":
                 if not frame or receive(source, job) != (b"D", serial):
                     raise ValueError("Incomplete work window")
+                last_tree = max(sequences, default=last_tree)
                 consume(frame)
                 progress()
                 break
@@ -129,6 +131,20 @@ def exchange(source, sink, model, game, windows, limit, evaluate, consume, progr
                 raise ValueError("Unexpected reply from search worker")
             batches += 1
             batch = Batch.parse(frame, layout, batches, limit)
+            # Local proofs can skip sequence numbers. A new tree always
+            # starts with expansion, and IDs never survive a closed window.
+            for i, (tree, seq, _, row) in enumerate(
+                ROW.iter_unpack(batch.tokens[BATCH.size :])
+            ):
+                previous = sequences.get(tree)
+                if (
+                    tree <= last_tree
+                    or row != i
+                    or (seq != 0 if previous is None else seq <= previous[0])
+                    or (previous is not None and previous[1] == batches)
+                ):
+                    raise ValueError("Stale or duplicate tree request")
+                sequences[tree] = (seq, batches)
             send(sink, b"R", job, evaluate(batch))
             progress()
     if not count:

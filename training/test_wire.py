@@ -83,6 +83,30 @@ class WireTests(unittest.TestCase):
                         lambda: None,
                     )
 
+    def test_moving_batch_number_cannot_hide_a_stale_leaf(self):
+        model = weights("ataxx")
+        layout = wire.Layout.inspect(model, "ataxx")
+        for sequence in ([0, 2, 2], [0, 3, 1], [1]):
+            source = io.BytesIO()
+            wire.send(source, b"K", 1, layout.descriptor())
+            for i, seq in enumerate(sequence, 1):
+                data = wire.BATCH.pack(i, 1, 1) + wire.ROW.pack(1, seq, 1, 0)
+                wire.send(source, b"E", 1, data + bytes(2 + 8 * layout.planes))
+            source.seek(0)
+            with patch("training.wire.secrets.randbelow", return_value=0):
+                with self.assertRaisesRegex(ValueError, "Stale"):
+                    wire.exchange(
+                        source,
+                        io.BytesIO(),
+                        model,
+                        "ataxx",
+                        [b"job"],
+                        1,
+                        zeros,
+                        lambda _: None,
+                        lambda: None,
+                    )
+
     def test_unrelated_output_cannot_renew_deadlines(self):
         with self.assertRaises(TimeoutError):
             monitor(
@@ -94,6 +118,64 @@ class WireTests(unittest.TestCase):
                 ],
                 0.5,
             )
+
+    def test_supervisor_death_closes_the_worker_tree(self):
+        # A blocked inference process must not outlive its supervisor or
+        # leave a subprocess holding a staging file open.
+        child = (
+            "import sys,time\n"
+            "with open(sys.argv[1], 'wb', buffering=0) as f:\n"
+            "    for _ in range(300): f.write(b'.'); time.sleep(.05)"
+        )
+        worker = (
+            "import subprocess,sys,time;"
+            "from training.supervisor import start_worker;"
+            "start_worker();"
+            "subprocess.Popen([sys.executable,'-S','-c',sys.argv[1],sys.argv[2]]);"
+            "time.sleep(15)"
+        )
+        supervisor = (
+            "import sys;from training.supervisor import monitor;"
+            "monitor([sys.executable,'-S','-c',*sys.argv[1:]],10)"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "heartbeat"
+            with subprocess.Popen(
+                [sys.executable, "-S", "-c", supervisor, worker, child, path]
+            ) as process:
+                try:
+                    deadline = time.monotonic() + 6
+                    while not path.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(path.exists())
+                finally:
+                    process.kill()
+                    process.wait(timeout=3)
+            time.sleep(0.5)
+            size = path.stat().st_size
+            time.sleep(0.5)
+            self.assertEqual(path.stat().st_size, size)
+
+    def test_blocked_protocol_and_log_flood(self):
+        code = (
+            "from training.supervisor import start_worker;"
+            "import os,sys,time,subprocess;start_worker();"
+            "sys.stderr.buffer.write(b'x'*500000);sys.stderr.flush();"
+            "p=subprocess.Popen([sys.executable,'-S','-c',sys.argv[1]],"
+            "stdin=subprocess.PIPE,stdout=subprocess.PIPE);"
+        )
+        for action in ("p.stdout.read(40)", "p.stdin.write(b'X'*1000000)"):
+            with self.assertRaises(TimeoutError):
+                monitor(
+                    [
+                        sys.executable,
+                        "-S",
+                        "-c",
+                        code + action,
+                        "import os,time;os.write(1,b'partial');time.sleep(10)",
+                    ],
+                    1,
+                )
 
     def test_watchdog_bounds_stalls_and_drains_logs(self):
         base = [sys.executable, "-S", "-c"]
@@ -157,6 +239,21 @@ class LiveTests(unittest.TestCase):
                     deadline.cancel()
                     if worker.poll() is None:
                         worker.kill()
+
+    def test_serial_teacher_rejects_logit_overflow(self):
+        model = bytearray(weights("amazons"))
+        struct.pack_into("<ff", model, len(model) - 60 * 4, 2.4e38, 2.4e38)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "teacher"
+            path.write_bytes(model)
+            result = subprocess.run(
+                [command("amazons"), path],
+                input=history("amazons"),
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(result.stdout)
 
     def test_large_windows_and_final_tail(self):
         for game in ("amazons", "ataxx"):

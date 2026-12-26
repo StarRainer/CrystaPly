@@ -182,7 +182,13 @@ pub fn serve<P: TreePosition>(
             for job in &mut window.jobs {
                 let (board, visits) = job.next().unwrap();
                 let start = Instant::now();
-                let target = SearchTarget::search(board, visits, &evaluate);
+                let target = SearchTarget::search(board, visits, |position, actions| {
+                    let before = Instant::now();
+                    let value = evaluate(position, actions);
+                    stats.evaluation += before.elapsed();
+                    stats.evaluations += 1;
+                    value
+                });
                 stats.full += usize::from(target.capacity_limited);
                 job.accept(target, start.elapsed());
             }
@@ -195,7 +201,17 @@ pub fn serve<P: TreePosition>(
         stdout.write_all(&window.encode(index, report)?)?;
         stdout.flush()?;
     }
-    let report = scheduler.map_or(stats, |pool| pool.stats);
-    eprintln!("{}", report.report());
+    if let Some(pool) = scheduler {
+        eprintln!("{}", pool.stats.report());
+    } else {
+        // A synchronous search has no measured batch or queue stages.
+        eprintln!(
+            r#"{{"limited":[{}],"full":{},"evaluations":{},"evaluation_ns":{}}}"#,
+            stats.limited_keys(),
+            stats.full,
+            stats.evaluations,
+            stats.evaluation.as_nanos()
+        );
+    }
     Ok(())
 }

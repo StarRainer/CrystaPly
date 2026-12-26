@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import struct
 import time
 
 import numpy as np
@@ -240,6 +241,8 @@ class Inference:
             if self.fixed
             else min(self.batch_size, max(32, 1 << (count - 1).bit_length()))
         )
+        if tokens is not None:
+            self.order.update(struct.pack("<III", n, self.inputs, self.columns))
         slot = self._slot(n)
         started = time.perf_counter()
         raw, projected = slot.run(masks, ids, tokens)
@@ -277,6 +280,7 @@ class Inference:
             raise ValueError("Invalid search identities or action padding")
         self.order.update(batch.tokens)
         self.order.update(batch.ids)
+        self.order.update(batch.boards)
         tags = np.frombuffer(batch.tokens, dtype="<i8", offset=BATCH.size).reshape(n, 2)
         results, projected = self.predict(boards, ids, tokens=tags)
         return batch.reply(projected.tobytes(), results.tobytes())

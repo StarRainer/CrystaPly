@@ -69,17 +69,25 @@ pub struct Scheduler {
 #[derive(Default)]
 pub struct Stats {
     sizes: std::collections::BTreeMap<usize, u64>,
-    evaluations: u64,
+    pub evaluations: u64,
     peak_reserved: usize,
     pub full: usize,
     pub limited: Vec<(u64, u16, u8)>,
     selection: Duration,
-    evaluation: Duration,
+    pub evaluation: Duration,
     backup: Duration,
     queue: Duration,
 }
 
 impl Stats {
+    pub fn limited_keys(&self) -> String {
+        self.limited
+            .iter()
+            .map(|(id, i, p)| format!("[{id},{i},{p}]"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     pub fn report(&self) -> String {
         // Numeric fields only. Keep stdout reserved for data frames.
         let sizes = self
@@ -88,12 +96,7 @@ impl Stats {
             .map(|(k, v)| format!(r#""{k}":{v}"#))
             .collect::<Vec<_>>()
             .join(",");
-        let limited = self
-            .limited
-            .iter()
-            .map(|(id, i, p)| format!("[{id},{i},{p}]"))
-            .collect::<Vec<_>>()
-            .join(",");
+        let limited = self.limited_keys();
         format!(
             r#"{{"limited":[{limited}],"batch_sizes":{{{sizes}}},"evaluations":{},"peak_reserved":{},"full":{},"selection_ns":{},"evaluation_ns":{},"backup_ns":{},"queue_ns":{}}}"#,
             self.evaluations,

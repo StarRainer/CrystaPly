@@ -78,6 +78,33 @@ def limits(args, workers):
     ]
 
 
+def batch_report(raw, args, workers):
+    """An older CPU worker may silently ignore the batching switches."""
+    if not raw:
+        raise ValueError("Missing batch worker report")
+    report = json.loads(raw)
+    sizes = report.get("batch_sizes", {})
+    total = 0
+    for key, count in sizes.items():
+        width = int(key)
+        if not (
+            1 <= width <= min(args.batch_size, args.active_roots)
+            and type(count) is int
+            and count > 0
+        ):
+            raise ValueError("Invalid batch histogram")
+        total += width * count
+    if (
+        not total
+        or total != report.get("evaluations")
+        or not 0
+        < report.get("peak_reserved", 0)
+        <= (args.tree_mib // workers) * 1024**2
+    ):
+        raise ValueError("Unexpected batch worker accounting")
+    return report
+
+
 def scheduler_options(args):
     if args.backend == "cpu":
         return None
