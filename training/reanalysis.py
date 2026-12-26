@@ -4,15 +4,54 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
+import hashlib
 import json
 from pathlib import Path
 import random
+import struct
 import subprocess
+import tempfile
 import time
 
-from .annotations import aligned, decisions, decode, save, validate
+from .annotations import GAME, SIZE, decisions, decode, match_replay, save, validate
+from .batching import (
+    REMOTE,
+    add_options,
+    batch_report,
+    check_external,
+    limits,
+    remote,
+    scheduler_options,
+)
 from .generate import MAGIC, digest, manifest, revision
 from .targets import Proof
+
+
+class Replay:
+    """Index validated records once, falling back to streaming on large shards.
+
+    Full action and visit tuples survive only for selected rows. The estimate
+    covers the retained source buffer plus the per-decision Python objects.
+    """
+
+    def __init__(self, path, game, index_mib=256, dataset_id=None):
+        self.dataset_id = dataset_id
+        self.path = path
+        self.game = game
+        self.rows = None
+        capacity = (index_mib * 1024**2 - path.stat().st_size) // 640
+        if capacity > 0:
+            rows = []
+            for row in decisions(path, game, compact=True, dataset_id=dataset_id):
+                if len(rows) >= capacity:
+                    return
+                rows.append(row)
+            self.rows = rows
+
+    def __iter__(self):
+        if self.rows is not None:
+            return iter(self.rows)
+        return decisions(self.path, self.game, dataset_id=self.dataset_id)
 
 
 def select(rows, count, sampling, seed, per_game=None):
@@ -33,7 +72,7 @@ def select(rows, count, sampling, seed, per_game=None):
                 bucket = (
                     row.phase,
                     row.empty // 10,
-                    len(row.target.actions).bit_length(),
+                    row.target.action_count.bit_length(),
                 )
             elif sampling != "uniform":
                 raise ValueError("Unknown sampling mode")
@@ -54,12 +93,13 @@ def select(rows, count, sampling, seed, per_game=None):
     return selected
 
 
-def requests(path, game, selected, factor, workers):
+def requests(path, game, selected, factor, workers, *, replay=None):
     """Assign whole games to workers. Send zero budgets for replay-only moves."""
     batches = [bytearray() for _ in range(workers)]
     expected = {}
     jobs = 0
-    for gid, group in groupby(decisions(path, game), key=lambda r: r.game):
+    source = decisions(path, game) if replay is None else replay
+    for gid, group in groupby(source, key=lambda r: r.game):
         rows = list(group)
         if not any(r.key in selected for r in rows):
             continue
@@ -67,8 +107,9 @@ def requests(path, game, selected, factor, workers):
         for row in rows:
             visits = 0
             if row.key in selected:
-                expected[row.key] = row.target
-                visits = row.target.budget * factor
+                target = row.original()
+                expected[row.key] = target
+                visits = target.budget * factor
                 if visits >= 2**32:
                     raise ValueError("Search multiplier exceeds the visit range")
             fields.extend((row.played, visits))
@@ -92,8 +133,8 @@ def compare(expected, results, factor, verify):
             row.best != original.best_action
             or row.proof != original.proof
             or row.value != original.root_value
-            or dict(zip(row.actions, row.visits))
-            != dict(zip(original.actions, original.visits))
+            or row.actions != original.actions
+            or row.visits != original.visits
         ):
             raise ValueError(f"Search failed to reproduce {key}")
         changes += row.best != original.best_action
@@ -110,49 +151,180 @@ def compare(expected, results, factor, verify):
     )
 
 
+def merge_frames(streams, expected):
+    """Read at most one game ahead, undoing round-robin worker assignment."""
+    payload = bytearray()
+    for i, gid in enumerate(dict.fromkeys(k[0] for k in expected)):
+        stream = streams[i % len(streams)]
+        header = stream.read(SIZE.size)
+        if len(header) != SIZE.size:
+            raise ValueError("Missing search game")
+        (size,) = SIZE.unpack(header)
+        if not GAME.size < size <= 2 * 1024**2:
+            raise ValueError("Invalid reanalysis game size")
+        data = stream.read(size)
+        if len(data) != size or GAME.unpack_from(data)[0] != gid:
+            raise ValueError("Incomplete or out-of-order search game")
+        payload.extend(header)
+        payload.extend(data)
+    if any(stream.read(1) for stream in streams):
+        raise ValueError("Trailing worker results")
+    return payload
+
+
+def check_stops(results, reports):
+    """A proof or an explicitly recorded capacity stop can save simulations."""
+    limited = set()
+    for report in reports:
+        stats = report.get("scheduler", report)
+        keys = stats.get("limited", [])
+        if len(keys) != stats.get("full", 0):
+            raise ValueError("Incomplete memory stop report")
+        for key in map(tuple, keys):
+            if (
+                key in limited
+                or key not in results
+                or results[key].proof != Proof.UNKNOWN
+            ):
+                raise ValueError("Invalid memory stop")
+            limited.add(key)
+    for key, row in results.items():
+        if (
+            row.proof == Proof.UNKNOWN
+            and sum(row.visits) != row.budget
+            and key not in limited
+        ):
+            raise ValueError(f"Unexplained early stop at {key}")
+    return len(limited)
+
+
+def workload_digest(expected, factor):
+    """Identify the same work across different scheduling and output orders."""
+    digest = hashlib.sha256()
+    for gid, index, phase in sorted(expected):
+        budget = expected[gid, index, phase].budget * factor
+        digest.update(struct.pack("<QHBI", gid, index, phase, budget))
+    return digest.hexdigest()
+
+
 def run(args):
-    start = time.monotonic()
+    start = previous = time.perf_counter()
+    stages = {}
+
+    def mark(stage):
+        nonlocal previous
+        now = time.perf_counter()
+        stages[stage] = now - previous
+        previous = now
+
     path = args.directory / "selfplay.bin"
     if args.factor < 1 or not 1 <= args.workers <= 256:
         raise ValueError("Expected a positive factor and 1 to 256 workers")
+    backend = getattr(args, "backend", "cpu")
+    if backend in REMOTE and (args.workers != 1 or args.verify):
+        raise ValueError(
+            "External inference requires one worker and no exact CPU verification"
+        )
+    if getattr(args, "check_inference", False) and backend not in REMOTE:
+        raise ValueError("Prediction comparison requires an external evaluator")
     source = manifest(path, args.game)
     model_id = digest(args.model)
-    if args.verify and (args.factor != 1 or model_id != source["model_id"]):
+    if args.verify and (
+        args.factor != 1
+        or model_id != source["model_id"]
+        or source.get("backend") in REMOTE
+    ):
         raise ValueError("Verification needs the original neural teacher at factor 1")
     if args.output.exists():
         raise FileExistsError(args.output)
     worker = args.worker.resolve(strict=True)
     worker_id = digest(worker)
+    mark("inputs")
+    replay = Replay(
+        path, args.game, getattr(args, "index_mib", 256), source["dataset_id"]
+    )
+    mark("index")
     selected = select(
-        decisions(path, args.game),
+        replay,
         args.samples,
         args.sampling,
         args.seed,
         args.per_game,
     )
-    expected, batches = requests(path, args.game, selected, args.factor, args.workers)
+    mark("sample")
+    expected, batches = requests(
+        path, args.game, selected, args.factor, args.workers, replay=replay
+    )
+    workload_id = workload_digest(expected, args.factor)
+    mark("prepare")
 
-    def compute(batch):
-        return subprocess.run(
-            [worker, args.model], input=batch, stdout=subprocess.PIPE, check=True
-        ).stdout
+    command = [worker, args.model]
+    if backend == "batch-cpu":
+        command.extend(["--batch-cpu", *limits(args, len(batches))])
+    elif backend != "cpu" and backend not in REMOTE:
+        raise ValueError("Unknown evaluation backend")
 
-    with ThreadPoolExecutor(max_workers=len(batches)) as pool:
-        payload = b"".join(pool.map(compute, batches))
+    def compute(batch, stream):
+        result = subprocess.run(
+            command, input=batch, stdout=stream, stderr=subprocess.PIPE
+        )
+        if result.returncode:
+            raise ValueError(
+                f"Worker exited {result.returncode}: {result.stderr[-512:]!r}"
+            )
+        stream.seek(0)
+        if backend == "batch-cpu":
+            return batch_report(result.stderr, args, len(batches))
+        return json.loads(result.stderr) if result.stderr else {}
+
+    if backend in REMOTE:
+        payload, report = remote(args, model_id, command, batches[0])
+        check_external(report, len(expected), args)
+        reports = [report]
+    else:
+        from contextlib import ExitStack
+
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as files:
+            snapshot = Path(folder) / "teacher.bin"
+            snapshot.write_bytes(args.model.read_bytes())
+            if digest(snapshot) != model_id:
+                raise ValueError("Model changed before launching search workers")
+            command[1] = snapshot
+            streams = [
+                files.enter_context(tempfile.TemporaryFile(dir=folder)) for _ in batches
+            ]
+            with ThreadPoolExecutor(max_workers=len(batches)) as pool:
+                reports = list(pool.map(compute, batches, streams))
+            payload = merge_frames(streams, expected)
+    mark("search")
     results = decode(payload, args.game)
+    if list(expected) != list(results):
+        raise ValueError("Out-of-order search decisions")
     stats = compare(expected, results, args.factor, args.verify)
-    if (
-        model_id != digest(args.model)
-        or worker_id != digest(worker)
-        or source != manifest(path, args.game)
-    ):
-        raise ValueError("Reanalysis input changed during search")
+    stats["capacity_limited"] = check_stops(results, reports)
+    mark("compare")
+
+    def verify_inputs():
+        if (
+            model_id != digest(args.model)
+            or worker_id != digest(worker)
+            or source != manifest(path, args.game)
+        ):
+            raise ValueError("Reanalysis input changed during search")
+
+    verify_inputs()
     info = dict(
         game=args.game,
         dataset_id=source["dataset_id"],
         model_id=model_id,
         search="puct",
         worker_id=worker_id,
+        workload_id=workload_id,
+        indexed=replay.rows is not None,
+        backend=backend,
+        worker_reports=list(reports),
+        scheduler=scheduler_options(args),
+        workers=args.workers,
         engine_commit=revision(),
         factor=args.factor,
         seed=args.seed,
@@ -162,13 +334,23 @@ def run(args):
         verified=args.verify,
         **stats,
     )
+    mark("provenance")
     # Check proofs along the original trajectory before publishing any results.
-    for _ in aligned(path, args.game, info, results):
+    for _ in match_replay(replay, args.factor, results, expected):
         pass
-    save(args.output, info, payload)
-    print(
-        json.dumps(dict(rows=len(results), seconds=time.monotonic() - start, **stats))
+    mark("align")
+    save(args.output, info, payload, verify_inputs=verify_inputs)
+    mark("save")
+    seconds = previous - start
+    report = dict(
+        rows=len(results),
+        seconds=seconds,
+        decisions_per_second=len(results) / seconds,
+        stages=stages,
+        **info,
     )
+    print(json.dumps(report))
+    return report
 
 
 if __name__ == "__main__":
@@ -187,6 +369,13 @@ if __name__ == "__main__":
     )
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument(
+        "--index-mib",
+        type=int,
+        default=256,
+        help="replay index allowance, zero disables indexing",
+    )
+    parser.add_argument(
         "--verify", action="store_true", help="require exact one-times reproduction"
     )
+    add_options(parser)
     run(parser.parse_args())

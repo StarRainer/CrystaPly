@@ -4,12 +4,10 @@ import struct
 from functools import cache
 from pathlib import Path
 
-import numpy as np
-
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
-from .generate import cache_path
-from .targets import SEARCH, Proof, Target, policy_weights
+from .generate import cache_path, read_shard
+from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights
 
 GAME = struct.Struct("<QHB")
 TURN = struct.Struct("<HH")
@@ -23,6 +21,8 @@ MAX_ACTIONS = 24 * 17
 @cache
 def symmetry_tables():
     """Use the same order of rotations and reflection as Rust."""
+    import numpy as np
+
     board = np.arange(49).reshape(SIDE, SIDE)
     inverse = np.stack(
         [np.rot90(b, -k).reshape(-1) for b in (board, board[:, ::-1]) for k in range(4)]
@@ -36,9 +36,13 @@ def symmetry_tables():
     return inverse, mapping
 
 
-def turns(path):
+def _entries(data):
+    return zip(*ENTRY.iter_unpack(data), strict=True)
+
+
+def turns(path, *, compact=False, dataset_id=None, ordered=False):
     """Replay every decision, including unlabeled moves needed for circular bans."""
-    raw = memoryview(Path(path).read_bytes())
+    raw = read_shard(path, dataset_id)
     if raw[:8] != b"CPAX02\0\0":
         raise ValueError("Unknown Ataxx shard")
     offset = 8
@@ -71,9 +75,15 @@ def turns(path):
             if count:
                 if count != len(moves):
                     raise ValueError("Incomplete Ataxx policy")
+                start = offset
                 metadata = read(SEARCH)
-                entries = [read(ENTRY) for _ in range(count)]
-                ids, visits = zip(*entries, strict=True)
+                end = offset + count * ENTRY.size
+                if end > len(raw):
+                    raise ValueError("Incomplete Ataxx game")
+                ids, visits = _entries(raw[offset:end])
+                offset = end
+                if ordered and ids != tuple(moves):
+                    raise ValueError("Unexpected Ataxx action order")
                 if set(ids) != moves.keys() or not visits[ids.index(played)]:
                     raise ValueError("Invalid legal mask or unvisited Ataxx action")
                 outcome = (2 - black if white else black) / 2
@@ -88,6 +98,15 @@ def turns(path):
                 if ply + 1 == plies:
                     target.check_terminal(require_win_proof=True)
                 previous = target
+                if compact:
+                    target = PackedTarget(
+                        raw[start:offset],
+                        outcome,
+                        target.proof,
+                        played,
+                        count,
+                        _entries,
+                    )
             elif previous is not None:
                 raise ValueError("Missing policy after the random opening")
             yield game, ply, played, board.planes, target
@@ -110,6 +129,8 @@ def records(path):
 
 
 def make_cache(path):
+    import numpy as np
+
     path = Path(path)
     cache = cache_path(path, "ataxx")
     if cache.exists() and cache.stat().st_mtime_ns >= path.stat().st_mtime_ns:

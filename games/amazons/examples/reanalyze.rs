@@ -1,8 +1,11 @@
 //! The first recorded decision is a queen move after the random opening.
-use crystaply_amazons::{Action, Board, neural::load_model};
+use crystaply_amazons::{Board, neural::load_model};
 
 #[path = "../../../training/reanalysis.rs"]
 mod reanalysis;
+use reanalysis::Layout;
+#[path = "support/layout.rs"]
+mod layout;
 
 fn initial(fields: &mut std::str::SplitWhitespace<'_>) -> reanalysis::Result<(Board, u16)> {
     let us = fields.next().ok_or("missing queens")?.parse()?;
@@ -14,8 +17,9 @@ fn initial(fields: &mut std::str::SplitWhitespace<'_>) -> reanalysis::Result<(Bo
 
 fn main() -> reanalysis::Result<()> {
     let path = std::env::args_os().nth(1).ok_or("expected a model path")?;
-    let model = load_model(&std::fs::read(path)?)?;
-    reanalysis::serve(initial, Action::policy_index, |board, actions| {
+    let bytes = std::fs::read(path)?;
+    let model = load_model(&bytes)?;
+    reanalysis::serve(initial, layout::layout(&bytes), &bytes, |board, actions| {
         model.evaluate(board, actions)
     })
 }

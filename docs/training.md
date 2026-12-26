@@ -82,7 +82,21 @@ To keep provenance, use `python -m training.generate amazons datasets/run
 For Ataxx select `ataxx` and `ataxx_selfplay`. Add `--model PATH` for neural
 search. This creates a fresh directory with `selfplay.bin` and `manifest.json`.
 The manifest records the seed range (game IDs), scheduling options, working
-checkout revision and digests of the generator, model and shard.
+checkout revision and digests of the generator, model and shard. Generation
+replays every game before publishing the directory. An interrupted run leaves
+the destination available for a fresh attempt. Existing runs are never replaced.
+
+Neural generation supports the same batching switches as reanalysis below.
+Use one worker for a batched generator. For example, append
+`--model checkpoints/demo/best.bin --backend batch-cpu --batch-size 8
+--active-roots 16` to the Amazons command. The generator searches independent
+games together and writes them in game ID order. Its `stats.training` count
+excludes random openings and held-out games. Different floating-point
+backends can play different moves. Compare search targets on frozen games
+before comparing throughput on fresh trajectories. If the supervisor itself
+is forcibly terminated, its private staging directory can survive beside the
+destination. It can contain model bytes. Keep the parent directory private
+and discard the abandoned temporary directory once the processes have exited.
 
 To inspect the original search, use `samples()` on the binary file.
 The last item of each row is a [Target](../training/targets.py).
@@ -153,9 +167,10 @@ Windows executable paths need the `.exe` suffix.
   phase, remaining space and legal action count. An optional `--per-game`
   cap applies before sampling. Keep the input shard, count, seed, cap and
   sampling mode fixed for paired searches. Preserve the original `selfplay.bin`
-  and `manifest.json`. Parallel generation can change the order of games
-  and therefore the sample even with identical seeds. Insufficient samples
-  cause an error.
+  and `manifest.json`. Current generators always write games in increasing ID
+  order. Older parallel generators may have used a different physical order,
+  changing the sample even with identical seeds. Insufficient samples cause
+  an error.
 - Each of the `--workers` processes loads the model once and replays whole
   games. Ataxx retains circular bans. Amazons starts with the first recorded
   board after the opening. Moves and shots use their own recorded budgets
@@ -166,6 +181,53 @@ Windows executable paths need the `.exe` suffix.
   For a new teacher, omit `--verify`. The report includes actual simulations,
   changed recommendations, proofs and search time summed across workers.
   A changed choice can be equally good or worse. Test strength with side swaps.
+  Use the JSON `stages` for wall time by phase and `workload_id` to match
+  sampled keys and budgets across worker counts. Time the full command
+  externally to include Python startup. Keep the inputs and model fixed.
+  Run `python -m training.compare_search baseline.bin candidate.bin --exact`
+  on two outputs to check ordered actions, visits, values, proofs and choices.
+  Omit `--exact` to measure changes in the visit distributions and proofs.
+  Mismatched input, model, budgets, masks or contradictory proofs fail either way.
+- Reanalysis indexes validated game histories and packed records in memory.
+  Set `--index-mib 0` to replay the file on each pass. The default 256 MiB
+  allowance estimates the input and index only. It excludes search workers,
+  sampled targets and output. Large inputs fall back to repeated replay.
+  Training always validates the original games separately.
+- The default `--backend cpu` searches one root at a time in each worker.
+  Use `--backend batch-cpu` to check the same evaluator with independent
+  searches in flight. Each tree waits for its own leaf before advancing.
+  `--batch-size` bounds the evaluation group, `--active-roots` limits
+  concurrent trees per worker and `--wait-us` caps collection time after
+  the first leaf. Partial groups run immediately when there is no more work.
+  `--tree-mib` is divided across workers. The scheduler reserves space for
+  growth before starting a root and fails if even one tree cannot fit.
+  The allowance includes retained position histories and estimated window
+  results. File buffers, Python data and model weights use additional memory.
+  Reports identify memory-limited decisions separately from proof stops.
+  Multiple workers write separate streams merged in input order.
+  Worker reports include leaf counts, batch sizes and selection, evaluation
+  and backup times. Queuing overlaps selection. Per-root elapsed times
+  include waits and can overlap, so use command wall time for throughput.
+- With the neural extra installed, `--backend torch-cpu`, `cuda` or
+  `cuda-graph` runs one native search process against a resident PyTorch
+  evaluator. Set `--workers 1`. All three read the exported model and
+  project legal logits in FP32. CUDA disables TF32. The graph variant
+  preallocates persistent buffers for the requested batch and smaller tails.
+  Use `--fixed-shape` to disable time-based collection and use one layout,
+  and `--profile` to collect GPU timings. Compare the layout digest as well
+  as the workload digest when repeating a measurement.
+  `--gpu-mib` caps the PyTorch allocator, excluding driver and other usage.
+  `--timeout` limits seconds without progress, including interpreter startup.
+  Failure cancels the whole run. Retry in a new process with the original input.
+- `--check-inference` additionally runs the native evaluator on every submitted
+  leaf and rejects absolute value errors at or above 0.00002 or logit errors
+  at or above 0.0002. For Amazons, all external backends enforce this
+  comparison automatically. Differences between FP32 convolution kernels
+  can exceed the value tolerance even when the best action agrees. If a
+  check fails, discard the run and retry with the native CPU backend.
+  For Ataxx the check is optional. Report whether it ran when timing jobs.
+  For cross-backend comparisons use `training.compare_search` without
+  `--exact`. Exact `--verify` is reserved for CPU search on CPU-generated data.
 - Repeat `--reanalysis` for disjoint input shards, with at most one file
   per shard. The trainer checks the checksum, shard digest, game ID, absolute
   decision index, phase, legal actions, budgets and proof compatibility.

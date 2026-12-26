@@ -31,18 +31,23 @@ pub fn read_position<B: Default>(
     Ok(board)
 }
 
-pub fn play<B: Default + Clone, T: std::fmt::Display>(
+pub fn play<
+    B: Default + Clone,
+    T: std::fmt::Display + std::str::FromStr<Err = &'static str> + Copy,
+>(
     mut input: impl BufRead,
     mut output: impl Write,
     mut started: Instant,
     keep_running: bool,
     apply_line: Apply<B>,
-    mut choose: impl FnMut(B, Instant) -> Result<T, &'static str>,
+    mut choose: impl FnMut(B, Instant, Option<[T; 2]>) -> Result<T, &'static str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut board = read_position(&mut input, apply_line)?;
     let mut line = String::new();
+    let mut history = None;
     loop {
-        let turn = choose(board.clone(), started)?.to_string();
+        let own = choose(board.clone(), started, history)?;
+        let turn = own.to_string();
         // Check exactly the line the platform will receive.
         board = apply_line(board, &turn, false)?;
         writeln!(output, "{turn}")?;
@@ -65,5 +70,8 @@ pub fn play<B: Default + Clone, T: std::fmt::Display>(
         // Botzone may suspend the process while it waits for the opponent.
         started = Instant::now();
         board = apply_line(board, &line, false)?;
+        // Both turns were accepted on their actual boards. A restart never
+        // supplies a partial path from an earlier process.
+        history = Some([own, line.trim().parse()?]);
     }
 }

@@ -15,6 +15,7 @@ from pathlib import Path
 from botzone.smoke import MARKER, smoke_session
 from games.amazons import verify as amazons
 from games.ataxx import verify as ataxx
+from training.model_format import inspect_model
 
 GAMES = {"Amazons": ("main.rs", amazons), "Ataxx": ("ataxx.rs", ataxx)}
 
@@ -55,7 +56,15 @@ def flatten(root, crate, filename, inputs):
 
     def child(match):
         visibility, name = match.groups()
-        body = flatten(root, crate, name + ".rs", inputs)
+        # A module declared in policy.rs lives under policy/. Crate roots
+        # and binary entry points resolve children directly under src/.
+        parent = Path(filename)
+        directory = (
+            parent.parent
+            if crate == "botzone" or parent.name in ("lib.rs", "mod.rs")
+            else parent.with_suffix("")
+        )
+        body = flatten(root, crate, directory / (name + ".rs"), inputs)
         return f"{visibility or ''}mod {name} {{\n{body}\n}}"
 
     return re.sub(r"(?m)^(pub )?mod (\w+);[ \t]*$", child, text)
@@ -105,6 +114,8 @@ def git_info(root):
 KEEP_OFF = b"const BOTZONE_KEEP_RUNNING: bool = false;"
 KEEP_ON = b"const BOTZONE_KEEP_RUNNING: bool = true;"
 ENV_MODE = b'std::env::var("CRYSTAPLY_KEEP_RUNNING").as_deref() == Ok("1")'
+
+ENV_REUSE = b'std::env::var("CRYSTAPLY_REUSE_TREE").as_deref() == Ok("1")'
 
 
 def configure_protocol(source, persistent):
@@ -163,30 +174,7 @@ def search_config(path, model):
 
 
 def validate_model(model, game):
-    """Check serialized float counts before preparing any storage resources."""
-    if len(model) < 16:
-        raise ValueError("Truncated model header")
-    magic, channels, blocks = struct.unpack_from("<8sII", model)
-    if game == "Ataxx":
-        formats = {b"CPAXNET1": (8, False), b"CPAXNET2": (8, True)}
-    else:
-        formats = {
-            b"CPAZNET1": (8, False),
-            b"CPAZNET2": (16, False),
-            b"CPAZNET3": (8, True),
-            b"CPAZNET4": (16, True),
-        }
-    if magic not in formats or channels not in (16, 24, 32, 48) or blocks > 64:
-        raise ValueError("Unsupported model for the selected game")
-    planes, context = formats[magic]
-    if context and not blocks:
-        raise ValueError("Context models require a residual block")
-    stem = (9 * planes + 1) * channels
-    residual = blocks * 2 * (9 * channels + 1) * channels
-    head = (channels + 1) * (18 if game == "Ataxx" else 60)
-    gates = blocks * (2 * channels + 1) * 2 * channels if context else 0
-    if len(model) != 16 + 4 * (stem + residual + head + gates):
-        raise ValueError("Model size does not match its header")
+    inspect_model(model, game.lower())
 
 
 def storage_assets(args, source):
@@ -298,6 +286,12 @@ def build(args):
             )
         source, assets = storage_assets(args, source)
     persistent = bool(args.persistent)
+    reuse = getattr(args, "reuse_tree", False)
+    if reuse and (not persistent or (args.game == "Amazons" and not assets)):
+        raise ValueError("Tree reuse requires persistent PUCT play")
+    if source.count(ENV_REUSE) != 1:
+        raise ValueError("Missing or ambiguous tree reuse binding")
+    source = source.replace(ENV_REUSE, b"true" if reuse else b"false")
     source = configure_protocol(source, persistent)
     if len(source) > LIMIT:
         raise ValueError("Bundled source exceeds 4 MiB")
@@ -308,6 +302,7 @@ def build(args):
         language="rs",
         simple_io=True,
         persistent=persistent,
+        reuse_tree=reuse,
         artifact="submission.rs",
         bytes=len(source),
         sha256=digest(source),
@@ -345,6 +340,11 @@ def main():
     cli.add_argument("--model", type=Path, help="Exported inference weights")
     cli.add_argument("--runtime", type=Path, help="Private search settings JSON")
     cli.add_argument("--data-version", help="New version under data/<game>")
+    cli.add_argument(
+        "--reuse-tree",
+        action="store_true",
+        help="Experimentally retain matched subtrees between persistent PUCT turns",
+    )
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument(
         "--persistent",

@@ -6,10 +6,12 @@ mod settings;
 use settings::{PlayerConfig, Settings};
 
 use crystaply_amazons::{
-    Board, Turn,
+    Action, Board, Turn,
     neural::{Predictor, load_model},
 };
-use crystaply_engine::{Limits, TreePosition, Uct, policy_search, search, tree_search};
+use crystaply_engine::{
+    Limits, PolicySession, Simulations, TreePosition, Uct, policy_search, search, tree_search,
+};
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 
@@ -40,6 +42,25 @@ fn neural_mode() -> Result<Mode, &'static str> {
     }
 }
 
+fn evaluator(
+    model: &dyn Predictor,
+    mode: Mode,
+) -> impl FnMut(&Board, &mut [(Action, f32)]) -> f32 + '_ {
+    move |position, actions| {
+        let output = model.predict(position);
+        if !matches!(mode, Mode::Value) {
+            for (action, logit) in actions {
+                *logit = output.logit(*action);
+            }
+        }
+        if !matches!(mode, Mode::Policy) {
+            output.value
+        } else {
+            position.value()
+        }
+    }
+}
+
 fn neural(
     board: Board,
     model: &dyn Predictor,
@@ -53,19 +74,7 @@ fn neural(
         budget.saturating_sub(started.elapsed()),
         u32::MAX,
         search,
-        |position, actions| {
-            let output = model.predict(position);
-            if !matches!(mode, Mode::Value) {
-                for (action, logit) in actions {
-                    *logit = output.logit(*action);
-                }
-            }
-            if !matches!(mode, Mode::Policy) {
-                output.value
-            } else {
-                position.value()
-            }
-        },
+        evaluator(model, mode),
     )
     .ok_or("no legal turn")?;
     Turn::try_from(result.path.as_slice())
@@ -90,18 +99,27 @@ fn play(
     output: impl Write,
     started: Instant,
     keep_running: bool,
-    choose: impl FnMut(Board, Instant) -> Result<Turn, &'static str>,
+    mut choose: impl FnMut(Board, Instant) -> Result<Turn, &'static str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    protocol::play(input, output, started, keep_running, apply_line, choose)
+    protocol::play(
+        input,
+        output,
+        started,
+        keep_running,
+        apply_line,
+        |b, t, _| choose(b, t),
+    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
+    let config = PlayerConfig::load()?;
+    let reuse = config.reuse_tree();
     let PlayerConfig {
         model,
         settings,
         keep_running,
-    } = PlayerConfig::load()?;
+    } = config;
     let Some(bytes) = model else {
         let use_tree = match std::env::var("CRYSTAPLY_SEARCH").as_deref() {
             Ok("uct") => true,
@@ -126,12 +144,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = neural_mode()?;
     let model = load_model(&bytes)?;
     drop(bytes);
-    play(
+    let mut session =
+        reuse.then(|| PolicySession::new(settings.search, evaluator(model.as_ref(), mode)));
+    protocol::play(
         io::stdin().lock(),
         io::stdout().lock(),
         started,
         keep_running,
-        |board, clock| neural(board, model.as_ref(), clock, settings, mode),
+        apply_line,
+        |board, clock, history: Option<[Turn; 2]>| {
+            let Some(session) = &mut session else {
+                return neural(board, model.as_ref(), clock, settings, mode);
+            };
+            let actions = history.map(|turns| turns.map(Turn::actions));
+            let path = actions.as_ref().map_or(&[][..], |a| a.as_flattened());
+            let turn = session
+                .search(
+                    board,
+                    path,
+                    settings.budget.saturating_sub(clock.elapsed()),
+                    Simulations::New(u32::MAX),
+                )
+                .ok_or("no legal turn")?;
+            Turn::try_from(turn.result.path.as_slice())
+        },
     )
 }
 

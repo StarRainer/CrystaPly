@@ -7,7 +7,14 @@ use crystaply_engine::{Game, Outcome, TreePosition, Uct, tree_policy};
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
-use selfplay::{Sampling, next, targets::SearchTarget};
+use selfplay::{
+    Episode, Sampling,
+    batch::{Task, wire::Layout},
+    next,
+    targets::SearchTarget,
+};
+#[path = "support/layout.rs"]
+mod layout;
 
 fn encode(
     bytes: &mut Vec<u8>,
@@ -51,55 +58,104 @@ fn budget(sampling: Sampling, ply: usize, visits: u32, rng: &mut u64) -> u32 {
     sampling.budget(ply / 2, base, rng)
 }
 
-fn game(id: u64, visits: u32, teacher: &Teacher, sampling: Sampling) -> Vec<u8> {
-    let mut rng = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(31);
-    let random_turns = (next(&mut rng) >> 61) as usize;
-    let mut board = Board::default();
-    let mut positions = Vec::new();
-    let mut bytes = Vec::new();
-    for ply in 0..=112 {
-        let Some(_) = board.legal_actions().next() else {
-            break;
-        };
-        let action = if ply < random_turns * 2 {
-            board.sample(next(&mut rng)).unwrap()
+struct Match {
+    id: u64,
+    board: Board,
+    data: Vec<u8>,
+    positions: Vec<(usize, <Board as Game>::Player)>,
+    ply: usize,
+    rng: u64,
+    teacher_seed: u64,
+    visits: u32,
+    sampling: Sampling,
+}
+
+impl Match {
+    fn new(id: u64, visits: u32, sampling: Sampling) -> Self {
+        let mut rng = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(31);
+        let opening = (next(&mut rng) >> 61) as usize * 2;
+        let mut board = Board::default();
+        let mut ply = 0;
+        while ply < opening && board.legal_actions().next().is_some() {
+            let action = board.sample(next(&mut rng)).unwrap();
+            board = board.advance(action);
+            ply += 1;
+        }
+        Self {
+            id,
+            board,
+            data: Vec::new(),
+            positions: Vec::new(),
+            ply,
+            rng,
+            teacher_seed: 0,
+            visits,
+            sampling,
+        }
+    }
+}
+
+impl Task<Board> for Match {
+    fn next(&mut self) -> Option<(Board, u32)> {
+        self.board.legal_actions().next()?;
+        let visits = budget(self.sampling, self.ply, self.visits, &mut self.rng);
+        // The original UCT and neural generators consume this seed alike.
+        self.teacher_seed = next(&mut self.rng);
+        Some((self.board, visits))
+    }
+
+    fn accept(&mut self, target: SearchTarget<Action>, _: std::time::Duration) {
+        // The sampling schedule still runs for a forced winning move.
+        let turn = self.ply / 2;
+        let action = if target.proof == Some(Outcome::Win) {
+            self.sampling
+                .select(turn, &[(target.best_action, 1)], &mut self.rng)
         } else {
-            let budget = budget(sampling, ply, visits, &mut rng);
-            let target = teacher(board, budget, next(&mut rng));
-            // Keep the sampler's RNG stream even when the proof forces a win.
-            let action = if target.proof == Some(Outcome::Win) {
-                sampling.select(ply / 2, &[(target.best_action, 1)], &mut rng)
-            } else {
-                sampling.select(ply / 2, &target.root.actions, &mut rng)
-            };
-            let offset = encode(&mut bytes, board, id, action, &target);
-            positions.push((offset, board.to_move()));
-            action
+            self.sampling
+                .select(turn, &target.root.actions, &mut self.rng)
         };
-        board = board.advance(action);
+        let offset = encode(&mut self.data, self.board, self.id, action, &target);
+        self.positions.push((offset, self.board.to_move()));
+        self.board = self.board.advance(action);
+        self.ply += 1;
     }
-    assert!(board.legal_actions().next().is_none());
-    for (at, side) in positions {
-        bytes[at] = if board.to_move() == side { 0 } else { 1 };
+}
+
+impl Episode<Board> for Match {
+    fn finish(mut self) -> Vec<u8> {
+        assert!(self.board.legal_actions().next().is_none());
+        for (at, side) in self.positions {
+            self.data[at] = u8::from(self.board.to_move() != side);
+        }
+        self.data
     }
-    bytes
+}
+
+fn game(id: u64, visits: u32, teacher: &Teacher, sampling: Sampling) -> Vec<u8> {
+    let mut game = Match::new(id, visits, sampling);
+    while let Some((board, budget)) = game.next() {
+        let target = teacher(board, budget, game.teacher_seed);
+        game.accept(target, std::time::Duration::ZERO);
+    }
+    game.finish()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let usage = "distill FILE START_ID GAMES VISITS WORKERS [MODEL] \
-                 [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]";
-    let path = args.next().ok_or(usage)?;
-    let start: u64 = args.next().ok_or(usage)?.parse()?;
-    let games: usize = args.next().ok_or(usage)?.parse()?;
-    let visits: u32 = args.next().ok_or(usage)?.parse()?;
-    let workers: usize = args.next().ok_or(usage)?.parse()?;
-    let (model, sampling) = Sampling::parse(args, visits, usage)?;
-    if !selfplay::valid_game_range(start, games) || visits == 0 || workers == 0 {
-        return Err(usage.into());
-    }
-    let teacher: Box<Teacher> = if let Some(path) = model {
-        neural_teacher(load_model(&std::fs::read(path)?)?)
+    let options = selfplay::Options::parse(
+        "distill FILE START_ID GAMES VISITS WORKERS [MODEL] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
+    )?;
+    let magic = b"CPAZ02\0\0";
+    let teacher: Box<Teacher> = if let Some(bytes) = &options.model {
+        let model = load_model(bytes)?;
+        if options.batched() {
+            return options.generate_batches(
+                magic,
+                layout::layout(bytes),
+                |b, a| model.evaluate(b, a),
+                Match::new,
+            );
+        }
+        neural_teacher(model)
     } else {
         Box::new(|board, budget, seed| {
             let root = tree_policy(board, budget, Uct::default(), seed).unwrap();
@@ -108,13 +164,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 root,
                 best_action,
                 proof: None,
+                capacity_limited: false,
                 budget,
             }
         })
     };
-    selfplay::generate(path, b"CPAZ02\0\0", start, games, workers, |id| {
-        game(id, visits, teacher.as_ref(), sampling)
-    })?;
+    selfplay::generate(
+        options.path,
+        magic,
+        options.start,
+        options.games,
+        options.workers,
+        |id| game(id, options.visits, teacher.as_ref(), options.sampling),
+    )?;
     Ok(())
 }
 

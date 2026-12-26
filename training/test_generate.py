@@ -1,0 +1,213 @@
+"""End-to-end generation without third-party dependencies or private models."""
+
+import argparse
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from training import batching, generate
+from training.test_wire import EXAMPLES, weights
+
+
+def generator(game):
+    name = "ataxx_selfplay" if game == "ataxx" else "distill"
+    return EXAMPLES / (name + (".exe" if os.name == "nt" else ""))
+
+
+@unittest.skipUnless(
+    all(generator(g).is_file() for g in ("ataxx", "amazons")),
+    "build both self-play examples",
+)
+class Generation(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def options(self, game="ataxx", backend="cpu"):
+        parser = argparse.ArgumentParser()
+        generate.add_options(parser)
+        args = parser.parse_args(
+            ["--backend", backend, "--batch-size", "3", "--active-roots", "4"]
+        )
+        args.directory = self.root / f"{game}-{backend}"
+        args.generator = generator(game)
+        args.model = self.root / f"{game}.bin"
+        args.model.write_bytes(weights(game))
+        args.game = game
+        args.start, args.games, args.visits = 18, 7, 3
+        args.workers = 2 if backend == "cpu" else 1
+        args.deepen, args.sharpen = [12, 2, 2], [6, 3]
+        return args
+
+    def test_ordered_games_and_complete_targets(self):
+        for game in ("amazons", "ataxx"):
+            cpu = generate.generate(self.options(game))
+            args = self.options(game, "batch-cpu")
+            result = generate.generate(args)
+            self.assertEqual(cpu["dataset_id"], result["dataset_id"])
+            self.assertEqual(cpu["stats"], result["stats"])
+            self.assertGreater(result["stats"]["held_out"], 0)
+            self.assertGreater(result["stats"]["training"], 0)
+            with self.assertRaises(FileExistsError):
+                generate.generate(args)
+
+    def test_shard_without_manifest_never_appears(self):
+        args = self.options()
+
+        def crash(shard, _):
+            self.assertTrue(shard.is_file())
+            self.assertFalse(shard.with_name("manifest.json").exists())
+            self.assertFalse(args.directory.exists())
+            raise OSError("disk full")
+
+        with patch.object(generate, "inspect_games", side_effect=crash):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                generate.generate(args)
+        self.assertFalse(args.directory.exists())
+        generate.generate(args)
+
+    def test_change_and_concurrent_publication_do_not_replace_data(self):
+        args = self.options()
+        original = generate.inspect_games
+
+        def replace(shard, info):
+            stats = original(shard, info)
+            args.model.write_bytes(b"other")
+            return stats
+
+        with patch.object(generate, "inspect_games", side_effect=replace):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                generate.generate(args)
+        self.assertFalse(args.directory.exists())
+        args = self.options()
+
+        def race(shard, info):
+            args.directory.mkdir()
+            return original(shard, info)
+
+        with patch.object(generate, "inspect_games", side_effect=race):
+            with self.assertRaises(FileExistsError):
+                generate.generate(args)
+        self.assertEqual(list(args.directory.iterdir()), [])
+
+    def test_generation_binds_opening_schedule_and_teacher(self):
+        for game in ("ataxx", "amazons"):
+            args = self.options(game)
+            args.deepen = None
+            original = generate.generate(args)
+            path = args.directory / "selfplay.bin"
+            with self.assertRaisesRegex(ValueError, "budget"):
+                generate.inspect_games(path, original | {"deepen": [401, 1, 3]})
+            if game == "amazons":
+                with self.assertRaisesRegex(ValueError, "UCT"):
+                    generate.inspect_games(path, original | {"search": "uct"})
+
+    def test_sampling_cannot_reorder_the_original_search_actions(self):
+        from training.targets import SEARCH
+        from training import records, ataxx
+
+        for game in ("amazons", "ataxx"):
+            args = self.options(game)
+            args.start = 0  # no random moves for this seed
+            info = generate.generate(args)
+            path = args.directory / "selfplay.bin"
+            data = bytearray(path.read_bytes())
+            header = (
+                records.HEADER.size
+                if game == "amazons"
+                else ataxx.GAME.size + ataxx.TURN.size
+            )
+            offset = 8 + header + SEARCH.size
+            left = data[offset : offset + 6]
+            data[offset : offset + 6] = data[offset + 6 : offset + 12]
+            data[offset + 6 : offset + 12] = left
+            path.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "action order"):
+                generate.inspect_games(
+                    path, info | dict(dataset_id=generate.digest(path))
+                )
+
+    def test_complete_windows_require_external_root_evaluations(self):
+        args = self.options(backend="cuda")
+        report = {
+            "wire": {"roots": 0},
+            "scheduler": {"evaluations": 0, "batch_sizes": {}},
+        }
+        with self.assertRaisesRegex(ValueError, "root evaluations"):
+            generate.check_external(report, 3, args)
+
+    def test_terminal_random_opening_has_no_evaluations(self):
+        for count in (1, 2):
+            reports = []
+            for backend in ("cpu", "batch-cpu"):
+                args = self.options(backend=backend)
+                args.start, args.games = 123, count
+                args.directory = args.directory / str(count)
+                reports.append(generate.generate(args))
+            cpu, batched = reports
+            self.assertEqual(cpu["dataset_id"], batched["dataset_id"])
+            self.assertEqual(cpu["stats"], batched["stats"])
+            self.assertEqual(batched["stats"]["decisions"] == 0, count == 1)
+            scheduler = batched["report"]["scheduler"]
+            self.assertEqual(scheduler["evaluations"] == 0, count == 1)
+            with self.assertRaisesRegex(ValueError, "accounting"):
+                batching.check_scheduler(scheduler, args, 1, 2 - count)
+
+    def test_external_amazons_always_checks_every_leaf(self):
+        for backend in batching.REMOTE:
+            args = self.options("amazons", backend)
+            self.assertFalse(args.check_inference)
+            self.assertTrue(batching.scheduler_options(args)["check_inference"])
+            report = {
+                "wire": {"roots": 1, "checked": 1},
+                "scheduler": {
+                    "batch_sizes": {"1": 2},
+                    "evaluations": 2,
+                    "peak_reserved": 128,
+                },
+            }
+            with self.assertRaisesRegex(ValueError, "native inference"):
+                generate.check_external(report, 1, args)
+            wire = report["wire"]
+            wire.update(checked=2, max_value_error=0, max_logit_error=0)
+            generate.check_external(report, 1, args)
+            for error in (
+                {"max_value_error": 2e-5},
+                {"max_logit_error": 2e-4},
+                {"max_value_error": float("nan")},
+            ):
+                with self.assertRaisesRegex(ValueError, "error report"):
+                    generate.check_external(report | {"wire": wire | error}, 1, args)
+            args.game = "ataxx"
+            self.assertFalse(batching.scheduler_options(args)["check_inference"])
+            args.check_inference = True
+            self.assertTrue(batching.scheduler_options(args)["check_inference"])
+
+    def test_zero_search_still_requires_a_complete_report(self):
+        args = self.options(backend="cuda")
+        empty = {"batch_sizes": {}, "evaluations": 0, "peak_reserved": 0}
+        report = {"wire": {"roots": 0}, "scheduler": empty}
+        generate.check_external(report, 0, args)
+        for invalid in ({}, empty | {"peak_reserved": 1}, empty | {"evaluations": 1}):
+            with self.assertRaisesRegex(ValueError, "accounting"):
+                generate.check_external(report | {"scheduler": invalid}, 0, args)
+
+    def test_old_worker_cannot_claim_batched_search(self):
+        args = self.options(backend="batch-cpu")
+        for raw in (
+            b"",
+            b"{}",
+            b'{"batch_sizes":{"2":1},"evaluations":1,"peak_reserved":1024}',
+        ):
+            with self.assertRaises(ValueError):
+                batching.batch_report(raw, args, 1)
+
+    def test_remote_checks_the_full_window_sequence(self):
+        args = self.options(backend="cuda")
+        with patch.object(generate, "remote", return_value=(b"18 4\n", {})):
+            with self.assertRaisesRegex(ValueError, "windows"):
+                generate.generate(args)
+        self.assertFalse(args.directory.exists())

@@ -2,11 +2,13 @@
 
 from dataclasses import replace
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
 if HAS_ARRAYS:
@@ -18,6 +20,7 @@ if HAS_ARRAYS:
         test_ataxx,
         test_neural,
     )
+    from training.compare_search import compare_search
     from training.generate import generate
     from training.targets import SEARCH, Proof
 
@@ -73,6 +76,114 @@ class ReanalysisTests(unittest.TestCase):
         for raw in (reply(proof=-1), reply(actions=(72, 9))):
             with self.assertRaises(ValueError):
                 reanalysis.compare(expected, ann.decode(raw, "amazons"), 2, False)
+
+    def test_replacement_during_replay_and_before_publication(self):
+        expected = ann.digest(self.path)
+        with patch.object(Path, "read_bytes", return_value=b"changed"):
+            for limit in (0, 256):
+                with self.assertRaisesRegex(ValueError, "Replayed bytes"):
+                    list(reanalysis.Replay(self.path, "amazons", limit, expected))
+
+        def changed():
+            raise ValueError("input changed")
+
+        with self.assertRaisesRegex(ValueError, "input changed"):
+            ann.save(self.output, {}, reply(), verify_inputs=changed)
+        self.assertFalse(self.output.exists())
+
+    def test_index_preserves_order_sampling_and_raw_targets(self):
+        for game in ("amazons", "ataxx"):
+            if game == "ataxx":
+                self.path.write_bytes(
+                    b"CPAX02\0\0" + b"".join(test_ataxx.game(i) for i in (9, 2, 20))
+                )
+            source = list(ann.decisions(self.path, game))
+            index = reanalysis.Replay(self.path, game)
+            self.assertIsNotNone(index.rows)
+            self.assertEqual([replace(r, target=r.original()) for r in index], source)
+            fallback = reanalysis.Replay(self.path, game, 0)
+            self.assertIsNone(fallback.rows)
+            for sampling in ("uniform", "stratified"):
+                for cap in (None, 1):
+                    expected = reanalysis.select(source, 1, sampling, 9, cap)
+                    args = (self.path, game, expected, 3, 2)
+                    for replay in (index, fallback):
+                        self.assertEqual(
+                            reanalysis.select(replay, 1, sampling, 9, cap), expected
+                        )
+                        self.assertEqual(
+                            reanalysis.requests(*args, replay=replay),
+                            reanalysis.requests(*args),
+                        )
+
+    def test_index_validates_even_unsampled_games_and_proofs(self):
+        self.path.write_bytes(
+            b"CPAX02\0\0" + test_ataxx.game(1) + test_ataxx.game(20)[:-1]
+        )
+        with self.assertRaises(ValueError):
+            reanalysis.Replay(self.path, "ataxx")
+        self.path.write_bytes(b"CPAX02\0\0" + test_ataxx.game(7))
+        replay = reanalysis.Replay(self.path, "ataxx")
+        row = list(replay)[-2]
+        target = row.original()
+        visits = tuple(int(a == row.played) for a in target.actions)
+        changed = ann.Annotation(
+            target.actions, visits, 1, target.budget, Proof.WIN, row.played, 1, visits
+        )
+        with self.assertRaisesRegex(ValueError, "continuation"):
+            list(ann.match_replay(replay, 1, {row.key: changed}, {row.key: target}))
+
+    def test_matched_search_comparison(self):
+        meta = dict(
+            game="amazons", factor=2, dataset_id="shard", model_id="net", count=1
+        )
+        ann.save(self.output, meta, reply())
+        identical = compare_search(self.output, self.output)
+        self.assertEqual(identical["different"], 0)
+        other = self.output.with_name("other.bin")
+        ann.save(other, meta, reply(actions=(8, 72)))
+        report = compare_search(self.output, other)
+        self.assertEqual(report["mean_tv"], 0.5)
+        self.assertEqual(report["choice_fraction"], 1)
+        win, loss = [self.path.with_name(name) for name in ("win", "loss")]
+        ann.save(win, meta, reply(proof=1))
+        ann.save(loss, meta, reply(proof=-1))
+        self.assertEqual(compare_search(other, win)["gained"], 1)
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            compare_search(win, loss)
+        different = self.output.with_name("different.bin")
+        ann.save(different, dict(meta, model_id="new"), reply())
+        with self.assertRaisesRegex(ValueError, "model_id"):
+            compare_search(self.output, different)
+
+    def test_workload_binds_budget_and_phase_but_ignores_order(self):
+        rows = {d.key: d.target for d in ann.decisions(self.path, "amazons")}
+        identify = reanalysis.workload_digest
+        self.assertEqual(identify(rows, 1), identify(dict(reversed(rows.items())), 1))
+        self.assertNotEqual(identify(rows, 1), identify(rows, 2))
+        changed = rows.copy()
+        changed[17, 111, 0] = changed.pop((17, 111, 1))
+        self.assertNotEqual(identify(rows, 1), identify(changed, 1))
+
+    def test_native_merge_restores_order_and_rejects_trailing_results(self):
+        expected = {(i, 110, 0): None for i in (9, 2, 7)}
+        workers = [io.BytesIO(reply(9) + reply(7)), io.BytesIO(reply(2))]
+        output = reanalysis.merge_frames(workers, expected)
+        self.assertEqual(list(ann.decode(output, "amazons")), list(expected))
+        for bad in (reply(7) + reply(9), reply(9), reply(9) + reply(7) + b"x"):
+            with self.assertRaises(ValueError):
+                reanalysis.merge_frames(
+                    [io.BytesIO(bad), io.BytesIO(reply(2))], expected
+                )
+
+    def test_short_unproven_search_requires_an_explicit_stop(self):
+        partial = ann.decode(reply(), "amazons")
+        with self.assertRaisesRegex(ValueError, "Unexplained"):
+            reanalysis.check_stops(partial, [{}])
+        report = dict(full=1, limited=[[17, 110, 0]])
+        self.assertEqual(reanalysis.check_stops(partial, [report]), 1)
+        with self.assertRaisesRegex(ValueError, "Invalid memory stop"):
+            reanalysis.check_stops(partial, [report, report])
 
     def test_invalid_worker_replies(self):
         for raw in (

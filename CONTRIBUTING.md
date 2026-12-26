@@ -16,7 +16,9 @@ cargo test --workspace --all-targets --locked
 cargo test --workspace --doc --locked
 cargo doc --workspace --no-deps --locked
 cargo build --release --workspace --locked
-ruff check training botzone games .github/scripts
+cargo build --release --locked --example reanalyze --example ataxx_reanalyze --example distill --example ataxx_selfplay --example trace
+ruff check training botzone games arena .github/scripts
+python -S -m unittest arena.test_duel
 python -S -m unittest discover -s botzone
 python -m unittest discover -s .github/scripts
 python -m unittest discover -s training
@@ -27,7 +29,7 @@ python -m training configs/ataxx.toml
 Without the optional Python dependencies, the neural tests are skipped.
 For model, export or inference changes, also run the
 [CPU training and parity example](docs/training.md#build-a-small-training-run).
-For player changes, run a [local pair](docs/arena.md#run-a-quick-pair)
+For player changes, run a [local pair](docs/arena.md#run-a-quick-amazons-pair)
 and check that neither bot forfeits. Build [single-file submissions](docs/botzone.md#build-a-submission)
 for both games with `--single-run` and `--persistent`. Use a new output
 directory for each build. The commands run offline without an installed Skill.

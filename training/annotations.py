@@ -5,13 +5,13 @@ import hashlib
 from itertools import groupby
 import json
 from pathlib import Path
+import tempfile
 import struct
-
-import numpy as np
 
 from . import ataxx, records
 from .generate import MAGIC, digest
-from .targets import SEARCH, Proof, Target, search_policy
+from .publish import publish
+from .targets import SEARCH, PackedTarget, Proof, Target, search_policy
 
 MAGIC_RESULT = b"CPRA01\0\0"
 SIZE = struct.Struct("<I")
@@ -26,22 +26,35 @@ class Decision:
     index: int
     phase: int
     played: int
-    target: Target | None
+    target: Target | PackedTarget | None
     empty: int
     opening: tuple[int, ...] = ()
+
+    def original(self):
+        if isinstance(self.target, PackedTarget):
+            return self.target.unpack()
+        return self.target
 
     @property
     def key(self):
         return self.game, self.index, self.phase
 
 
-def decisions(path, game):
+def decisions(path, game, *, compact=False, dataset_id=None, ordered=False):
     """Keep opening moves in replay order but label only searched decisions."""
     if game == "ataxx":
-        for gid, ply, played, planes, target in ataxx.turns(path):
+        for gid, ply, played, planes, target in ataxx.turns(
+            path, compact=compact, dataset_id=dataset_id, ordered=ordered
+        ):
             yield Decision(gid, ply, 0, played, target, planes[2].bit_count())
     elif game == "amazons":
-        for gid, us, them, walls, shooter, target in records.samples(path):
+        for gid, us, them, walls, shooter, target in records.samples(
+            path, compact=compact, dataset_id=dataset_id
+        ):
+            if ordered:
+                full = target.unpack() if compact else target
+                if full.actions != tuple(sorted(full.actions)):
+                    raise ValueError("Unexpected Amazons action order")
             phase = int(shooter < 64)
             index = 2 * walls.bit_count() + phase
             yield Decision(
@@ -134,13 +147,24 @@ def check_played(decision, row, result):
         raise ValueError("Search proof contradicts the played continuation")
 
 
-def save(path, info, payload):
+def save(path, info, payload, *, verify_inputs=None):
     header = json.dumps(info, sort_keys=True).encode("utf8")
     data = MAGIC_RESULT + SIZE.pack(len(header)) + header + payload
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("xb") as stream:
-        stream.write(data)
-        stream.write(hashlib.sha256(data).digest())
+    # A closed, verified temporary file is published without replacing
+    # a competing writer's result. No partial header is visible to the trainer.
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        staged = Path(folder) / "result"
+        checksum = hashlib.sha256(data).digest()
+        with staged.open("xb") as stream:
+            stream.write(data)
+            stream.write(checksum)
+        with staged.open("rb") as stream:
+            if stream.read(len(data)) != data or stream.read() != checksum:
+                raise ValueError("Written reanalysis file did not verify")
+        if verify_inputs:
+            verify_inputs()
+        publish(staged, path)
 
 
 def load(path):
@@ -170,16 +194,26 @@ def aligned(path, game, info, rows):
     """Yield matches in the trainer's row order, checking every key exactly once."""
     if info["game"] != game or info["dataset_id"] != digest(path):
         raise ValueError("Annotation source mismatch")
+    yield from match_replay(
+        decisions(path, game, dataset_id=info["dataset_id"]), info["factor"], rows
+    )
+
+
+def match_replay(replay, factor, rows, originals=None):
+    """Inspect all played continuations, including unselected neighbors."""
     found = 0
     index = 0
-    for _, group in groupby(decisions(path, game), key=lambda r: r.game):
+    for _, group in groupby(replay, key=lambda r: r.game):
         previous = None
         for decision in group:
             if decision.target is None:
                 continue
             annotation = rows.get(decision.key)
             if annotation:
-                validate(decision.target, annotation, info["factor"])
+                original = (
+                    decision.target if originals is None else originals[decision.key]
+                )
+                validate(original, annotation, factor)
                 yield index, decision, annotation
                 found += 1
             proof = annotation.proof if annotation else Proof.UNKNOWN
@@ -207,6 +241,8 @@ def aligned(path, game, info, rows):
 
 def mix_policy(source, row, fraction):
     """Mix normalized policies by action ID, keeping a proven move decisive."""
+    import numpy as np
+
     counts = np.asarray(source.policy_counts, dtype=np.float64)
     original = counts / counts.sum()
     if fraction == 0:
@@ -223,6 +259,8 @@ def mix_policy(source, row, fraction):
 
 def apply(shard, path, game, info, rows, fraction):
     """Update the in-memory training weights only, leaving cached rows untouched."""
+    import numpy as np
+
     for i, decision, annotation in aligned(path, game, info, rows):
         target = decision.target
         count = len(target.actions)

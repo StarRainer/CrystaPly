@@ -1,0 +1,100 @@
+"""Cross-check the offline loader, input expansion and policy projection."""
+
+import importlib.util
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+HAS_TORCH = all(importlib.util.find_spec(m) for m in ("numpy", "torch"))
+if HAS_TORCH:
+    import numpy as np
+    import torch
+    from games.ataxx.verify import index
+    from training import ataxx, records
+    from training.fit import Net, export, policy_value
+    from training.inference import Inference, load_export
+
+
+@unittest.skipUnless(HAS_TORCH, "install the neural extra to test inference")
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "weights.bin"
+
+    def test_all_formats_with_tail_and_padding(self):
+        for game, inputs in (("ataxx", 8), ("amazons", 8), ("amazons", 16)):
+            layout = ataxx if game == "ataxx" else records
+            ids = [1, index(0, 2), 7] if game == "ataxx" else [1, 64, 4096]
+            side = 7 if game == "ataxx" else 8
+            for context in (False, True):
+                with self.subTest(game=game, inputs=inputs, context=context):
+                    torch.manual_seed(55)
+                    model = Net(16, 1, inputs, context=context, game=game)
+                    if context:
+                        torch.nn.init.uniform_(model.context[0].weight, -0.1, 0.1)
+                    model.train()
+                    model(torch.randn(5, inputs, side, side))
+                    export(model, self.path)
+                    state = torch.get_rng_state()
+                    runner = Inference(
+                        self.path.read_bytes(), game, "torch-cpu", 4, fixed=True
+                    )
+                    self.assertTrue(torch.equal(state, torch.get_rng_state()))
+                    rng = np.random.default_rng(75)
+                    masks = rng.integers(0, 2**64, (4, inputs), dtype=np.uint64)
+                    masks[0, 0] = 1 << 63
+                    indices = np.array([ids, ids[::-1], ids, ids], dtype=np.uint16)
+                    indices[2, -1] = layout.PAD
+                    x = (
+                        (masks[..., None] >> np.arange(side * side, dtype=np.uint64))
+                        & 1
+                    ).astype(np.float32)
+                    x = torch.from_numpy(x.reshape(4, inputs, side, side))
+                    expected = model(x)
+                    projected = layout.symmetry_tables()[1][0][indices]
+                    logits, values = policy_value(
+                        expected,
+                        torch.from_numpy(projected),
+                        torch.from_numpy(indices == layout.PAD),
+                    )
+                    wanted = (
+                        torch.cat(((values / 2).tanh()[:, None], logits), 1)
+                        .detach()
+                        .numpy()
+                    )
+                    for s in (slice(None), slice(1, 2), slice(3, None, -1)):
+                        got, echo = runner.predict(masks[s], indices[s])
+                        np.testing.assert_array_equal(echo, indices[s])
+                        np.testing.assert_allclose(got, wanted[s], atol=2e-6)
+                    self.assertEqual(runner.report()["padding"], 3)
+
+    def test_reject_invalid_jump_duplicate_and_misplaced_padding(self):
+        export(Net(16, 1, 8, game="ataxx"), self.path)
+        runner = Inference(self.path.read_bytes(), "ataxx", "torch-cpu", 1)
+        for actions in ([49, 1], [1, 1], [ataxx.PAD, 1], [1, ataxx.PAD, 7]):
+            with self.assertRaisesRegex(ValueError, "projection"):
+                runner.predict(
+                    np.zeros((1, 8), dtype=np.uint64),
+                    np.array([actions], dtype=np.uint16),
+                )
+
+    def test_reject_malformed_weights_and_masks(self):
+        export(Net(16, 1, 8), self.path)
+        data = self.path.read_bytes()
+        for invalid in (
+            data[:-1],
+            data + b"x",
+            data[:-4] + struct.pack("<f", float("inf")),
+        ):
+            with self.assertRaises(ValueError):
+                load_export(invalid, "amazons")
+        with self.assertRaises(ValueError):
+            load_export(data, "ataxx")
+        runner = Inference(data, "amazons", "torch-cpu", 2)
+        with self.assertRaises(ValueError):
+            runner.predict(
+                np.zeros((2, 8), dtype=np.uint64),
+                np.full((2, 1), 65535, dtype=np.uint16),
+            )

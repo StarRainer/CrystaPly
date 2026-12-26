@@ -1,13 +1,17 @@
 //! Helpers shared by game-specific Rust self-play generators.
+#[path = "batch.rs"]
+pub mod batch;
 #[path = "targets.rs"]
 pub mod targets;
 
+use batch::{
+    Local, Scheduler, Task,
+    wire::{self, Layout},
+};
+use crystaply_engine::TreePosition;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    mpsc,
-};
+use std::sync::mpsc;
 
 pub fn next(state: &mut u64) -> u64 {
     *state = state
@@ -112,28 +116,28 @@ pub fn generate(
 ) -> std::io::Result<()> {
     let mut out = BufWriter::new(File::create_new(path)?);
     out.write_all(magic)?;
-    let counter = AtomicUsize::new(0);
     let began = std::time::Instant::now();
+    let workers = workers.min(games);
     std::thread::scope(|scope| -> std::io::Result<()> {
-        let (tx, rx) = mpsc::sync_channel(workers);
-        for _ in 0..workers.min(games) {
-            let tx = tx.clone();
-            let counter = &counter;
+        // Each producer can run at most one completed game ahead. A slow
+        // first game never changes the physical order of the shard.
+        let mut inputs = Vec::new();
+        for slot in 0..workers {
+            let (tx, rx) = mpsc::sync_channel(1);
+            inputs.push(rx);
             let play = &play;
             scope.spawn(move || {
-                loop {
-                    let i = counter.fetch_add(1, Ordering::Relaxed);
-                    if i >= games {
-                        break;
-                    }
+                for i in (slot..games).step_by(workers) {
                     if tx.send(play(start + i as u64)).is_err() {
                         break;
                     }
                 }
             });
         }
-        drop(tx);
-        for (i, game) in rx.iter().enumerate() {
+        for i in 0..games {
+            let game = inputs[i % workers]
+                .recv()
+                .map_err(|_| std::io::Error::other("generator exited early"))?;
             out.write_all(&game)?;
             if (i + 1) % 100 == 0 || i + 1 == games {
                 out.flush()?;
@@ -149,6 +153,137 @@ pub fn generate(
     })?;
     out.flush()?;
     Ok(())
+}
+
+pub trait Episode<P: TreePosition>: Task<P> {
+    fn finish(self) -> Vec<u8>;
+}
+
+pub struct Options {
+    pub path: String,
+    pub start: u64,
+    pub games: usize,
+    pub visits: u32,
+    pub workers: usize,
+    pub model: Option<Vec<u8>>,
+    pub sampling: Sampling,
+    backend: Vec<String>,
+}
+
+impl Options {
+    pub fn parse(usage: &'static str) -> batch::Result<Self> {
+        let mut args = std::env::args().skip(1);
+        let path = args.next().ok_or(usage)?;
+        let start = args.next().ok_or(usage)?.parse()?;
+        let games = args.next().ok_or(usage)?.parse()?;
+        let visits = args.next().ok_or(usage)?.parse()?;
+        let workers = args.next().ok_or(usage)?.parse()?;
+        if !valid_game_range(start, games) || visits == 0 || workers == 0 {
+            return Err(usage.into());
+        }
+        let mut rest: Vec<_> = args.collect();
+        let backend = rest
+            .iter()
+            .position(|v| matches!(v.as_str(), "--batch-cpu" | "--remote"))
+            .map(|i| rest.split_off(i))
+            .unwrap_or_default();
+        let (file, sampling) = Sampling::parse(rest.into_iter(), visits, usage)?;
+        if !backend.is_empty() && (workers != 1 || file.is_none()) {
+            return Err("batch generation requires a model and one worker".into());
+        }
+        let model = file.map(std::fs::read).transpose()?;
+        Ok(Self {
+            path,
+            start,
+            games,
+            visits,
+            workers,
+            model,
+            sampling,
+            backend,
+        })
+    }
+
+    pub fn batched(&self) -> bool {
+        !self.backend.is_empty()
+    }
+
+    pub fn generate_batches<P: TreePosition, T: Episode<P>>(
+        &self,
+        magic: &[u8; 8],
+        layout: Layout<P>,
+        evaluate: impl Fn(&P, &mut [(P::Action, f32)]) -> f32,
+        create: impl Fn(u64, u32, Sampling) -> T,
+    ) -> batch::Result<()> {
+        let model = self.model.as_ref().ok_or("missing batch teacher")?;
+        let mut out = BufWriter::new(File::create_new(&self.path)?);
+        out.write_all(magic)?;
+        let mut backend = self.backend.iter().cloned();
+        let end = self.start + self.games as u64;
+        let mut cursor = self.start;
+        // Include all retained episode buffers at their maximum encoded size,
+        // vector growth and the largest possible pre-conversion history.
+        let per_game = if layout.side == 7 {
+            401 * (15 + 6 * layout.max_actions) + 11
+        } else {
+            112 * (49 + 6 * layout.max_actions)
+        };
+        let retained = 3 * per_game + 32 * 1024;
+        let mut play = |start: u64, n: usize, pool: &mut Scheduler| {
+            if start != cursor
+                || !(1..=512).contains(&n)
+                || n as u64 > end - cursor
+                || n * retained > pool.memory
+            {
+                return Err("invalid or oversized generation window");
+            }
+            cursor += n as u64;
+            Ok((start..cursor)
+                .map(|id| create(id, self.visits, self.sampling))
+                .collect::<Vec<_>>())
+        };
+        match backend.next().as_deref() {
+            Some("--remote") => {
+                wire::serve(model, layout, &evaluate, backend, |frame, pool, channel| {
+                    let mut parts = std::str::from_utf8(frame)?.split_whitespace();
+                    let start = parts.next().ok_or("missing first game")?.parse()?;
+                    let count = parts.next().ok_or("missing game count")?.parse()?;
+                    if parts.next().is_some() {
+                        return Err("extra game arguments".into());
+                    }
+                    let mut episodes = play(start, count, pool)?;
+                    pool.run(&mut episodes, channel, count * retained)?;
+                    for game in episodes {
+                        out.write_all(&game.finish())?;
+                    }
+                    out.flush()?;
+                    Ok(frame.to_vec())
+                })?;
+            }
+            Some("--batch-cpu") => {
+                let mut pool = Scheduler::parse(&mut backend, layout.max_actions)?;
+                if backend.next().is_some() {
+                    return Err("invalid batch options".into());
+                }
+                let limit = pool.roots.min(512).min(pool.memory / retained / 2).max(1);
+                for start in (self.start..end).step_by(limit) {
+                    let count = limit.min((end - start) as usize);
+                    let mut episodes = play(start, count, &mut pool)?;
+                    pool.run(&mut episodes, &mut Local(&evaluate), count * retained)?;
+                    for game in episodes {
+                        out.write_all(&game.finish())?;
+                    }
+                }
+                eprintln!("{}", pool.stats.report());
+            }
+            _ => return Err("missing generation backend".into()),
+        }
+        if cursor != end {
+            return Err("incomplete generation".into());
+        }
+        out.flush()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

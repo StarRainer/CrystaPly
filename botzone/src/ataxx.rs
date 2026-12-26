@@ -5,8 +5,8 @@ mod settings;
 
 use settings::PlayerConfig;
 
-use crystaply_ataxx::{Board, Turn, neural::Evaluator};
-use crystaply_engine::{Puct, policy_search};
+use crystaply_ataxx::{Action, Board, Turn, neural::Evaluator};
+use crystaply_engine::{PolicySession, Puct, Simulations, policy_search};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -28,30 +28,55 @@ fn choose(
         evaluator.evaluate(b, a)
     })
     .ok_or("no legal Ataxx move")?;
-    let (from, to) = board
-        .coordinates(result.path[0])
-        .ok_or("invalid search result")?;
+    coordinates(&board, result.path[0])
+}
+
+fn coordinates(board: &Board, action: Action) -> Result<Turn, &'static str> {
+    let (from, to) = board.coordinates(action).ok_or("invalid search result")?;
     Ok(Turn { from, to })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
+    let config = PlayerConfig::load()?;
+    let reuse = config.reuse_tree();
     let PlayerConfig {
         model,
         settings,
         keep_running,
-    } = PlayerConfig::load()?;
+    } = config;
     let evaluator = match model {
         Some(bytes) => Evaluator::load(&bytes)?,
         None => Evaluator::default(),
     };
+    let mut session = reuse.then(|| {
+        PolicySession::new(settings.search, |b: &Board, a: &mut [(Action, f32)]| {
+            evaluator.evaluate(b, a)
+        })
+    });
     protocol::play(
         io::stdin().lock(),
         io::stdout().lock(),
         start,
         keep_running,
         apply_line,
-        |board, clock| {
+        |board, clock, history: Option<[Turn; 2]>| {
+            if let Some(session) = &mut session {
+                // apply_line checked the source before collapsing equivalent clones.
+                let actions = history.map(|turns| {
+                    turns.map(|m| Action::from_squares(m.from, m.to).expect("validated turn"))
+                });
+                let path = actions.as_ref().map_or(&[][..], |a| a.as_slice());
+                let turn = session
+                    .search(
+                        board.clone(),
+                        path,
+                        settings.budget.saturating_sub(clock.elapsed()),
+                        Simulations::New(u32::MAX),
+                    )
+                    .ok_or("no legal Ataxx move")?;
+                return coordinates(&board, turn.result.path[0]);
+            }
             choose(
                 board,
                 settings.budget.saturating_sub(clock.elapsed()),
@@ -75,7 +100,7 @@ mod tests {
             Instant::now(),
             keep,
             apply_line,
-            |board, _| {
+            |board, _, _| {
                 choose(
                     board,
                     Duration::ZERO,
@@ -116,6 +141,41 @@ mod tests {
             }
             assert_eq!(run(&requests, true).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn only_validated_turns_are_passed_to_subtree_matching() {
+        let mut rounds = 0;
+        protocol::play(
+            "1\n-1 -1 -1 -1\n6 0 5 1\n".as_bytes(),
+            Vec::new(),
+            Instant::now(),
+            true,
+            apply_line,
+            |board, _, history: Option<[Turn; 2]>| {
+                rounds += 1;
+                if rounds == 1 {
+                    assert_eq!(history, None);
+                    "0 0 1 0".parse()
+                } else {
+                    let [own, reply] = history.unwrap();
+                    assert_eq!(own.to_string(), "0 0 1 0");
+                    assert_eq!(reply.to_string(), "6 0 5 1");
+                    let clone = |from| {
+                        Action::from_squares(from, "0 0 1 1".parse::<Turn>().unwrap().to).unwrap()
+                    };
+                    assert_eq!(clone(own.from), clone(own.to));
+                    assert!(apply_line(board.clone(), "2 0 1 1", false).is_err());
+                    assert_eq!(
+                        apply_line(board.clone(), "0 0 1 1", false),
+                        apply_line(board, "1 0 1 1", false)
+                    );
+                    "1 0 1 1".parse()
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(rounds, 2);
     }
 
     #[test]

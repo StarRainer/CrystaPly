@@ -40,6 +40,12 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
+      - name: Exercise offline inference frames with real workers
+        shell: bash
+        run: |
+          cargo build --release --locked --example reanalyze --example ataxx_reanalyze \
+            --example distill --example ataxx_selfplay
+          python -S -m unittest -v training.test_wire training.test_generate arena.test_duel
       - name: Build and exercise both Botzone players offline
         shell: bash
         run: |
@@ -79,7 +85,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install ruff==0.14.14
-      - run: ruff check training botzone games .github/scripts
+      - run: ruff check training botzone games arena .github/scripts
       - name: Check the standard-library-only installation
         run: |
           python -S -m unittest discover -s training
@@ -124,9 +130,20 @@ jobs:
           examples=target/release/examples
           check_reanalysis() {
             local game=$1 dir=$2 model=$3 prefix=$4
+            local generator=distill
+            if [[ "$game" == ataxx ]]; then generator=ataxx_selfplay; fi
+            python -m training.generate "$game" "$dir/remote" --generator "$examples/$generator" \
+              --model "$model/best.bin" --backend torch-cpu --check-inference \
+              --games 7 --visits 3 --active-roots 5 --batch-size 4 --start 18
             local options=("$game" "$dir" --worker "$examples/${prefix}reanalyze"
                            --model "$model/best.bin" --samples 40 --seed 7 --sampling stratified)
             python -m training.reanalysis "${options[@]}" --factor 1 --verify --output "$dir/check.bin"
+            python -m training.reanalysis "${options[@]}" --factor 1 --verify --backend batch-cpu \
+              --batch-size 7 --active-roots 11 --output "$dir/batched.bin"
+            python -m training.compare_search "$dir/check.bin" "$dir/batched.bin" --exact
+            python -m training.reanalysis "${options[@]}" --factor 1 --backend torch-cpu \
+              --batch-size 16 --check-inference --output "$dir/external.bin"
+            python -m training.compare_search "$dir/check.bin" "$dir/external.bin"
             python -m training.reanalysis "${options[@]}" --factor 4 --workers 2 --output "$dir/deeper.bin"
             python -m training.fit --game "$game" "$dir/selfplay.bin" --device cpu --epochs 1 \
               --resume "$model/best.pt" --reanalysis "$dir/deeper.bin" --policy-mix 0.5 --output "$dir/run"
@@ -134,6 +151,9 @@ jobs:
           }
           check_reanalysis amazons target/az-games target/demo ""
           check_reanalysis ataxx target/ax-games target/ataxx ataxx_
+          cargo build --release --locked --example trace
+          printf '0 0 1 1\n6 0 5 1\n1 1 2 2\n' | "$examples/trace" ataxx target/ataxx/best.bin reuse new 64 --verify
+          printf '2 0 0 0 2 0\n2 7 0 7 2 7\n0 0 1 0 0 0\n' | "$examples/trace" amazons target/demo/best.bin reuse total 64 --verify
       - name: Package the generated neural players with separate storage files
         run: |
           echo '{"CRYSTAPLY_PUCT_EXPLORATION":1,"CRYSTAPLY_PUCT_FPU":0,"CRYSTAPLY_TIME_MS":10}' > target/runtime.json
@@ -143,3 +163,7 @@ jobs:
             python -S -m botzone.package --game Ataxx --"$mode" --out "target/neural-ataxx-$mode" \
               --model target/next/best.bin --runtime target/runtime.json --data-version ci
           done
+          python -S -m botzone.package --game Amazons --persistent --reuse-tree --out target/reuse-amazons \
+            --model target/context/best.bin --runtime target/runtime.json --data-version ci
+          python -S -m botzone.package --game Ataxx --persistent --reuse-tree --out target/reuse-ataxx \
+            --model target/next/best.bin --runtime target/runtime.json --data-version ci

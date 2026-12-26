@@ -1,75 +1,132 @@
 //! Generate complete Ataxx games. The reader can reconstruct every legal
 //! mask, including circular-move bans, without trusting stored bitboards.
-use crystaply_ataxx::{Board, Player, neural::Evaluator};
+use crystaply_ataxx::{Action, Board, Player, neural::Evaluator};
 use crystaply_engine::{Game, TreePosition};
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
-use selfplay::{Sampling, next, targets::SearchTarget};
+use selfplay::{
+    Episode, Sampling,
+    batch::{Task, wire::Layout},
+    next,
+    targets::SearchTarget,
+};
+#[path = "support/layout.rs"]
+mod layout;
+
+struct Match {
+    board: Board,
+    data: Vec<u8>,
+    rng: u64,
+    visits: u32,
+    sampling: Sampling,
+}
+
+impl Match {
+    fn new(id: u64, visits: u32, sampling: Sampling) -> Self {
+        let mut rng = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(31);
+        let opening = (next(&mut rng) >> 61) as u16;
+        let mut board = Board::default();
+        let mut data = id.to_le_bytes().to_vec();
+        data.extend_from_slice(&[0; 3]);
+        while board.ply() < opening && board.outcome().is_none() {
+            let played = board.sample(next(&mut rng)).unwrap();
+            data.extend_from_slice(&(played.policy_index() as u16).to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            board = board.advance(played);
+        }
+        Self {
+            board,
+            data,
+            rng,
+            visits,
+            sampling,
+        }
+    }
+}
+
+impl Task<Board> for Match {
+    fn next(&mut self) -> Option<(Board, u32)> {
+        if self.board.outcome().is_some() {
+            return None;
+        }
+        let budget =
+            self.sampling
+                .budget(usize::from(self.board.ply()), self.visits, &mut self.rng);
+        Some((self.board.clone(), budget))
+    }
+
+    fn accept(&mut self, target: SearchTarget<Action>, _: std::time::Duration) {
+        // Proven Ataxx moves consume no sampling randomness.
+        let played = if target.proof.is_some() {
+            target.best_action
+        } else {
+            self.sampling.select(
+                usize::from(self.board.ply()),
+                &target.root.actions,
+                &mut self.rng,
+            )
+        };
+        self.data
+            .extend_from_slice(&(played.policy_index() as u16).to_le_bytes());
+        target.write_header(&mut self.data, |a| a.policy_index() as u16);
+        for (act, count) in target.root.actions {
+            self.data
+                .extend_from_slice(&(act.policy_index() as u16).to_le_bytes());
+            self.data.extend_from_slice(&count.to_le_bytes());
+        }
+        self.board = self.board.advance(played);
+    }
+}
+
+impl Episode<Board> for Match {
+    fn finish(mut self) -> Vec<u8> {
+        let score = self.board.outcome().expect("finished game") as i8;
+        let black = if self.board.to_move() == Player::Black {
+            score
+        } else {
+            -score
+        };
+        self.data[8..10].copy_from_slice(&self.board.ply().to_le_bytes());
+        self.data[10] = (black + 1) as u8;
+        self.data
+    }
+}
 
 fn game(id: u64, visits: u32, eval: &Evaluator, sampling: Sampling) -> Vec<u8> {
-    let mut rng = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(31);
-    let opening = (next(&mut rng) >> 61) as u16;
-    let mut board = Board::default();
-    let mut bytes = id.to_le_bytes().to_vec();
-    bytes.extend_from_slice(&[0; 3]);
-    while board.outcome().is_none() {
-        let (played, target) = if board.ply() < opening {
-            (board.sample(next(&mut rng)).unwrap(), None)
-        } else {
-            let turn = usize::from(board.ply());
-            let budget = sampling.budget(turn, visits, &mut rng);
-            let target = SearchTarget::search(board.clone(), budget, |b, a| eval.evaluate(b, a));
-            let played = if target.proof.is_some() {
-                target.best_action
-            } else {
-                sampling.select(turn, &target.root.actions, &mut rng)
-            };
-            (played, Some(target))
-        };
-        bytes.extend_from_slice(&(played.policy_index() as u16).to_le_bytes());
-        if let Some(target) = target {
-            target.write_header(&mut bytes, |a| a.policy_index() as u16);
-            for (act, count) in target.root.actions {
-                bytes.extend_from_slice(&(act.policy_index() as u16).to_le_bytes());
-                bytes.extend_from_slice(&count.to_le_bytes());
-            }
-        } else {
-            bytes.extend_from_slice(&0_u16.to_le_bytes());
-        }
-        board = board.advance(played);
+    let mut game = Match::new(id, visits, sampling);
+    while let Some((board, budget)) = game.next() {
+        let target = SearchTarget::search(board, budget, |b, a| eval.evaluate(b, a));
+        game.accept(target, std::time::Duration::ZERO);
     }
-    let score = board.outcome().unwrap() as i8;
-    let black = if board.to_move() == Player::Black {
-        score
-    } else {
-        -score
-    };
-    bytes[8..10].copy_from_slice(&board.ply().to_le_bytes());
-    bytes[10] = (black + 1) as u8;
-    bytes
+    game.finish()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let usage = "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] \
-                 [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]";
-    let path = args.next().ok_or(usage)?;
-    let start: u64 = args.next().ok_or(usage)?.parse()?;
-    let games: usize = args.next().ok_or(usage)?.parse()?;
-    let visits: u32 = args.next().ok_or(usage)?.parse()?;
-    let workers: usize = args.next().ok_or(usage)?.parse()?;
-    let (path_model, sampling) = Sampling::parse(args, visits, usage)?;
-    if !selfplay::valid_game_range(start, games) || visits == 0 || workers == 0 {
-        return Err(usage.into());
-    }
-    let evaluator = match path_model {
-        Some(file) => Evaluator::load(&std::fs::read(file)?)?,
+    let options = selfplay::Options::parse(
+        "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
+    )?;
+    let evaluator = match &options.model {
+        Some(bytes) => Evaluator::load(bytes)?,
         None => Evaluator::default(),
     };
-    selfplay::generate(path, b"CPAX02\0\0", start, games, workers, |id| {
-        game(id, visits, &evaluator, sampling)
-    })?;
+    let magic = b"CPAX02\0\0";
+    if options.batched() {
+        return options.generate_batches(
+            magic,
+            layout::layout(options.model.as_deref().unwrap()),
+            |b, a| evaluator.evaluate(b, a),
+            Match::new,
+        );
+    }
+    selfplay::generate(
+        options.path,
+        magic,
+        options.start,
+        options.games,
+        options.workers,
+        |id| game(id, options.visits, &evaluator, options.sampling),
+    )?;
     Ok(())
 }
 
