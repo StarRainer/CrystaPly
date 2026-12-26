@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from training import generate
+from training import batching, generate
 from training.test_wire import EXAMPLES, weights
 
 
@@ -139,6 +139,32 @@ class Generation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "root evaluations"):
             generate.check_external(report, 3, args)
 
+    def test_terminal_random_opening_has_no_evaluations(self):
+        for count in (1, 2):
+            reports = []
+            for backend in ("cpu", "batch-cpu"):
+                args = self.options(backend=backend)
+                args.start, args.games = 123, count
+                args.directory = args.directory / str(count)
+                reports.append(generate.generate(args))
+            cpu, batched = reports
+            self.assertEqual(cpu["dataset_id"], batched["dataset_id"])
+            self.assertEqual(cpu["stats"], batched["stats"])
+            self.assertEqual(batched["stats"]["decisions"] == 0, count == 1)
+            scheduler = batched["report"]["scheduler"]
+            self.assertEqual(scheduler["evaluations"] == 0, count == 1)
+            with self.assertRaisesRegex(ValueError, "accounting"):
+                batching.check_scheduler(scheduler, args, 1, 2 - count)
+
+    def test_zero_search_still_requires_a_complete_report(self):
+        args = self.options(backend="cuda")
+        empty = {"batch_sizes": {}, "evaluations": 0, "peak_reserved": 0}
+        report = {"wire": {"roots": 0}, "scheduler": empty}
+        generate.check_external(report, 0, args)
+        for invalid in ({}, empty | {"peak_reserved": 1}, empty | {"evaluations": 1}):
+            with self.assertRaisesRegex(ValueError, "accounting"):
+                generate.check_external(report | {"scheduler": invalid}, 0, args)
+
     def test_old_worker_cannot_claim_batched_search(self):
         args = self.options(backend="batch-cpu")
         for raw in (
@@ -147,7 +173,7 @@ class Generation(unittest.TestCase):
             b'{"batch_sizes":{"2":1},"evaluations":1,"peak_reserved":1024}',
         ):
             with self.assertRaises(ValueError):
-                generate.batch_report(raw, args, 1)
+                batching.batch_report(raw, args, 1)
 
     def test_remote_checks_the_full_window_sequence(self):
         args = self.options(backend="cuda")

@@ -11,8 +11,8 @@ import time
 from .batching import (
     REMOTE,
     add_options,
-    batch_report,
     check_external,
+    check_scheduler,
     limits,
     remote,
     scheduler_options,
@@ -137,7 +137,7 @@ def run_generator(args, cmd, info):
     if args.backend == "batch-cpu":
         cmd.extend(["--batch-cpu", *limits(args, 1)])
         result = subprocess.run(cmd, check=True, stderr=subprocess.PIPE)
-        return {"scheduler": batch_report(result.stderr, args, 1)}
+        return {"scheduler": json.loads(result.stderr)}
     subprocess.run(cmd, check=True)
     return {}
 
@@ -202,8 +202,11 @@ def generate(args):
         finished = time.perf_counter()
         info["dataset_id"] = digest(shard)
         info["stats"] = inspect_games(shard, info)
+        decisions = info["stats"]["decisions"]
         if args.backend in REMOTE:
-            check_external(info["report"], info["stats"]["decisions"], args)
+            check_external(info["report"], decisions, args)
+        elif args.backend == "batch-cpu":
+            check_scheduler(info["report"]["scheduler"], args, 1, decisions)
         info["generation_seconds"] = finished - started
         info["validation_seconds"] = time.perf_counter() - finished
         record = stage / "manifest.json"

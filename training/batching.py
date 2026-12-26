@@ -83,7 +83,20 @@ def batch_report(raw, args, workers):
     if not raw:
         raise ValueError("Missing batch worker report")
     report = json.loads(raw)
-    sizes = report.get("batch_sizes", {})
+    check_scheduler(report, args, workers)
+    return report
+
+
+def check_scheduler(report, args, workers, decisions=1):
+    """A search always evaluates its root. Random openings may need no search."""
+    sizes = report.get("batch_sizes")
+    peak = report.get("peak_reserved")
+    if (
+        not isinstance(sizes, dict)
+        or type(peak) is not int
+        or type(report.get("evaluations")) is not int
+    ):
+        raise ValueError("Incomplete batch worker accounting")
     total = 0
     for key, count in sizes.items():
         width = int(key)
@@ -95,22 +108,19 @@ def batch_report(raw, args, workers):
             raise ValueError("Invalid batch histogram")
         total += width * count
     if (
-        not total
-        or total != report.get("evaluations")
-        or not 0
-        < report.get("peak_reserved", 0)
-        <= (args.tree_mib // workers) * 1024**2
+        total != report["evaluations"]
+        or total < decisions
+        or (not decisions and (total or peak))
+        or (decisions and not 0 < peak <= (args.tree_mib // workers) * 1024**2)
     ):
         raise ValueError("Unexpected batch worker accounting")
-    return report
 
 
 def check_external(report, decisions, args):
     """Count observed root requests independently of the worker summary."""
     if report.get("wire", {}).get("roots") != decisions:
         raise ValueError("Missing or extra external root evaluations")
-    if decisions:
-        batch_report(json.dumps(report["scheduler"]), args, 1)
+    check_scheduler(report["scheduler"], args, 1, decisions)
 
 
 def scheduler_options(args):
