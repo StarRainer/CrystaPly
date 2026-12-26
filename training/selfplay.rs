@@ -1,4 +1,7 @@
 //! Helpers shared by game-specific Rust self-play generators.
+#[path = "targets.rs"]
+pub mod targets;
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::sync::{

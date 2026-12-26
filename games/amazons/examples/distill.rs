@@ -3,14 +3,14 @@ use crystaply_amazons::{
     Action, Board, Square,
     neural::{Predictor, load_model},
 };
-use crystaply_engine::{Game, Puct, TreePosition, Uct, Visits, policy_search, tree_policy};
+use crystaply_engine::{Game, Outcome, Puct, TreePosition, Uct, policy_search, tree_policy};
 use std::time::Duration;
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
-use selfplay::{Sampling, next};
+use selfplay::{Sampling, next, targets::SearchTarget};
 
-fn encode(bytes: &mut Vec<u8>, board: Board, id: u64, target: &Visits<Action>) -> usize {
+fn encode(bytes: &mut Vec<u8>, board: Board, id: u64, target: &SearchTarget<Action>) -> usize {
     let (a, b, obstacles, shooter) = board.planes();
     for bits in [id, a, b, obstacles] {
         bytes.extend_from_slice(&bits.to_le_bytes());
@@ -18,9 +18,9 @@ fn encode(bytes: &mut Vec<u8>, board: Board, id: u64, target: &Visits<Action>) -
     bytes.push(shooter.map(Square::index).unwrap_or(64));
     let offset = bytes.len();
     bytes.push(0);
-    bytes.extend_from_slice(&(target.actions.len() as u16).to_le_bytes());
-    bytes.extend_from_slice(&target.value.to_le_bytes());
-    for &(action, visits) in &target.actions {
+    bytes.extend_from_slice(&(target.root.actions.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(&target.root.value.to_le_bytes());
+    for (action, visits) in target.policy() {
         let (src, dst) = action.policy_indices();
         bytes.extend_from_slice(&[src, dst]);
         bytes.extend_from_slice(&visits.to_le_bytes());
@@ -28,7 +28,7 @@ fn encode(bytes: &mut Vec<u8>, board: Board, id: u64, target: &Visits<Action>) -
     offset
 }
 
-type Teacher = dyn Fn(Board, u32, u64) -> Visits<Action> + Sync;
+type Teacher = dyn Fn(Board, u32, u64) -> SearchTarget<Action> + Sync;
 
 fn neural_teacher(model: Box<dyn Predictor>) -> Box<Teacher> {
     Box::new(move |board, visits, _| {
@@ -46,13 +46,7 @@ fn neural_teacher(model: Box<dyn Predictor>) -> Box<Teacher> {
             },
         )
         .unwrap();
-        let mut target = result.root;
-        if result.solved > 0 {
-            for (action, count) in &mut target.actions {
-                *count = u32::from(*action == result.path[0]);
-            }
-        }
-        target
+        SearchTarget::from_policy(result, visits)
     })
 }
 
@@ -81,7 +75,12 @@ fn game(id: u64, visits: u32, teacher: &Teacher, sampling: Sampling) -> Vec<u8> 
         } else {
             let budget = budget(sampling, ply, visits, &mut rng);
             let target = teacher(board, budget, next(&mut rng));
-            let action = sampling.select(ply / 2, &target.actions, &mut rng);
+            // Keep the sampler's RNG stream even when the proof forces a win.
+            let action = if target.proof == Some(Outcome::Win) {
+                sampling.select(ply / 2, &[(target.best_action, 1)], &mut rng)
+            } else {
+                sampling.select(ply / 2, &target.root.actions, &mut rng)
+            };
             positions.push((encode(&mut bytes, board, id, &target), board.to_move()));
             action
         };
@@ -107,7 +106,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let teacher: Box<Teacher> = if let Some(path) = model {
         neural_teacher(load_model(&std::fs::read(path)?)?)
     } else {
-        Box::new(|board, visits, seed| tree_policy(board, visits, Uct::default(), seed).unwrap())
+        Box::new(|board, budget, seed| {
+            let root = tree_policy(board, budget, Uct::default(), seed).unwrap();
+            let best_action = root.actions.iter().max_by_key(|entry| entry.1).unwrap().0;
+            SearchTarget {
+                root,
+                best_action,
+                proof: None,
+                budget,
+            }
+        })
     };
     if games == 0 || visits == 0 || workers == 0 || start.checked_add(games as u64).is_none() {
         return Err(usage.into());
