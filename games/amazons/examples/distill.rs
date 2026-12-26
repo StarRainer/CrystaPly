@@ -3,8 +3,7 @@ use crystaply_amazons::{
     Action, Board, Square,
     neural::{Predictor, load_model},
 };
-use crystaply_engine::{Game, Outcome, Puct, TreePosition, Uct, policy_search, tree_policy};
-use std::time::Duration;
+use crystaply_engine::{Game, Outcome, TreePosition, Uct, tree_policy};
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
@@ -38,21 +37,7 @@ type Teacher = dyn Fn(Board, u32, u64) -> SearchTarget<Action> + Sync;
 
 fn neural_teacher(model: Box<dyn Predictor>) -> Box<Teacher> {
     Box::new(move |board, visits, _| {
-        let result = policy_search(
-            board,
-            Duration::MAX,
-            visits,
-            Puct::default(),
-            |pos, actions| {
-                let pred = model.predict(pos);
-                for (action, logit) in actions {
-                    *logit = pred.logit(*action);
-                }
-                pred.value
-            },
-        )
-        .unwrap();
-        SearchTarget::from_policy(result, visits)
+        SearchTarget::search(board, visits, |pos, actions| model.evaluate(pos, actions))
     })
 }
 

@@ -1,6 +1,7 @@
 //! One search decision, viewed by the player at the root. The game owns
 //! action encoding, sampling and the final result of the played game.
-use crystaply_engine::{Outcome, PolicyResult, Visits};
+use crystaply_engine::{Outcome, PolicyResult, Puct, TreePosition, Visits, policy_search};
+use std::time::Duration;
 
 pub struct SearchTarget<A> {
     pub root: Visits<A>,
@@ -11,7 +12,18 @@ pub struct SearchTarget<A> {
 }
 
 impl<A: Copy> SearchTarget<A> {
-    pub fn from_policy(result: PolicyResult<A>, budget: u32) -> Self {
+    /// The self-play teacher and the offline worker use identical fixed-visit search.
+    pub fn search<P: TreePosition<Action = A>>(
+        board: P,
+        budget: u32,
+        eval: impl FnMut(&P, &mut [(A, f32)]) -> f32,
+    ) -> Self {
+        let result = policy_search(board, Duration::MAX, budget, Puct::default(), eval)
+            .expect("expected a nonterminal replay position");
+        Self::from_policy(result, budget)
+    }
+
+    fn from_policy(result: PolicyResult<A>, budget: u32) -> Self {
         let proof = match (result.solved, result.proven_draw) {
             (1, false) => Some(Outcome::Win),
             (-1, false) => Some(Outcome::Loss),

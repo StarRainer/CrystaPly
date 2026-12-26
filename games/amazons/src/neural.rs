@@ -7,6 +7,15 @@ use crystaply_engine::neural::{LoadModel, Projection, Residual};
 /// Width-independent inference for a frozen network shared by CPU workers.
 pub trait Predictor: Sync {
     fn predict(&self, board: &Board) -> Prediction;
+
+    /// Project predictions onto the current legal actions for PUCT.
+    fn evaluate(&self, board: &Board, actions: &mut [(Action, f32)]) -> f32 {
+        let prediction = self.predict(board);
+        for (action, logit) in actions {
+            *logit = prediction.logit(*action);
+        }
+        prediction.value
+    }
 }
 
 /// Select the compiled width from the file header once. Each network keeps
