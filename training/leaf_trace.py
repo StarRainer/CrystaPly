@@ -152,4 +152,5 @@ def load_trace(path, model):
         or info["checked"] != (rows if checked else 0)
     ):
         raise ValueError("Incomplete leaf trace")
+    info["trace_id"] = data[-32:].hex()
     return info, requests

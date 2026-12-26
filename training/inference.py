@@ -212,13 +212,7 @@ class Inference:
         self.depth = 1
         self.pending = {}
         self.streams = None
-        self.sizes = {}
-        self.timings = dict(
-            upload=0.0, forward=0.0, download=0.0, setup=0.0, evaluate=0.0
-        )
-        self.order = hashlib.sha256()
-        self.actual = 0
-        self.padded = 0
+        self.reset_metrics()
         self.side = 7 if game == "ataxx" else 8
         layout = ataxx if game == "ataxx" else records
         self.columns = layout.MAX_ACTIONS
@@ -243,6 +237,17 @@ class Inference:
         self.valid_id[self.pad] = True
         self.mapping = torch.as_tensor(mapping, device=self.device)
         self._slot(batch_size)
+
+    def reset_metrics(self):
+        if self.pending:
+            raise ValueError("Drain all lanes before resetting metrics")
+        self.sizes = {}
+        self.timings = dict(
+            upload=0.0, forward=0.0, download=0.0, setup=0.0, evaluate=0.0
+        )
+        self.order = hashlib.sha256()
+        self.actual = 0
+        self.padded = 0
 
     def _slot(self, n, lane=0):
         key = n, lane

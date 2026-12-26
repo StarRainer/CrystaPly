@@ -1,6 +1,7 @@
 """Test the private replay format without a GPU or saved games."""
 
 import hashlib
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -14,6 +15,7 @@ def write_sample(path, game="ataxx", *, last_tree=3, checked=True):
     model = weights(game)
     layout = Layout.inspect(model, game)
     stage = path.with_name("staged")
+    order = hashlib.sha256()
     with stage.open("xb") as out:
         record = Recorder(out)
         for i, (window, trees, seq) in enumerate(
@@ -23,6 +25,8 @@ def write_sample(path, game="ataxx", *, last_tree=3, checked=True):
             frame += b"".join(ROW.pack(t, seq, 1, j) for j, t in enumerate(trees))
             frame += b"\x01\x00" * len(trees) + bytes(8 * layout.planes * len(trees))
             batch = Batch.parse(frame, layout, i, 2)
+            order.update(frame)
+            order.update(struct.pack("<III", 2, layout.planes, layout.columns))
             record(window, 100 * i, frame, zeros(batch))
     info = dict(
         game=game,
@@ -37,7 +41,7 @@ def write_sample(path, game="ataxx", *, last_tree=3, checked=True):
         worker_reports=[
             dict(
                 wire=dict(batches=3, checked=4 if checked else 0),
-                inference=dict(rows=4, layout_digest="unused"),
+                inference=dict(rows=4, layout_digest=order.hexdigest()),
             )
         ],
     )
