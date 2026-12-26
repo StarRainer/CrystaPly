@@ -156,7 +156,7 @@ def scheduler_options(args):
     } | {"check_inference": requires_reference(args)}
 
 
-def remote(args, model_id, command, payload, *, generation=False):
+def remote(args, model_id, command, payload, *, generation=False, trace=None):
     """Keep the outer process responsive even if CUDA or a pipe hangs."""
     cmd = [
         *map(str, command),
@@ -167,6 +167,7 @@ def remote(args, model_id, command, payload, *, generation=False):
     config = dict(
         game=args.game,
         generation=generation,
+        trace=str(trace) if trace is not None else None,
         cmd=cmd,
         model=str(args.model),
         model_id=model_id,

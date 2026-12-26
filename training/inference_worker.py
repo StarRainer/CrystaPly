@@ -1,5 +1,6 @@
 """Private child entry point. Only the supervisor publishes completed output."""
 
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -7,6 +8,7 @@ import sys
 from threading import Thread
 import time
 
+from .leaf_trace import Recorder
 from .supervisor import drain, start_worker
 from .wire import exchange, replay_windows
 
@@ -39,7 +41,11 @@ def run(root, progress):
     reader = Thread(target=drain, args=(proc.stderr, errors), daemon=True)
     reader.start()
     try:
-        with (root / "result").open("xb") as out:
+        with ExitStack() as files:
+            out = files.enter_context((root / "result").open("xb"))
+            record = None
+            if config.get("trace"):
+                record = Recorder(files.enter_context(Path(config["trace"]).open("xb")))
             wire = exchange(
                 proc.stdout,
                 proc.stdin,
@@ -50,6 +56,7 @@ def run(root, progress):
                 runner.evaluate,
                 out.write,
                 progress,
+                record=record,
             )
         if proc.wait(timeout=5) != 0:
             raise RuntimeError("Search worker exited after its last frame")

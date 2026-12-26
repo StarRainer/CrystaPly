@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import json
 import secrets
 import struct
+import time
 
 from .model_format import inspect_model
 
@@ -103,7 +104,49 @@ def replay_windows(payload):
         yield b"".join(lines[i : i + MAX_GAMES])
 
 
-def exchange(source, sink, model, game, windows, limit, evaluate, consume, progress):
+class LeafLedger:
+    """Track request identity across ordered windows, including empty ones."""
+
+    def __init__(self):
+        self.sequences = {}
+        self.last_tree = self.batches = self.roots = 0
+
+    def close_window(self):
+        self.roots += len(self.sequences)
+        self.last_tree = max(self.sequences, default=self.last_tree)
+        self.sequences.clear()
+
+    def accept(self, batch):
+        self.batches += 1
+        # Local proofs can skip sequence numbers. A new tree always
+        # starts with expansion, and IDs never survive a closed window.
+        for i, (tree, seq, _, row) in enumerate(
+            ROW.iter_unpack(batch.tokens[BATCH.size :])
+        ):
+            previous = self.sequences.get(tree)
+            if (
+                tree <= self.last_tree
+                or row != i
+                or (seq != 0 if previous is None else seq <= previous[0])
+                or (previous is not None and previous[1] == self.batches)
+            ):
+                raise ValueError("Stale or duplicate tree request")
+            self.sequences[tree] = (seq, self.batches)
+
+
+def exchange(
+    source,
+    sink,
+    model,
+    game,
+    windows,
+    limit,
+    evaluate,
+    consume,
+    progress,
+    *,
+    record=None,
+):
     """Drive the worker to its unique end frame and EOF. Caller checks exit."""
     layout = Layout.inspect(model, game)
     job = secrets.randbelow(2**64 - 1) + 1
@@ -112,10 +155,10 @@ def exchange(source, sink, model, game, windows, limit, evaluate, consume, progr
     if receive(source, job) != (b"K", descriptor):
         raise ValueError("Worker model or layout mismatch")
     progress()
-    batches = count = last_tree = roots = 0
+    ledger = LeafLedger()
+    count = 0
     histogram = {}
     for count, window in enumerate(windows, start=1):
-        sequences = {}
         serial = NUMBER.pack(count)
         send(sink, b"W", job, serial + window)
         send(sink, b"G", job, serial)
@@ -124,32 +167,22 @@ def exchange(source, sink, model, game, windows, limit, evaluate, consume, progr
             if kind == b"A":
                 if not frame or receive(source, job) != (b"D", serial):
                     raise ValueError("Incomplete work window")
-                roots += len(sequences)
-                last_tree = max(sequences, default=last_tree)
+                ledger.close_window()
                 consume(frame)
                 progress()
                 break
             if kind != b"E":
                 raise ValueError("Unexpected reply from search worker")
-            batches += 1
-            batch = Batch.parse(frame, layout, batches, limit)
+            if record is not None:
+                received_ns = time.perf_counter_ns()
+            batch = Batch.parse(frame, layout, ledger.batches + 1, limit)
             width = str(batch.rows)
             histogram[width] = histogram.get(width, 0) + 1
-            # Local proofs can skip sequence numbers. A new tree always
-            # starts with expansion, and IDs never survive a closed window.
-            for i, (tree, seq, _, row) in enumerate(
-                ROW.iter_unpack(batch.tokens[BATCH.size :])
-            ):
-                previous = sequences.get(tree)
-                if (
-                    tree <= last_tree
-                    or row != i
-                    or (seq != 0 if previous is None else seq <= previous[0])
-                    or (previous is not None and previous[1] == batches)
-                ):
-                    raise ValueError("Stale or duplicate tree request")
-                sequences[tree] = (seq, batches)
-            send(sink, b"R", job, evaluate(batch))
+            ledger.accept(batch)
+            reply = evaluate(batch)
+            if record is not None:
+                record(count, received_ns, frame, reply)
+            send(sink, b"R", job, reply)
             progress()
     if not count:
         raise ValueError("Empty evaluation job")
@@ -160,9 +193,9 @@ def exchange(source, sink, model, game, windows, limit, evaluate, consume, progr
         raise ValueError("Expected one end frame followed by EOF")
     report = json.loads(summary)
     if (
-        report["wire"]["batches"] != batches
+        report["wire"]["batches"] != ledger.batches
         or report.get("scheduler", {}).get("batch_sizes") != histogram
     ):
         raise ValueError("Incomplete evaluation report")
-    report["wire"]["roots"] = roots
+    report["wire"]["roots"] = ledger.roots
     return report
