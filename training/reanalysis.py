@@ -10,7 +10,7 @@ import random
 import subprocess
 import time
 
-from .annotations import decisions, decode, save, validate
+from .annotations import aligned, decisions, decode, save, validate
 from .generate import MAGIC, digest, manifest, revision
 from .targets import Proof
 
@@ -162,6 +162,9 @@ def run(args):
         verified=args.verify,
         **stats,
     )
+    # Check proofs along the original trajectory before publishing any results.
+    for _ in aligned(path, args.game, info, results):
+        pass
     save(args.output, info, payload)
     print(
         json.dumps(dict(rows=len(results), seconds=time.monotonic() - start, **stats))

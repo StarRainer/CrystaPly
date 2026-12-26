@@ -152,7 +152,10 @@ Windows executable paths need the `.exe` suffix.
   uniform by default. Use `--sampling stratified` to balance decision
   phase, remaining space and legal action count. An optional `--per-game`
   cap applies before sampling. Keep the input shard, count, seed, cap and
-  sampling mode fixed for paired searches. Insufficient samples cause an error.
+  sampling mode fixed for paired searches. Preserve the original `selfplay.bin`
+  and `manifest.json`. Parallel generation can change the order of games
+  and therefore the sample even with identical seeds. Insufficient samples
+  cause an error.
 - Each of the `--workers` processes loads the model once and replays whole
   games. Ataxx retains circular bans. Amazons starts with the first recorded
   board after the opening. Moves and shots use their own recorded budgets

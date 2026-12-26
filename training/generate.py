@@ -45,6 +45,15 @@ def manifest(path, game):
 
 
 def generate(args):
+    if not (0 <= args.start < args.start + args.games <= 2**63):
+        raise ValueError("Expected a nonempty range of nonnegative signed game IDs")
+    if not (0 < args.visits < 2**32 and 0 < args.workers < 2**63):
+        raise ValueError("Invalid visit or worker count")
+    for schedule in (args.deepen, args.sharpen):
+        if schedule and not (0 <= schedule[0] < 2**63 and 0 < schedule[1] < 2**32):
+            raise ValueError("Invalid sampling schedule")
+    if args.deepen and not 0 < args.visits * args.deepen[2] < 2**32:
+        raise ValueError("Invalid multiplied visit count")
     generator = args.generator.resolve(strict=True)
     model = args.model
     info = dict(
@@ -77,8 +86,10 @@ def generate(args):
     with shard.open("rb") as stream:
         if stream.read(8) != MAGIC[args.game]:
             raise ValueError("Generator returned the wrong game or format")
-    if model and digest(model) != info["model_id"]:
-        raise ValueError("Model changed during generation")
+    if digest(generator) != info["generator_id"] or (
+        model and digest(model) != info["model_id"]
+    ):
+        raise ValueError("Generator or model changed during generation")
     info["dataset_id"] = digest(shard)
     with (args.directory / "manifest.json").open("x", encoding="utf8") as f:
         json.dump(info, f, indent=2)

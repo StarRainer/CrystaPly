@@ -2,8 +2,10 @@
 
 from dataclasses import replace
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
@@ -16,6 +18,7 @@ if HAS_ARRAYS:
         test_ataxx,
         test_neural,
     )
+    from training.generate import generate
     from training.targets import SEARCH, Proof
 
 
@@ -83,6 +86,89 @@ class ReanalysisTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 ann.decode(raw, "amazons")
+
+    def test_reject_bad_generation_arguments_before_creating_a_directory(self):
+        directory = self.path.with_name("new")
+        defaults = dict(
+            directory=directory,
+            start=0,
+            games=1,
+            workers=1,
+            visits=4,
+            deepen=None,
+            sharpen=None,
+        )
+        for bad in (
+            dict(visits=0),
+            dict(workers=0),
+            dict(games=0),
+            dict(start=2**63),
+            dict(deepen=(0, 1, 2**30)),
+            dict(sharpen=(0, 0)),
+        ):
+            with self.assertRaises(ValueError):
+                generate(SimpleNamespace(**(defaults | bad)))
+            self.assertFalse(directory.exists())
+
+    def test_verify_checks_provenance_before_launching_workers(self):
+        model = self.path.with_name("model.bin")
+        model.write_bytes(b"teacher")
+        args = SimpleNamespace(
+            directory=self.path.parent,
+            workers=1,
+            game="amazons",
+            verify=True,
+            model=model,
+            factor=1,
+        )
+        info = dict(
+            game=args.game,
+            format=2,
+            dataset_id=ann.digest(self.path),
+            model_id=ann.digest(model),
+        )
+        manifest = self.path.with_name("manifest.json")
+        manifest.write_text(json.dumps(info), encoding="utf8")
+        args.factor = 2
+        with self.assertRaisesRegex(ValueError, "factor 1"):
+            reanalysis.run(args)
+        args.factor = 1
+        model.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "original neural teacher"):
+            reanalysis.run(args)
+        self.path.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "Manifest"):
+            reanalysis.run(args)
+
+    def test_proof_must_match_the_played_branch_only(self):
+        self.path.write_bytes(b"CPAX02\0\0" + test_ataxx.game(17))
+        info = dict(game="ataxx", factor=2, dataset_id=ann.digest(self.path))
+        before, final = list(ann.decisions(self.path, "ataxx"))[-2:]
+        self.assertEqual(final.target.proof, Proof.WIN)
+        actions = before.target.actions
+        other = next(a for a in actions if a != before.played)
+        visits = tuple(int(a in (other, before.played)) for a in actions)
+
+        def check(best):
+            policy = tuple(int(a == best) for a in actions)
+            row = ann.Annotation(actions, visits, 1, 16, Proof.WIN, best, 1, policy)
+            return list(ann.aligned(self.path, "ataxx", info, {before.key: row}))
+
+        with self.assertRaisesRegex(ValueError, "continuation"):
+            check(before.played)
+        self.assertEqual(len(check(other)), 1)
+
+    def test_unresolved_shot_cannot_hide_a_visited_terminal_win(self):
+        raw = bytearray(self.path.read_bytes())
+        SEARCH.pack_into(raw, 8 + records.HEADER.size, 0, 12, Proof.UNKNOWN, 8)
+        SEARCH.pack_into(
+            raw, len(raw) - records.ENTRY.size - SEARCH.size, 0, 6, Proof.UNKNOWN, 4096
+        )
+        self.path.write_bytes(raw)
+        info = dict(game="amazons", factor=2, dataset_id=ann.digest(self.path))
+        row = ann.Annotation((4096,), (1,), 0, 12, Proof.UNKNOWN, 4096, 1, (1,))
+        with self.assertRaisesRegex(ValueError, "terminal win"):
+            list(ann.aligned(self.path, "amazons", info, {(17, 111, 1): row}))
 
     def test_binding_and_integrity(self):
         info = dict(game="amazons", factor=2, dataset_id=ann.digest(self.path), count=1)

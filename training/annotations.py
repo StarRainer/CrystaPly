@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import hashlib
+from itertools import groupby
 import json
 from pathlib import Path
 import struct
@@ -119,6 +120,20 @@ def validate(source, row, factor):
         raise ValueError("Contradictory proofs for the same position")
 
 
+def check_played(decision, row, result):
+    """Check a solved successor or terminal score in the parent's perspective."""
+    if result == Proof.UNKNOWN:
+        return
+    proof = decision.target.proof
+    if proof == Proof.UNKNOWN and row is not None:
+        proof = row.proof
+        # An alternative to a winning or drawing recommendation can be worse.
+        if decision.played != row.best and result <= proof:
+            return
+    if proof != Proof.UNKNOWN and proof != result:
+        raise ValueError("Search proof contradicts the played continuation")
+
+
 def save(path, info, payload):
     header = json.dumps(info, sort_keys=True).encode("utf8")
     data = MAGIC_RESULT + SIZE.pack(len(header)) + header + payload
@@ -157,15 +172,35 @@ def aligned(path, game, info, rows):
         raise ValueError("Annotation source mismatch")
     found = 0
     index = 0
-    for decision in decisions(path, game):
-        if decision.target is None:
-            continue
-        if decision.key in rows:
-            annotation = rows[decision.key]
-            validate(decision.target, annotation, info["factor"])
-            yield index, decision, annotation
-            found += 1
-        index += 1
+    for _, group in groupby(decisions(path, game), key=lambda r: r.game):
+        previous = None
+        for decision in group:
+            if decision.target is None:
+                continue
+            annotation = rows.get(decision.key)
+            if annotation:
+                validate(decision.target, annotation, info["factor"])
+                yield index, decision, annotation
+                found += 1
+            proof = annotation.proof if annotation else Proof.UNKNOWN
+            if proof == Proof.UNKNOWN:
+                proof = decision.target.proof
+            if previous and proof != Proof.UNKNOWN:
+                # Only a queen move followed by a shot keeps the same player.
+                check_played(*previous, proof if decision.phase == 1 else -proof)
+            previous = decision, annotation
+            index += 1
+        if previous:
+            last, row = previous
+            result = 2 * last.target.outcome - 1
+            check_played(last, row, result)
+            if (
+                row
+                and result == 1
+                and row.proof != Proof.WIN
+                and row.visits[row.actions.index(last.played)]
+            ):
+                raise ValueError("A visited terminal win needs a proof")
     if found != len(rows):
         raise ValueError("Unknown reanalysis decision")
 
