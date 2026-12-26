@@ -75,6 +75,48 @@ class ReanalysisTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reanalysis.compare(expected, ann.decode(raw, "amazons"), 2, False)
 
+    def test_index_preserves_order_sampling_and_raw_targets(self):
+        for game in ("amazons", "ataxx"):
+            if game == "ataxx":
+                self.path.write_bytes(
+                    b"CPAX02\0\0" + b"".join(test_ataxx.game(i) for i in (9, 2, 20))
+                )
+            source = list(ann.decisions(self.path, game))
+            index = reanalysis.Replay(self.path, game)
+            self.assertIsNotNone(index.rows)
+            self.assertEqual([replace(r, target=r.original()) for r in index], source)
+            fallback = reanalysis.Replay(self.path, game, 0)
+            self.assertIsNone(fallback.rows)
+            for sampling in ("uniform", "stratified"):
+                for cap in (None, 1):
+                    expected = reanalysis.select(source, 1, sampling, 9, cap)
+                    args = (self.path, game, expected, 3, 2)
+                    for replay in (index, fallback):
+                        self.assertEqual(
+                            reanalysis.select(replay, 1, sampling, 9, cap), expected
+                        )
+                        self.assertEqual(
+                            reanalysis.requests(*args, replay=replay),
+                            reanalysis.requests(*args),
+                        )
+
+    def test_index_validates_even_unsampled_games_and_proofs(self):
+        self.path.write_bytes(
+            b"CPAX02\0\0" + test_ataxx.game(1) + test_ataxx.game(20)[:-1]
+        )
+        with self.assertRaises(ValueError):
+            reanalysis.Replay(self.path, "ataxx")
+        self.path.write_bytes(b"CPAX02\0\0" + test_ataxx.game(7))
+        replay = reanalysis.Replay(self.path, "ataxx")
+        row = list(replay)[-2]
+        target = row.original()
+        visits = tuple(int(a == row.played) for a in target.actions)
+        changed = ann.Annotation(
+            target.actions, visits, 1, target.budget, Proof.WIN, row.played, 1, visits
+        )
+        with self.assertRaisesRegex(ValueError, "continuation"):
+            list(ann.match_replay(replay, 1, {row.key: changed}, {row.key: target}))
+
     def test_matched_search_comparison(self):
         meta = dict(
             game="amazons", factor=2, dataset_id="shard", model_id="net", count=1

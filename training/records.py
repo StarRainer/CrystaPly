@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .generate import cache_path
-from .targets import SEARCH, Proof, Target, policy_weights
+from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights
 
 HEADER = struct.Struct("<QQQQBBHH")
 ENTRY = struct.Struct("<BBI")
@@ -114,11 +114,16 @@ def _decisions(raw):
         )
         if target.proof == Proof.DRAW:
             raise ValueError("Amazons cannot end in a draw")
-        yield game, us, them, walls, shooter, target
+        yield game, us, them, walls, shooter, target, pos - SEARCH.size, end
         pos = end
 
 
-def samples(path):
+def _entries(data):
+    src, dst, visits = zip(*ENTRY.iter_unpack(data), strict=True)
+    return tuple(a * 64 + b for a, b in zip(src, dst, strict=True)), visits
+
+
+def samples(path, *, compact=False):
     """Read targets and check v2 games from the first recorded move to the last shot."""
     raw = memoryview(Path(path).read_bytes())
     if raw[:8] != b"CPAZ02\0\0":
@@ -128,7 +133,7 @@ def samples(path):
     last_target = None
     has_proof = False
     seen = set()
-    for game, us, them, walls, shooter, target in _decisions(raw):
+    for game, us, them, walls, shooter, target, start, end in _decisions(raw):
         if game != previous_game:
             _check_terminal(expected, last_target, has_proof)
             if shooter != 64 or game in seen or game >= 2**63:
@@ -148,6 +153,15 @@ def samples(path):
         else:
             expected = them, us, walls | (1 << dst), 64, 1 - target.outcome
         last_target = target
+        if compact:
+            target = PackedTarget(
+                raw[start:end],
+                target.outcome,
+                target.proof,
+                target.played_action,
+                target.action_count,
+                _entries,
+            )
         yield game, us, them, walls, shooter, target
     _check_terminal(expected, last_target, has_proof)
 

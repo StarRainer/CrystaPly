@@ -11,7 +11,7 @@ import numpy as np
 
 from . import ataxx, records
 from .generate import MAGIC, digest
-from .targets import SEARCH, Proof, Target, search_policy
+from .targets import SEARCH, PackedTarget, Proof, Target, search_policy
 
 MAGIC_RESULT = b"CPRA01\0\0"
 SIZE = struct.Struct("<I")
@@ -26,22 +26,29 @@ class Decision:
     index: int
     phase: int
     played: int
-    target: Target | None
+    target: Target | PackedTarget | None
     empty: int
     opening: tuple[int, ...] = ()
+
+    def original(self):
+        if isinstance(self.target, PackedTarget):
+            return self.target.unpack()
+        return self.target
 
     @property
     def key(self):
         return self.game, self.index, self.phase
 
 
-def decisions(path, game):
+def decisions(path, game, *, compact=False):
     """Keep opening moves in replay order but label only searched decisions."""
     if game == "ataxx":
-        for gid, ply, played, planes, target in ataxx.turns(path):
+        for gid, ply, played, planes, target in ataxx.turns(path, compact=compact):
             yield Decision(gid, ply, 0, played, target, planes[2].bit_count())
     elif game == "amazons":
-        for gid, us, them, walls, shooter, target in records.samples(path):
+        for gid, us, them, walls, shooter, target in records.samples(
+            path, compact=compact
+        ):
             phase = int(shooter < 64)
             index = 2 * walls.bit_count() + phase
             yield Decision(
@@ -170,16 +177,24 @@ def aligned(path, game, info, rows):
     """Yield matches in the trainer's row order, checking every key exactly once."""
     if info["game"] != game or info["dataset_id"] != digest(path):
         raise ValueError("Annotation source mismatch")
+    yield from match_replay(decisions(path, game), info["factor"], rows)
+
+
+def match_replay(replay, factor, rows, originals=None):
+    """Inspect all played continuations, including unselected neighbors."""
     found = 0
     index = 0
-    for _, group in groupby(decisions(path, game), key=lambda r: r.game):
+    for _, group in groupby(replay, key=lambda r: r.game):
         previous = None
         for decision in group:
             if decision.target is None:
                 continue
             annotation = rows.get(decision.key)
             if annotation:
-                validate(decision.target, annotation, info["factor"])
+                original = (
+                    decision.target if originals is None else originals[decision.key]
+                )
+                validate(original, annotation, factor)
                 yield index, decision, annotation
                 found += 1
             proof = annotation.proof if annotation else Proof.UNKNOWN

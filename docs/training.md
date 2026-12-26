@@ -173,6 +173,11 @@ Windows executable paths need the `.exe` suffix.
   on two outputs to check ordered actions, visits, values, proofs and choices.
   Omit `--exact` to measure changes in the visit distributions and proofs.
   Mismatched input, model, budgets, masks or contradictory proofs fail either way.
+- Reanalysis indexes validated game histories and packed records in memory.
+  Set `--index-mib 0` to replay the file on each pass. The default 256 MiB
+  allowance estimates the input and index only. It excludes search workers,
+  sampled targets and output. Large inputs fall back to repeated replay.
+  Training always validates the original games separately.
 - Repeat `--reanalysis` for disjoint input shards, with at most one file
   per shard. The trainer checks the checksum, shard digest, game ID, absolute
   decision index, phase, legal actions, budgets and proof compatibility.

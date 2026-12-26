@@ -1,5 +1,6 @@
 """Search evidence and default labels, always from the root player's perspective."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
 import struct
@@ -28,6 +29,10 @@ class Target:
     budget: int
     proof: Proof
     best_action: int
+
+    @property
+    def action_count(self):
+        return len(self.actions)
 
     def check_after(self, previous, *, same_player):
         """Compare adjacent proofs only. An unresolved decision breaks the chain."""
@@ -59,6 +64,25 @@ class Target:
         if proof in (Proof.WIN, Proof.DRAW) and played != best:
             raise ValueError("Played action disagrees with the proven choice")
         return cls(actions, policy, outcome, played, value, visits, budget, proof, best)
+
+
+@dataclass(frozen=True, slots=True)
+class PackedTarget:
+    """A view into an already validated v2 record, including the search header."""
+
+    evidence: memoryview
+    outcome: float
+    proof: Proof
+    played_action: int
+    action_count: int
+    decode_entries: Callable
+
+    def unpack(self):
+        metadata = SEARCH.unpack_from(self.evidence)
+        actions, visits = self.decode_entries(self.evidence[SEARCH.size :])
+        return Target.from_search(
+            actions, visits, self.outcome, self.played_action, metadata
+        )
 
 
 def search_policy(actions, visits, metadata):

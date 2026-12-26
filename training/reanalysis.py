@@ -12,9 +12,35 @@ import struct
 import subprocess
 import time
 
-from .annotations import aligned, decisions, decode, save, validate
+from .annotations import decisions, decode, match_replay, save, validate
 from .generate import MAGIC, digest, manifest, revision
 from .targets import Proof
+
+
+class Replay:
+    """Index validated records once, falling back to streaming on large shards.
+
+    Full action and visit tuples survive only for selected rows. The estimate
+    covers the retained source buffer plus the per-decision Python objects.
+    """
+
+    def __init__(self, path, game, index_mib=256):
+        self.path = path
+        self.game = game
+        self.rows = None
+        capacity = (index_mib * 1024**2 - path.stat().st_size) // 640
+        if capacity > 0:
+            rows = []
+            for row in decisions(path, game, compact=True):
+                if len(rows) >= capacity:
+                    return
+                rows.append(row)
+            self.rows = rows
+
+    def __iter__(self):
+        if self.rows is not None:
+            return iter(self.rows)
+        return decisions(self.path, self.game)
 
 
 def select(rows, count, sampling, seed, per_game=None):
@@ -35,7 +61,7 @@ def select(rows, count, sampling, seed, per_game=None):
                 bucket = (
                     row.phase,
                     row.empty // 10,
-                    len(row.target.actions).bit_length(),
+                    row.target.action_count.bit_length(),
                 )
             elif sampling != "uniform":
                 raise ValueError("Unknown sampling mode")
@@ -56,12 +82,13 @@ def select(rows, count, sampling, seed, per_game=None):
     return selected
 
 
-def requests(path, game, selected, factor, workers):
+def requests(path, game, selected, factor, workers, *, replay=None):
     """Assign whole games to workers. Send zero budgets for replay-only moves."""
     batches = [bytearray() for _ in range(workers)]
     expected = {}
     jobs = 0
-    for gid, group in groupby(decisions(path, game), key=lambda r: r.game):
+    source = decisions(path, game) if replay is None else replay
+    for gid, group in groupby(source, key=lambda r: r.game):
         rows = list(group)
         if not any(r.key in selected for r in rows):
             continue
@@ -69,8 +96,9 @@ def requests(path, game, selected, factor, workers):
         for row in rows:
             visits = 0
             if row.key in selected:
-                expected[row.key] = row.target
-                visits = row.target.budget * factor
+                target = row.original()
+                expected[row.key] = target
+                visits = target.budget * factor
                 if visits >= 2**32:
                     raise ValueError("Search multiplier exceeds the visit range")
             fields.extend((row.played, visits))
@@ -143,15 +171,19 @@ def run(args):
     worker = args.worker.resolve(strict=True)
     worker_id = digest(worker)
     mark("inputs")
+    replay = Replay(path, args.game, getattr(args, "index_mib", 256))
+    mark("index")
     selected = select(
-        decisions(path, args.game),
+        replay,
         args.samples,
         args.sampling,
         args.seed,
         args.per_game,
     )
     mark("sample")
-    expected, batches = requests(path, args.game, selected, args.factor, args.workers)
+    expected, batches = requests(
+        path, args.game, selected, args.factor, args.workers, replay=replay
+    )
     workload_id = workload_digest(expected, args.factor)
     mark("prepare")
 
@@ -179,6 +211,7 @@ def run(args):
         search="puct",
         worker_id=worker_id,
         workload_id=workload_id,
+        indexed=replay.rows is not None,
         workers=args.workers,
         engine_commit=revision(),
         factor=args.factor,
@@ -191,7 +224,7 @@ def run(args):
     )
     mark("provenance")
     # Check proofs along the original trajectory before publishing any results.
-    for _ in aligned(path, args.game, info, results):
+    for _ in match_replay(replay, args.factor, results, expected):
         pass
     mark("align")
     save(args.output, info, payload)
@@ -223,6 +256,12 @@ if __name__ == "__main__":
         "--sampling", choices=("uniform", "stratified"), default="uniform"
     )
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument(
+        "--index-mib",
+        type=int,
+        default=256,
+        help="replay index allowance, zero disables indexing",
+    )
     parser.add_argument(
         "--verify", action="store_true", help="require exact one-times reproduction"
     )
