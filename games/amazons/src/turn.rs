@@ -21,6 +21,19 @@ pub struct Turn {
     pub arrow: Square,
 }
 
+impl Turn {
+    /// The two search edges of a complete turn, including a shot back to the origin.
+    pub fn actions(self) -> [Action; 2] {
+        [
+            Action::Move {
+                from: self.from,
+                to: self.to,
+            },
+            Action::Shoot { to: self.arrow },
+        ]
+    }
+}
+
 impl TryFrom<&[Action]> for Turn {
     type Error = &'static str;
 
@@ -69,11 +82,8 @@ impl fmt::Display for Turn {
 impl Board {
     /// Validate both actions and return the next player's position.
     pub fn play(&self, turn: Turn) -> Option<Self> {
-        self.after(Action::Move {
-            from: turn.from,
-            to: turn.to,
-        })?
-        .after(Action::Shoot { to: turn.arrow })
+        let [movement, shot] = turn.actions();
+        self.after(movement)?.after(shot)
     }
 
     /// Enumerate complete legal turns. Empty during the shooting phase.

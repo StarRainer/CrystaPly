@@ -115,6 +115,8 @@ KEEP_OFF = b"const BOTZONE_KEEP_RUNNING: bool = false;"
 KEEP_ON = b"const BOTZONE_KEEP_RUNNING: bool = true;"
 ENV_MODE = b'std::env::var("CRYSTAPLY_KEEP_RUNNING").as_deref() == Ok("1")'
 
+ENV_REUSE = b'std::env::var("CRYSTAPLY_REUSE_TREE").as_deref() == Ok("1")'
+
 
 def configure_protocol(source, persistent):
     # A standalone artifact must obey its descriptor even in a local test shell.
@@ -284,6 +286,12 @@ def build(args):
             )
         source, assets = storage_assets(args, source)
     persistent = bool(args.persistent)
+    reuse = getattr(args, "reuse_tree", False)
+    if reuse and (not persistent or (args.game == "Amazons" and not assets)):
+        raise ValueError("Tree reuse requires persistent PUCT play")
+    if source.count(ENV_REUSE) != 1:
+        raise ValueError("Missing or ambiguous tree reuse binding")
+    source = source.replace(ENV_REUSE, b"true" if reuse else b"false")
     source = configure_protocol(source, persistent)
     if len(source) > LIMIT:
         raise ValueError("Bundled source exceeds 4 MiB")
@@ -294,6 +302,7 @@ def build(args):
         language="rs",
         simple_io=True,
         persistent=persistent,
+        reuse_tree=reuse,
         artifact="submission.rs",
         bytes=len(source),
         sha256=digest(source),
@@ -331,6 +340,11 @@ def main():
     cli.add_argument("--model", type=Path, help="Exported inference weights")
     cli.add_argument("--runtime", type=Path, help="Private search settings JSON")
     cli.add_argument("--data-version", help="New version under data/<game>")
+    cli.add_argument(
+        "--reuse-tree",
+        action="store_true",
+        help="Experimentally retain matched subtrees between persistent PUCT turns",
+    )
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument(
         "--persistent",

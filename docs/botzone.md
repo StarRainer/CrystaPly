@@ -69,6 +69,20 @@ origin, destination, and arrow target. Invalid history returns an error.
 
 ## Persistent play
 
+Persistent players already load their model and settings once per process.
+To experiment with reusing the search tree too, add `--reuse-tree` to a
+`--persistent` package. Amazons requires a neural model for PUCT. Ataxx
+can also use the built-in evaluator. The switch is fixed in the generated
+source and recorded as `reuse_tree` in the descriptor. The default is off.
+
+For local binaries set both `CRYSTAPLY_KEEP_RUNNING=1` and
+`CRYSTAPLY_REUSE_TREE=1`. The session follows the player's actual move and
+the opponent's reply. It checks the full new position before retaining a
+subtree. A miss, restart, incomplete expansion or exhausted tree starts a
+fresh search. Both shots count in Amazons. Ataxx checks the clone source
+and retains the repetition history. Training and single-request search
+always start with a fresh tree.
+
 Set `CRYSTAPLY_KEEP_RUNNING=1` for a local persistent player. Use the
 [arena](arena.md) with `--keep-a --keep-b` when both programs use this setting.
 Each new process accepts a complete history, even after a midgame restart.

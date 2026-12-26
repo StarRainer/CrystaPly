@@ -21,6 +21,10 @@ pub struct PlayerConfig {
 }
 
 impl PlayerConfig {
+    pub fn reuse_tree(&self) -> bool {
+        self.keep_running && std::env::var("CRYSTAPLY_REUSE_TREE").as_deref() == Ok("1")
+    }
+
     pub fn load() -> Result<Self, Box<dyn std::error::Error>> {
         if let Some(directory) = BOTZONE_DATA {
             let path = std::path::Path::new(directory);

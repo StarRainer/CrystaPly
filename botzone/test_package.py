@@ -49,6 +49,32 @@ class PackageTests(unittest.TestCase):
         turns[-1]["response"] = "0 0 0 0 0 0"
         self.assertFalse(legal_finish(turns, [2, 0]))
 
+    def test_reuse_requires_persistent_policy_search(self):
+        with TemporaryDirectory() as tmp:
+            args = Namespace(
+                game="Ataxx",
+                persistent=False,
+                reuse_tree=True,
+                out=Path(tmp) / "build",
+                model=None,
+                runtime=None,
+                data_version=None,
+            )
+            with self.assertRaisesRegex(ValueError, "persistent PUCT"):
+                package.build(args)
+            args.persistent, args.game = True, "Amazons"
+            with self.assertRaisesRegex(ValueError, "persistent PUCT"):
+                package.build(args)
+            args.game = "Ataxx"
+            with patch.object(
+                package, "compile_source", return_value="compiled+persistent"
+            ):
+                report = package.build(args)
+            self.assertTrue(report["reuse_tree"])
+            self.assertNotIn(
+                b"CRYSTAPLY_REUSE_TREE", (args.out / "submission.rs").read_bytes()
+            )
+
     def test_build_descriptor(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -160,3 +160,7 @@ jobs:
             python -S -m botzone.package --game Ataxx --"$mode" --out "target/neural-ataxx-$mode" \
               --model target/next/best.bin --runtime target/runtime.json --data-version ci
           done
+          python -S -m botzone.package --game Amazons --persistent --reuse-tree --out target/reuse-amazons \
+            --model target/context/best.bin --runtime target/runtime.json --data-version ci
+          python -S -m botzone.package --game Ataxx --persistent --reuse-tree --out target/reuse-ataxx \
+            --model target/next/best.bin --runtime target/runtime.json --data-version ci
