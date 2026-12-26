@@ -1,8 +1,41 @@
 """Shared offline scheduling controls. Importing this module needs only Python."""
 
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+from .supervisor import monitor
+
+REMOTE = ("torch-cpu", "cuda", "cuda-graph")
+
 
 def add_options(parser):
-    parser.add_argument("--backend", choices=("cpu", "batch-cpu"), default="cpu")
+    parser.add_argument(
+        "--check-inference",
+        action="store_true",
+        help="compare every external evaluation with native Rust",
+    )
+    parser.add_argument(
+        "--fixed-shape",
+        action="store_true",
+        help="use one graph shape even for tail batches",
+    )
+    parser.add_argument(
+        "--profile", action="store_true", help="time CUDA transfers and forward passes"
+    )
+    parser.add_argument(
+        "--gpu-mib", type=int, default=1536, help="CUDA allocator allowance"
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=60,
+        help="maximum seconds without protocol progress",
+    )
+    parser.add_argument(
+        "--backend", choices=("cpu", "batch-cpu", *REMOTE), default="cpu"
+    )
     parser.add_argument(
         "--batch-size", type=int, default=64, help="maximum leaves evaluated together"
     )
@@ -43,3 +76,33 @@ def limits(args, workers):
             args.wait_us,
         )
     ]
+
+
+def remote(args, model_id, command, payload):
+    """Keep the outer process responsive even if CUDA or a pipe hangs."""
+    cmd = [
+        *map(str, command),
+        "--remote",
+        *limits(args, 1),
+        "check" if args.check_inference else "run",
+    ]
+    config = dict(
+        game=args.game,
+        cmd=cmd,
+        model=str(args.model),
+        model_id=model_id,
+        inference=dict(
+            backend=args.backend,
+            batch_size=args.batch_size,
+            fixed=args.fixed_shape,
+            profile=args.profile,
+            memory_mib=args.gpu_mib,
+        ),
+    )
+    with TemporaryDirectory(prefix="crystaply-") as path:
+        root = Path(path)
+        (root / "job.json").write_text(json.dumps(config), encoding="utf8")
+        (root / "input").write_bytes(payload)
+        monitor([sys.executable, "-m", "training.inference_worker", path], args.timeout)
+        report = json.loads((root / "report.json").read_text(encoding="utf8"))
+        return (root / "result").read_bytes(), report

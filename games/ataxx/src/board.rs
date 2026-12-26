@@ -104,7 +104,7 @@ impl Board {
 
     /// Geometric reach does not include circular-move bans. Only the legal
     /// action mask, computed from the complete history, authorizes a move.
-    pub(super) fn features(&self) -> [u64; 8] {
+    pub fn features(&self) -> [u64; 8] {
         let (us, them, empty) = self.planes();
         let jumps = |bits| squares(bits).fold(0, |union, s| union | FAR[s.index()]) & empty;
         [

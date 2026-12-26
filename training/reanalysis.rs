@@ -3,8 +3,8 @@
 mod batch;
 #[path = "targets.rs"]
 mod targets;
-pub use batch::Result;
 use batch::{Local, Scheduler, Task};
+pub use batch::{Result, wire::Layout};
 use crystaply_engine::TreePosition;
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
@@ -113,13 +113,28 @@ impl<P: TreePosition> Window<P> {
 
 pub fn serve<P: TreePosition>(
     initial: Initial<P>,
-    index: fn(P::Action) -> usize,
-    max_actions: usize,
+    layout: Layout<P>,
+    bytes: &[u8],
     evaluate: impl Fn(&P, &mut [(P::Action, f32)]) -> f32,
 ) -> Result<()> {
     let mut args = std::env::args().skip(2);
+    let index = layout.index;
+    let max_actions = layout.max_actions;
     let mut scheduler = match args.next().as_deref() {
         None => None,
+        Some("--remote") => {
+            return batch::wire::serve(bytes, layout, &evaluate, args, |data, pool, channel| {
+                let mut window = Window::new();
+                for line in std::str::from_utf8(data)?.lines() {
+                    if window.games.len() >= 16 {
+                        return Err("reanalysis window too large".into());
+                    }
+                    window.replay(line, initial, index)?;
+                }
+                pool.run(&mut window.jobs, channel)?;
+                window.encode(index)
+            });
+        }
         Some("--batch-cpu") => Some(Scheduler::parse(&mut args, max_actions)?),
         _ => return Err("unknown reanalysis option".into()),
     };

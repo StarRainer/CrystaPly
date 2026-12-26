@@ -66,6 +66,50 @@ impl Prediction {
     }
 }
 
+/// Packed input masks shared by the native evaluator and offline inference.
+pub fn feature_planes<const I: usize>(board: &Board) -> [u64; I] {
+    assert!(I == 8 || I == 16);
+    let mut out = [0; I];
+    let (us, them, walls, shooter) = board.planes();
+    let free = !(us | them | walls);
+    let shot = shooter.map_or(0, |s| s.bit());
+    let phase = if shot == 0 { 0 } else { u64::MAX };
+    if I == 8 {
+        out[..8].copy_from_slice(&[
+            us,
+            them,
+            walls,
+            shot,
+            phase,
+            reach(us, free),
+            reach(them, free),
+            free,
+        ]);
+        return out;
+    }
+    let queen = distance_map(us, them, free, true);
+    let king = distance_map(us, them, free, false);
+    out[..16].copy_from_slice(&[
+        us,
+        them,
+        walls,
+        shot,
+        phase,
+        queen.immediate[0],
+        queen.immediate[1],
+        free,
+        king.immediate[0],
+        king.immediate[1],
+        queen.first[0],
+        queen.first[1],
+        king.first[0],
+        king.first[1],
+        queen.seen[0] & !queen.seen[1],
+        queen.seen[1] & !queen.seen[0],
+    ]);
+    out
+}
+
 impl<const C: usize> Network<C> {
     pub fn load(bytes: &[u8]) -> Result<Self, &'static str> {
         let (inputs, global) = match bytes.get(..8).ok_or("short model")? {
@@ -81,42 +125,11 @@ impl<const C: usize> Network<C> {
     }
 
     pub fn predict(&self, board: &Board) -> Prediction {
-        let (us, them, walls, shooter) = board.planes();
-        let free = !(us | them | walls);
-        let shot = shooter.map_or(0, |s| s.bit());
-        let phase = if shot == 0 { 0 } else { u64::MAX };
         if self.inner.inputs() == 8 {
-            return self.forward([
-                us,
-                them,
-                walls,
-                shot,
-                phase,
-                reach(us, free),
-                reach(them, free),
-                free,
-            ]);
+            self.forward(feature_planes::<8>(board))
+        } else {
+            self.forward(feature_planes::<16>(board))
         }
-        let queen = distance_map(us, them, free, true);
-        let king = distance_map(us, them, free, false);
-        self.forward([
-            us,
-            them,
-            walls,
-            shot,
-            phase,
-            queen.immediate[0],
-            queen.immediate[1],
-            free,
-            king.immediate[0],
-            king.immediate[1],
-            queen.first[0],
-            queen.first[1],
-            king.first[0],
-            king.first[1],
-            queen.seen[0] & !queen.seen[1],
-            queen.seen[1] & !queen.seen[0],
-        ])
     }
 
     fn forward<const I: usize>(&self, masks: [u64; I]) -> Prediction {

@@ -13,7 +13,7 @@ import subprocess
 import time
 
 from .annotations import decisions, decode, match_replay, save, validate
-from .batching import add_options, limits
+from .batching import REMOTE, add_options, limits, remote
 from .generate import MAGIC, digest, manifest, revision
 from .targets import Proof
 
@@ -163,9 +163,20 @@ def run(args):
     path = args.directory / "selfplay.bin"
     if args.factor < 1 or not 1 <= args.workers <= 256:
         raise ValueError("Expected a positive factor and 1 to 256 workers")
+    backend = getattr(args, "backend", "cpu")
+    if backend in REMOTE and (args.workers != 1 or args.verify):
+        raise ValueError(
+            "External inference requires one worker and no exact CPU verification"
+        )
+    if getattr(args, "check_inference", False) and backend not in REMOTE:
+        raise ValueError("Prediction comparison requires an external evaluator")
     source = manifest(path, args.game)
     model_id = digest(args.model)
-    if args.verify and (args.factor != 1 or model_id != source["model_id"]):
+    if args.verify and (
+        args.factor != 1
+        or model_id != source["model_id"]
+        or source.get("backend") in REMOTE
+    ):
         raise ValueError("Verification needs the original neural teacher at factor 1")
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -188,14 +199,15 @@ def run(args):
     workload_id = workload_digest(expected, args.factor)
     mark("prepare")
 
-    backend = getattr(args, "backend", "cpu")
     command = [worker, args.model]
     if backend == "batch-cpu":
         command.extend(["--batch-cpu", *limits(args, len(batches))])
-    elif backend != "cpu":
+    elif backend != "cpu" and backend not in REMOTE:
         raise ValueError("Unknown evaluation backend")
 
     def compute(batch):
+        if backend in REMOTE:
+            return remote(args, model_id, command, batch)
         result = subprocess.run(command, input=batch, capture_output=True)
         if result.returncode:
             raise ValueError(

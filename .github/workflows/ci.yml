@@ -40,6 +40,10 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
+      - name: Exercise offline inference frames with real workers
+        run: |
+          cargo build --release --locked --example reanalyze --example ataxx_reanalyze
+          python -S -m unittest -v training.test_wire
       - name: Build and exercise both Botzone players offline
         shell: bash
         run: |
@@ -130,6 +134,9 @@ jobs:
             python -m training.reanalysis "${options[@]}" --factor 1 --verify --backend batch-cpu \
               --batch-size 7 --active-roots 11 --output "$dir/batched.bin"
             python -m training.compare_search "$dir/check.bin" "$dir/batched.bin" --exact
+            python -m training.reanalysis "${options[@]}" --factor 1 --backend torch-cpu \
+              --batch-size 16 --check-inference --output "$dir/external.bin"
+            python -m training.compare_search "$dir/check.bin" "$dir/external.bin"
             python -m training.reanalysis "${options[@]}" --factor 4 --workers 2 --output "$dir/deeper.bin"
             python -m training.fit --game "$game" "$dir/selfplay.bin" --device cpu --epochs 1 \
               --resume "$model/best.pt" --reanalysis "$dir/deeper.bin" --policy-mix 0.5 --output "$dir/run"

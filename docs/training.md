@@ -190,6 +190,20 @@ Windows executable paths need the `.exe` suffix.
   Worker reports include leaf counts, batch sizes and selection, evaluation
   and backup times. Queuing overlaps selection. Per-root elapsed times
   include waits and can overlap, so use command wall time for throughput.
+- With the neural extra installed, `--backend torch-cpu`, `cuda` or
+  `cuda-graph` runs one native search process against a resident PyTorch
+  evaluator. Set `--workers 1`. All three read the exported model and
+  project legal logits in FP32. CUDA disables TF32. The graph variant
+  preallocates persistent buffers for the requested batch and smaller tails.
+  Use `--fixed-shape` for one layout and `--profile` to collect GPU timings.
+  `--gpu-mib` caps the PyTorch allocator, excluding driver and other usage.
+  `--timeout` limits seconds without progress, including interpreter startup.
+  Failure cancels the whole run. Retry in a new process with the original input.
+- `--check-inference` additionally runs the native evaluator on every submitted
+  leaf and rejects absolute value errors at or above 0.00002 or logit errors
+  at or above 0.0002. Use this for parity testing and disable it for timings.
+  For cross-backend comparisons use `training.compare_search` without
+  `--exact`. Exact `--verify` is reserved for CPU search on CPU-generated data.
 - Repeat `--reanalysis` for disjoint input shards, with at most one file
   per shard. The trainer checks the checksum, shard digest, game ID, absolute
   decision index, phase, legal actions, budgets and proof compatibility.

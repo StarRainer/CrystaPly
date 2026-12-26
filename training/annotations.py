@@ -5,12 +5,14 @@ import hashlib
 from itertools import groupby
 import json
 from pathlib import Path
+import tempfile
 import struct
 
 import numpy as np
 
 from . import ataxx, records
 from .generate import MAGIC, digest
+from .publish import publish
 from .targets import SEARCH, PackedTarget, Proof, Target, search_policy
 
 MAGIC_RESULT = b"CPRA01\0\0"
@@ -145,9 +147,18 @@ def save(path, info, payload):
     header = json.dumps(info, sort_keys=True).encode("utf8")
     data = MAGIC_RESULT + SIZE.pack(len(header)) + header + payload
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("xb") as stream:
-        stream.write(data)
-        stream.write(hashlib.sha256(data).digest())
+    # A closed, verified temporary file is published without replacing
+    # a competing writer's result. No partial header is visible to the trainer.
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        staged = Path(folder) / "result"
+        checksum = hashlib.sha256(data).digest()
+        with staged.open("xb") as stream:
+            stream.write(data)
+            stream.write(checksum)
+        with staged.open("rb") as stream:
+            if stream.read(len(data)) != data or stream.read() != checksum:
+                raise ValueError("Written reanalysis file did not verify")
+        publish(staged, path)
 
 
 def load(path):

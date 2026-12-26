@@ -230,6 +230,33 @@ class Inference:
         self.timings["evaluate"] += time.perf_counter() - started
         return output, projected
 
+    def evaluate(self, batch):
+        """Validate row boundaries and return the IDs used for projection."""
+        from .wire import BATCH, ROW
+
+        metadata = np.frombuffer(
+            batch.tokens,
+            dtype=[("tree", "<u8"), ("seq", "<u4"), ("count", "<u2")],
+            offset=BATCH.size,
+        )
+        if metadata.dtype.itemsize != ROW.size:
+            raise ValueError("Incompatible request layout")
+        n, k = batch.rows, batch.width
+        boards = np.frombuffer(batch.boards, dtype="<u8").reshape(n, self.inputs)
+        ids = np.frombuffer(batch.ids, dtype="<u2").reshape(n, k)
+        counts = metadata["count"]
+        if (
+            counts.min() == 0
+            or counts.max() != k
+            or np.unique(metadata["tree"]).size != n
+            or np.any((np.arange(k) >= counts[:, None]) != (ids == self.pad))
+        ):
+            raise ValueError("Invalid search identities or action padding")
+        results, projected = self.predict(boards, ids)
+        return batch.reply(
+            projected.tobytes(), results.astype("<f4", copy=False).tobytes()
+        )
+
     def report(self):
         gpu = self.device.type == "cuda"
         return dict(

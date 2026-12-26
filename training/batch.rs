@@ -1,4 +1,7 @@
 //! Bounded round-robin execution of independent fixed-visit searches.
+#[path = "wire.rs"]
+pub mod wire;
+
 use super::targets::SearchTarget;
 use crystaply_engine::{Evaluation, PolicySearch, Puct, TreePosition};
 use std::collections::VecDeque;
