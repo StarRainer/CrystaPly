@@ -1,8 +1,5 @@
 //! Stream complete self-play games and search distributions into a local shard.
-use crystaply_amazons::{
-    Action, Board, Square,
-    neural::{Predictor, load_model},
-};
+use crystaply_amazons::{Action, Board, Square, neural::load_model};
 use crystaply_engine::{Game, Outcome, TreePosition, Uct, tree_policy};
 
 #[path = "../../../training/selfplay.rs"]
@@ -38,14 +35,6 @@ fn encode(
         bytes.extend_from_slice(&visits.to_le_bytes());
     }
     offset
-}
-
-type Teacher = dyn Fn(Board, u32, u64) -> SearchTarget<Action> + Sync;
-
-fn neural_teacher(model: Box<dyn Predictor>) -> Box<Teacher> {
-    Box::new(move |board, visits, _| {
-        SearchTarget::search(board, visits, |pos, actions| model.evaluate(pos, actions))
-    })
 }
 
 // Amazons uses two decisions per turn. A shot costs half a move.
@@ -96,6 +85,8 @@ impl Match {
 }
 
 impl Task<Board> for Match {
+    type Played = Action;
+
     fn next(&mut self) -> Option<(Board, u32)> {
         self.board.legal_actions().next()?;
         let visits = budget(self.sampling, self.ply, self.visits, &mut self.rng);
@@ -104,7 +95,7 @@ impl Task<Board> for Match {
         Some((self.board, visits))
     }
 
-    fn accept(&mut self, target: SearchTarget<Action>, _: std::time::Duration) {
+    fn accept(&mut self, target: SearchTarget<Action>, _: std::time::Duration) -> Action {
         // The sampling schedule still runs for a forced winning move.
         let turn = self.ply / 2;
         let action = if target.proof == Some(Outcome::Win) {
@@ -118,6 +109,7 @@ impl Task<Board> for Match {
         self.positions.push((offset, self.board.to_move()));
         self.board = self.board.advance(action);
         self.ply += 1;
+        action
     }
 }
 
@@ -131,21 +123,31 @@ impl Episode<Board> for Match {
     }
 }
 
-fn game(id: u64, visits: u32, teacher: &Teacher, sampling: Sampling) -> Vec<u8> {
+fn uct_game(id: u64, visits: u32, sampling: Sampling) -> Vec<u8> {
     let mut game = Match::new(id, visits, sampling);
     while let Some((board, budget)) = game.next() {
-        let target = teacher(board, budget, game.teacher_seed);
-        game.accept(target, std::time::Duration::ZERO);
+        let root = tree_policy(board, budget, Uct::default(), game.teacher_seed).unwrap();
+        let best_action = root.actions.iter().max_by_key(|entry| entry.1).unwrap().0;
+        game.accept(
+            SearchTarget {
+                root,
+                best_action,
+                proof: None,
+                capacity_limited: false,
+                budget,
+            },
+            std::time::Duration::ZERO,
+        );
     }
     game.finish()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = selfplay::Options::parse(
-        "distill FILE START_ID GAMES VISITS WORKERS [MODEL] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
+        "distill FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
     )?;
     let magic = b"CPAZ02\0\0";
-    let teacher: Box<Teacher> = if let Some(bytes) = &options.model {
+    if let Some(bytes) = &options.model {
         let model = load_model(bytes)?;
         if options.batched() {
             return options.generate_batches(
@@ -155,27 +157,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Match::new,
             );
         }
-        neural_teacher(model)
-    } else {
-        Box::new(|board, budget, seed| {
-            let root = tree_policy(board, budget, Uct::default(), seed).unwrap();
-            let best_action = root.actions.iter().max_by_key(|entry| entry.1).unwrap().0;
-            SearchTarget {
-                root,
-                best_action,
-                proof: None,
-                capacity_limited: false,
-                budget,
-            }
-        })
-    };
+        return options.generate_puct(magic, |b, a| model.evaluate(b, a), Match::new);
+    }
+    if options.reuse_tree || options.eval_cache != 0 {
+        return Err("Amazons reuse requires a PUCT model".into());
+    }
     selfplay::generate(
         options.path,
         magic,
         options.start,
         options.games,
         options.workers,
-        |id| game(id, options.visits, teacher.as_ref(), options.sampling),
+        |id| uct_game(id, options.visits, options.sampling),
     )?;
     Ok(())
 }

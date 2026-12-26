@@ -21,7 +21,8 @@ has five packages and uses only the Rust standard library.
 3. The search returns a complete turn or a sequence of actions. For an
    action sequence, `Turn::try_from` requires a move followed by a shot.
 4. The adapter applies its own turn and flushes the reply. Persistent
-   sessions reuse the board and model. Each search starts a new tree.
+   sessions reuse the board and model. [Persistent PUCT](botzone.md#persistent-play)
+   can also follow the actual move and reply to retain a subtree.
 
 ## Actions and turns
 
@@ -116,6 +117,14 @@ parent's perspective. One proven winning action solves a node as a win. A
 loss requires every legal action to lose. A draw requires every action to be
 resolved and the best one to draw. At the time limit, a proven win
 takes priority over a more frequently visited, unresolved action.
+
+[`PolicySession`](../engine/src/policy/session.rs) checks the complete position
+before promoting a subtree. The player follows two full turns. During
+[self-play](training.md#self-play-reuse), a teacher follows one sampled
+action, including the move before an Amazons shot. Only child visits count
+towards the next budget. The optional [evaluation cache](../training/evaluation_cache.rs)
+stores raw values and ordered policy logits within one game. Visit counts
+and proofs belong to the search tree.
 
 [Amazons](../games/amazons/src/neural.rs) and [Ataxx](../games/ataxx/src/neural.rs)
 each define their spatial features, model signatures and policy projections.

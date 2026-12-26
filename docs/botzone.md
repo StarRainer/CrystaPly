@@ -80,8 +80,8 @@ For local binaries set both `CRYSTAPLY_KEEP_RUNNING=1` and
 the opponent's reply. It checks the full new position before retaining a
 subtree. A miss, restart, incomplete expansion or exhausted tree starts a
 fresh search. Both shots count in Amazons. Ataxx checks the clone source
-and retains the repetition history. Training and single-request search
-always start with a fresh tree.
+and retains the repetition history. Single-request players and reanalysis
+start with fresh trees. Native CPU self-play has [separate reuse controls](training.md#self-play-reuse).
 
 Set `CRYSTAPLY_KEEP_RUNNING=1` for a local persistent player. Use the
 [arena](arena.md) with `--keep-a --keep-b` when both programs use this setting.

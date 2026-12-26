@@ -1,4 +1,4 @@
-//! Bounded reuse between complete turns of one persistent player.
+//! Bounded reuse between full turns or adjacent self-play decisions.
 use super::{
     Duration, Instant, NODE_BYTES, Node, PolicyResult, PolicySearch, PolicyTree, Puct, TreePosition,
 };
@@ -24,6 +24,8 @@ pub enum Reuse {
     Capacity,
     Deadline,
     Overflow,
+    /// The child already exceeds the next self-play target.
+    OverBudget,
     Hit,
 }
 
@@ -37,6 +39,11 @@ pub struct TurnSearch<A> {
     pub migration: Duration,
     /// Largest combined node storage during migration or at search end.
     pub tree_bytes: usize,
+}
+
+enum Transition<'a, A> {
+    Turns(&'a [A]),
+    Decision(Option<A>),
 }
 
 /// Own one evaluator and configuration for the lifetime of one game.
@@ -127,7 +134,7 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
     fn promote(
         &mut self,
         current: &P,
-        played: &[P::Action],
+        transition: Transition<'_, P::Action>,
         visits: Simulations,
         peak: &mut usize,
         expired: impl Fn() -> bool,
@@ -137,6 +144,11 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
         if tree.full {
             return Err(Reuse::Full);
         }
+        let (played, single) = match &transition {
+            Transition::Turns(actions) => (*actions, false),
+            Transition::Decision(None) => return Err(Reuse::First),
+            Transition::Decision(Some(action)) => (std::slice::from_ref(action), true),
+        };
         let mut index = 0;
         let original_player = board.to_move();
         let mut handoffs = 0;
@@ -158,7 +170,7 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
             handoffs += usize::from(board.to_move() != next.to_move());
             board = next;
         }
-        if handoffs != 2 || board != *current || board.to_move() != original_player {
+        if board != *current || (!single && (handoffs != 2 || board.to_move() != original_player)) {
             return Err(Reuse::Mismatch);
         }
         let root = tree.nodes[index];
@@ -168,6 +180,11 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
             } else {
                 Reuse::Unexpanded
             });
+        }
+        // A self-play budget can shrink after a deep search or before a shot.
+        // Clipping visits would leave inconsistent values, proofs and children.
+        if single && matches!(visits, Simulations::Total(n) if root.visits - 1 > n) {
+            return Err(Reuse::OverBudget);
         }
         // MAX is the timed search sentinel. Leave room for every requested
         // visit when an explicit finite budget is used.
@@ -188,19 +205,44 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
         budget: Duration,
         visits: Simulations,
     ) -> Option<TurnSearch<P::Action>> {
-        self.search_from(board, played, budget, visits, Instant::now())
+        self.search_from(
+            board,
+            Transition::Turns(played),
+            budget,
+            visits,
+            Instant::now(),
+        )
+    }
+
+    /// Search the next self-play decision with a fixed total child-visit budget.
+    /// Pass the action actually played, including intermediate actions that
+    /// preserve the current player. None starts a fresh game. An over-budget
+    /// child is discarded so the output remains a valid fixed-budget target.
+    pub fn search_decision(
+        &mut self,
+        board: P,
+        played: Option<P::Action>,
+        visits: u32,
+    ) -> Option<TurnSearch<P::Action>> {
+        self.search_from(
+            board,
+            Transition::Decision(played),
+            Duration::MAX,
+            Simulations::Total(visits),
+            Instant::now(),
+        )
     }
 
     fn search_from(
         &mut self,
         board: P,
-        played: &[P::Action],
+        transition: Transition<'_, P::Action>,
         budget: Duration,
         visits: Simulations,
         started: Instant,
     ) -> Option<TurnSearch<P::Action>> {
         let mut peak = 0;
-        let promoted = self.promote(&board, played, visits, &mut peak, || {
+        let promoted = self.promote(&board, transition, visits, &mut peak, || {
             started.elapsed() >= budget
         });
         let (mut search, reuse, inherited) = match promoted {
@@ -286,7 +328,7 @@ mod tests {
         let cold = session
             .search_from(
                 Line(4),
-                &[1, 1],
+                Transition::Turns(&[1, 1]),
                 Duration::from_millis(1),
                 New(2),
                 Instant::now() - Duration::from_secs(1),
@@ -295,6 +337,21 @@ mod tests {
         assert_eq!(cold.reuse, Reuse::Deadline);
         assert_eq!(cold.evaluations, 0);
         assert_eq!(cold.result.path, [1]);
+    }
+
+    #[test]
+    fn decision_budget_counts_only_child_visits_and_never_clips_a_tree() {
+        let mut session = PolicySession::new(Puct::default(), eval);
+        session.search_decision(Line(0), None, 4).unwrap();
+        let hit = session.search_decision(Line(1), Some(1), 3).unwrap();
+        assert_eq!((hit.reuse, hit.inherited), (Reuse::Hit, 4));
+        assert_eq!((hit.simulations, hit.evaluations), (0, 0));
+        assert_eq!(hit.result.root.actions, [(1, 3)]);
+        let cold = session.search_decision(Line(2), Some(1), 1).unwrap();
+        assert_eq!((cold.reuse, cold.inherited), (Reuse::OverBudget, 0));
+        assert_eq!((cold.simulations, cold.evaluations), (1, 2));
+        let restart = session.search_decision(Line(3), None, 1).unwrap();
+        assert_eq!((restart.reuse, restart.inherited), (Reuse::First, 0));
     }
 
     #[test]
@@ -347,7 +404,7 @@ mod tests {
         let mut session = PolicySession::new(Puct::default(), eval);
         session.search(Line(0), &[], Duration::MAX, New(4)).unwrap();
         let calls = std::cell::Cell::new(0);
-        let result = session.promote(&Line(2), &[1, 1], New(1), &mut 0, || {
+        let result = session.promote(&Line(2), Transition::Turns(&[1, 1]), New(1), &mut 0, || {
             calls.set(calls.get() + 1);
             calls.get() >= 4
         });

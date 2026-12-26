@@ -65,7 +65,7 @@ type Stones = [u64; 2];
 
 /// Occupancy after conversion plus the judge's pre-conversion snapshots.
 /// History matters for legality, so identical stones alone are not a position key.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Board {
     stones: Stones,
     ply: u16,

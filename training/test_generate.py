@@ -54,6 +54,102 @@ class Generation(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 generate.generate(args)
 
+    def test_native_reuse_preserves_every_byte_across_worker_counts(self):
+        for game in ("ataxx", "amazons"):
+            args = self.options(game)
+            args.visits = 12
+            cold = generate.generate(args)
+            args.directory = args.directory.with_name(game + "-reused")
+            args.workers = 1
+            args.reuse_tree = True
+            reused = generate.generate(args)
+            self.assertEqual(reused["dataset_id"], cold["dataset_id"])
+            self.assertEqual(reused["stats"], cold["stats"])
+            report = reused["report"]
+            self.assertTrue(reused["reuse_tree"])
+            self.assertGreater(report["hits"], 0)
+            self.assertGreater(report["inherited"], 0)
+            self.assertLess(report["evaluations"], cold["report"]["evaluations"])
+            self.assertEqual(
+                report["simulations"] + report["inherited"],
+                cold["report"]["simulations"],
+            )
+            self.assertEqual(
+                generate.manifest(args.directory / "selfplay.bin", game), reused
+            )
+
+    def test_cached_evaluations_preserve_targets_with_and_without_tree_reuse(self):
+        for game in ("ataxx", "amazons"):
+            args = self.options(game)
+            args.visits = 12
+            cold = generate.generate(args)
+            for reuse in (False, True):
+                args.reuse_tree = reuse
+                args.eval_cache = 128
+                args.directory = self.root / f"{game}-cache-{reuse}"
+                cached = generate.generate(args)
+                self.assertEqual(cached["dataset_id"], cold["dataset_id"])
+                self.assertEqual(cached["stats"], cold["stats"])
+                report = cached["report"]
+                self.assertEqual(report["eval_cache"], args.eval_cache)
+                if not reuse:
+                    self.assertGreater(report["cache_hits"], 0)
+                    self.assertEqual(
+                        report["evaluations"] + report["cache_hits"],
+                        cold["report"]["evaluations"],
+                    )
+                with self.assertRaisesRegex(ValueError, "accounting"):
+                    generate.inspect_games(
+                        args.directory / "selfplay.bin", cached | {"eval_cache": 0}
+                    )
+
+    def test_cache_bounds_and_backend_are_checked_before_generation(self):
+        for size in (-1, 1025):
+            args = self.options()
+            args.eval_cache = size
+            with self.assertRaisesRegex(ValueError, "evaluation slots"):
+                generate.generate(args)
+            self.assertFalse(args.directory.exists())
+        args = self.options(backend="batch-cpu")
+        args.eval_cache = 8
+        with self.assertRaisesRegex(ValueError, "native CPU PUCT"):
+            generate.generate(args)
+        self.assertFalse(args.directory.exists())
+
+    def test_reuse_rejects_uct_batching_and_unverified_generator_reports(self):
+        for backend in ("cpu", "batch-cpu", "torch-cpu", "cuda-graph"):
+            args = self.options("amazons", backend)
+            args.reuse_tree = True
+            if backend == "cpu":
+                args.model = None
+            with self.assertRaisesRegex(ValueError, "native CPU PUCT"):
+                generate.generate(args)
+            self.assertFalse(args.directory.exists())
+
+        args = self.options()
+        args.reuse_tree = True
+        run = generate.run_generator
+
+        def corrupt(*parts):
+            report = run(*parts)
+            report["inherited"] += 1
+            return report
+
+        with patch.object(generate, "run_generator", side_effect=corrupt):
+            with self.assertRaisesRegex(ValueError, "accounting"):
+                generate.generate(args)
+        self.assertFalse(args.directory.exists())
+
+    def test_reuse_resets_between_games_and_accepts_a_terminal_opening(self):
+        args = self.options()
+        args.model = None
+        args.reuse_tree = True
+        args.start, args.games = 123, 1
+        result = generate.generate(args)
+        self.assertEqual(result["stats"]["decisions"], 0)
+        self.assertEqual(result["report"]["hits"], 0)
+        self.assertEqual(result["report"]["evaluations"], 0)
+
     def test_shard_without_manifest_never_appears(self):
         args = self.options()
 
