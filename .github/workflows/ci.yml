@@ -45,7 +45,7 @@ jobs:
         run: |
           cargo build --release --locked --example reanalyze --example ataxx_reanalyze \
             --example distill --example ataxx_selfplay
-          python -S -m unittest -v training.test_wire training.test_generate
+          python -S -m unittest -v training.test_wire training.test_generate arena.test_duel
       - name: Build and exercise both Botzone players offline
         shell: bash
         run: |
@@ -85,7 +85,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install ruff==0.14.14
-      - run: ruff check training botzone games .github/scripts
+      - run: ruff check training botzone games arena .github/scripts
       - name: Check the standard-library-only installation
         run: |
           python -S -m unittest discover -s training
@@ -151,6 +151,9 @@ jobs:
           }
           check_reanalysis amazons target/az-games target/demo ""
           check_reanalysis ataxx target/ax-games target/ataxx ataxx_
+          cargo build --release --locked --example trace
+          printf '0 0 1 1\n6 0 5 1\n1 1 2 2\n' | "$examples/trace" ataxx target/ataxx/best.bin reuse new 64 --verify
+          printf '2 0 0 0 2 0\n2 7 0 7 2 7\n0 0 1 0 0 0\n' | "$examples/trace" amazons target/demo/best.bin reuse total 64 --verify
       - name: Package the generated neural players with separate storage files
         run: |
           echo '{"CRYSTAPLY_PUCT_EXPLORATION":1,"CRYSTAPLY_PUCT_FPU":0,"CRYSTAPLY_TIME_MS":10}' > target/runtime.json

@@ -16,7 +16,8 @@ cargo test --workspace --all-targets --locked
 cargo test --workspace --doc --locked
 cargo doc --workspace --no-deps --locked
 cargo build --release --workspace --locked
-ruff check training botzone games .github/scripts
+ruff check training botzone games arena .github/scripts
+python -S -m unittest arena.test_duel
 python -S -m unittest discover -s botzone
 python -m unittest discover -s .github/scripts
 python -m unittest discover -s training
