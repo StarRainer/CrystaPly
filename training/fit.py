@@ -13,7 +13,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import ataxx, records
+from . import annotations, ataxx, records
+from .generate import digest
 from .records import future_arrows, territory_cache
 
 
@@ -157,7 +158,17 @@ def export(model, path):
 
 
 class Shards:
-    def __init__(self, paths, device, *, arrows=False, territory=False, game="amazons"):
+    def __init__(
+        self,
+        paths,
+        device,
+        *,
+        arrows=False,
+        territory=False,
+        game="amazons",
+        reanalysis=(),
+        policy_mix=None,
+    ):
         if game not in ("ataxx", "amazons") or (
             game == "ataxx" and (arrows or territory)
         ):
@@ -166,10 +177,22 @@ class Shards:
         rules = ataxx if game == "ataxx" else records
         self.side = rules.SIDE
         self.pad = rules.PAD
-        files = [rules.make_cache(p) for p in paths]
+        if bool(reanalysis) != (policy_mix is not None) or (
+            policy_mix is not None and not 0 <= policy_mix <= 1
+        ):
+            raise ValueError("Use reanalysis together with a policy fraction in [0, 1]")
+        overlays = {}
+        for file in reanalysis:
+            info, rows = annotations.load(file)
+            key = info["dataset_id"]
+            if key in overlays:
+                raise ValueError("Multiple annotations for one shard")
+            overlays[key] = info, rows
+        self.annotated = sum(len(rows) for _, rows in overlays.values())
         arrays = []
         game_ids = set()
-        for f in files:
+        for path in paths:
+            f = rules.make_cache(path)
             with np.load(f) as data:
                 current = set(np.unique(data["games"]))
                 if game_ids & current:
@@ -178,6 +201,9 @@ class Shards:
                 shard = {
                     k: data[k] for k in ("planes", "ids", "weights", "outcome", "games")
                 }
+                overlay = overlays.pop(digest(path), None) if overlays else None
+                if overlay:
+                    annotations.apply(shard, path, game, *overlay, policy_mix)
                 if arrows:
                     shard["future"] = future_arrows(
                         shard["games"], shard["planes"], shard["outcome"]
@@ -190,6 +216,8 @@ class Shards:
                 arrays.append(
                     {k: torch.from_numpy(v).to(device) for k, v in shard.items()}
                 )
+        if overlays:
+            raise ValueError("Reanalysis file does not match any input shard")
         self.data = {k: torch.cat([x[k] for x in arrays]) for k in arrays[0]}
         split = self.data.pop("games") % 20 == 0
         self.train = torch.where(~split)[0]
@@ -202,7 +230,12 @@ class Shards:
         self.device = device
         print(
             json.dumps(
-                dict(games=len(game_ids), train=len(self.train), valid=len(self.valid))
+                dict(
+                    games=len(game_ids),
+                    train=len(self.train),
+                    valid=len(self.valid),
+                    annotated=self.annotated,
+                )
             ),
             flush=True,
         )
@@ -358,6 +391,8 @@ def train(args):
         device,
         arrows=args.arrow_weight > 0,
         game=args.game,
+        reanalysis=args.reanalysis,
+        policy_mix=args.policy_mix,
         territory=args.territory
         or (teacher is not None and teacher.stem[0].in_channels == 16),
     )
@@ -404,6 +439,7 @@ def train(args):
                 bf16=mixed,
                 train=len(data.train),
                 valid=len(data.valid),
+                annotated=data.annotated,
             ),
             default=str,
             indent=2,
@@ -467,6 +503,16 @@ if __name__ == "__main__":
     parser.add_argument("--teacher-policy", type=float, default=0.0)
     parser.add_argument("--teacher-value", type=float, default=0.0)
     parser.add_argument(
+        "--reanalysis",
+        type=Path,
+        action="append",
+        default=[],
+        help="search annotations, at most one per input shard",
+    )
+    parser.add_argument(
+        "--policy-mix", type=float, help="fraction from reanalysis in [0, 1]"
+    )
+    parser.add_argument(
         "--grow", action="store_true", help="allow a wider or deeper model on resume"
     )
     parser.add_argument(
@@ -479,6 +525,8 @@ if __name__ == "__main__":
         parser.error("teacher fractions must be in [0, 1]")
     if bool(args.teacher) != bool(args.teacher_policy or args.teacher_value):
         parser.error("provide --teacher together with at least one positive fraction")
+    if args.teacher and args.reanalysis:
+        parser.error("use separate runs for teacher distillation and reanalysis")
     if args.grow and not args.resume:
         parser.error("--grow requires --resume")
     if not (0 <= args.blocks <= 64 and args.epochs > 0 and args.batch > 0):

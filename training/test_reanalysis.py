@@ -8,8 +8,15 @@ import unittest
 
 HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
 if HAS_ARRAYS:
-    from training import annotations as ann, reanalysis, test_ataxx, test_neural
-    from training.targets import SEARCH
+    import numpy as np
+    from training import (
+        annotations as ann,
+        reanalysis,
+        records,
+        test_ataxx,
+        test_neural,
+    )
+    from training.targets import SEARCH, Proof
 
 
 def reply(gid=17, phase=0, proof=2, visits=(3, 1), actions=(72, 8)):
@@ -94,3 +101,56 @@ class ReanalysisTests(unittest.TestCase):
         self.output.write_bytes(self.output.read_bytes()[:-1])
         with self.assertRaisesRegex(ValueError, "checksum"):
             ann.load(self.output)
+
+    def test_proof_priority_does_not_depend_on_historical_action(self):
+        original = next(ann.decisions(self.path, "amazons")).target
+        unresolved = ann.decode(reply(), "amazons")[17, 110, 0]
+        win = ann.decode(reply(proof=1), "amazons")[17, 110, 0]
+        np.testing.assert_equal(ann.mix_policy(original, unresolved, 1), [1, 0])
+        np.testing.assert_equal(ann.mix_policy(original, win, 0), [1, 0])
+        np.testing.assert_equal(ann.mix_policy(original, win, 0.25), [0, 1])
+        draw = ann.decode(reply(proof=0), "ataxx")[17, 110, 0]
+        unknown = replace(original, proof=Proof.UNKNOWN)
+        np.testing.assert_equal(ann.mix_policy(unknown, draw, 0.5), [0, 1])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "install PyTorch")
+    def test_train_only_mixing_preserves_outcomes_and_cache(self):
+        from training.fit import Shards
+
+        raw = bytearray(self.path.read_bytes())
+        SEARCH.pack_into(raw, 8 + records.HEADER.size, 0, 12, Proof.UNKNOWN, 8)
+        validation = bytearray(raw[8:])
+        shot = records.HEADER.size + SEARCH.size + 2 * records.ENTRY.size
+        for pos in (0, shot):
+            ann.GAME.pack_into(validation, pos, 20)
+        self.path.write_bytes(raw + validation)
+        info = dict(game="amazons", factor=2, dataset_id=ann.digest(self.path), count=1)
+        ann.save(self.output, info, reply())
+        cache = records.make_cache(self.path)
+        before = ann.digest(cache)
+        baseline = Shards([self.path], "cpu")
+        for fraction in (0, 0.25, 0.5, 1):
+            data = Shards(
+                [self.path], "cpu", reanalysis=[self.output], policy_mix=fraction
+            )
+            self.assertEqual(data.annotated, 1)
+            for key, original in baseline.data.items():
+                start = int(key == "weights" and fraction > 0)
+                np.testing.assert_equal(
+                    data.data[key][start:].numpy(), original[start:].numpy()
+                )
+            expected = (1 - fraction) * np.array([2 / 3, 1 / 3]) + fraction * np.array(
+                [0.25, 0.75]
+            )
+            np.testing.assert_equal(
+                data.data["weights"][0, :2].numpy(), expected.astype("float16")
+            )
+        self.assertEqual(before, ann.digest(cache))
+        for files, mix in (
+            ([], 1),
+            ([self.output], None),
+            ([self.output], 1.1),
+            ([self.output] * 2, 1),
+        ):
+            with self.assertRaises(ValueError):
+                Shards([self.path], "cpu", reanalysis=files, policy_mix=mix)

@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import struct
 
+import numpy as np
+
 from . import ataxx, records
 from .generate import MAGIC, digest
 from .targets import SEARCH, Proof, Target, search_policy
@@ -166,3 +168,32 @@ def aligned(path, game, info, rows):
         index += 1
     if found != len(rows):
         raise ValueError("Unknown reanalysis decision")
+
+
+def mix_policy(source, row, fraction):
+    """Mix normalized policies by action ID, keeping a proven move decisive."""
+    counts = np.asarray(source.policy_counts, dtype=np.float64)
+    original = counts / counts.sum()
+    if fraction == 0:
+        return original
+    scores = dict(zip(row.actions, row.policy, strict=True))
+    counts = np.array([scores[a] for a in source.actions], dtype=np.float64)
+    deeper = counts / counts.sum()
+    if row.proof in (Proof.WIN, Proof.DRAW):
+        return deeper
+    if source.proof in (Proof.WIN, Proof.DRAW):
+        return original
+    return (1 - fraction) * original + fraction * deeper
+
+
+def apply(shard, path, game, info, rows, fraction):
+    """Update the in-memory training weights only, leaving cached rows untouched."""
+    for i, decision, annotation in aligned(path, game, info, rows):
+        target = decision.target
+        count = len(target.actions)
+        if shard["games"][i] != decision.game or not np.array_equal(
+            shard["ids"][i, :count], target.actions
+        ):
+            raise ValueError("Cached decision differs from the replay")
+        if fraction:
+            shard["weights"][i, :count] = mix_policy(target, annotation, fraction)
