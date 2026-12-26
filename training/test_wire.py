@@ -41,7 +41,8 @@ def history(game):
 
 def zeros(batch):
     scores = bytearray()
-    for _, _, n in wire.ROW.iter_unpack(batch.tokens[wire.BATCH.size :]):
+    for tree, seq, n, row in wire.ROW.iter_unpack(batch.tokens[wire.BATCH.size :]):
+        scores.extend(wire.ROW.pack(tree, seq, n, row))
         scores.extend(bytes(4 * (1 + n)))
         scores.extend(struct.pack("<f", -1e9) * (batch.width - n))
     return batch.reply(batch.ids, scores)
@@ -65,7 +66,7 @@ class WireTests(unittest.TestCase):
         wire.send(stream, b"K", 1, layout.descriptor())
         wire.send(stream, b"A", 1, b"result")
         wire.send(stream, b"D", 1, wire.NUMBER.pack(1))
-        wire.send(stream, b"Z", 1, b'{"batches":0}')
+        wire.send(stream, b"Z", 1, b'{"wire":{"batches":0}}')
         valid = stream.getvalue()
         with patch("training.wire.secrets.randbelow", return_value=0):
             for data in (valid[:-1], valid + b"x", valid + valid):
@@ -81,6 +82,18 @@ class WireTests(unittest.TestCase):
                         lambda _: None,
                         lambda: None,
                     )
+
+    def test_unrelated_output_cannot_renew_deadlines(self):
+        with self.assertRaises(TimeoutError):
+            monitor(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    "import os,time;os.read(0,16);[(os.write(1,b'log'),time.sleep(.02)) for i in range(100)]",
+                ],
+                0.5,
+            )
 
     def test_watchdog_bounds_stalls_and_drains_logs(self):
         base = [sys.executable, "-S", "-c"]
@@ -101,18 +114,24 @@ class WireTests(unittest.TestCase):
     "build both reanalysis examples",
 )
 class LiveTests(unittest.TestCase):
-    def run_worker(self, game, evaluate, *, wrong_model=False):
+    def run_worker(self, game, evaluate, *, wrong_model=False, jobs=None):
         model = weights(game)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "model"
             path.write_bytes(model)
             cmd = [command(game), path, "--remote", "8", "16", "64", "5000", "check"]
+            if jobs:
+                cmd[-1] = "run"
             with subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             ) as worker:
+                from threading import Timer
+
+                deadline = Timer(10, worker.kill)
+                deadline.start()
                 try:
                     out = []
                     if wrong_model:
@@ -122,19 +141,20 @@ class LiveTests(unittest.TestCase):
                         worker.stdin,
                         model,
                         game,
-                        [b" " * 131072 + history(game), history(game)],
+                        jobs or [b" " * 131072 + history(game), history(game)],
                         8,
                         evaluate,
                         out.append,
                         lambda: None,
                     )
                     self.assertEqual(worker.wait(timeout=5), 0)
-                    self.assertGreater(summary["checked"], 0)
+                    self.assertGreater(summary["wire"]["checked"], 0)
                     self.assertEqual(len(out), 2)
                     for data in out:
                         length, gid = struct.unpack_from("<IQ", data)
                         self.assertEqual((length, gid), (len(data) - 4, 17))
                 finally:
+                    deadline.cancel()
                     if worker.poll() is None:
                         worker.kill()
 
@@ -144,17 +164,35 @@ class LiveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_worker(game, zeros, wrong_model=True)
 
+    def test_reverse_two_predictions_with_identical_policy_indices(self):
+        def swap(batch):
+            self.assertEqual(batch.rows, 2)
+            middle = len(batch.ids) // 2
+            self.assertEqual(batch.ids[:middle], batch.ids[middle:])
+            self.assertNotEqual(batch.boards[:64], batch.boards[64:])
+            data = zeros(batch)
+            start = wire.BATCH.size + len(batch.ids)
+            half = (len(data) - start) // 2
+            return data[:start] + data[start + half :] + data[start : start + half]
+
+        lines = []
+        for game, them in [(17, 15 << 60), (18, 15 << 56)]:
+            walls = (2**64 - 1) ^ (15 | them | (1 << 8))
+            lines.append(f"{game} 15 {them} {walls} 8 1 4096 0\n".encode())
+        with self.assertRaises(ValueError):
+            self.run_worker("amazons", swap, jobs=[b"".join(lines)])
+
     def test_bad_batch_identity_policy_and_floats(self):
         def corrupt(batch):
             data = bytearray(zeros(batch))
-            first = len(batch.tokens)
-            scores = first + len(batch.ids)
+            first = wire.BATCH.size
+            scores = first + len(batch.ids) + wire.ROW.size
             if fault == "order":
                 data[first : first + 4] = (
                     data[first + 2 : first + 4] + data[first : first + 2]
                 )
             elif fault == "rows":
-                i = wire.BATCH.size
+                i = scores - wire.ROW.size
                 j = i + wire.ROW.size
                 k = j + wire.ROW.size
                 data[i:k] = data[j:k] + data[i:j]
@@ -163,9 +201,9 @@ class LiveTests(unittest.TestCase):
             elif fault == "value":
                 struct.pack_into("<f", data, scores, 1.1)
             elif fault == "sequence":
-                data[wire.BATCH.size + 8] ^= 1
+                data[scores - 8] ^= 1
             elif fault == "generation":
-                data[wire.BATCH.size] ^= 1
+                data[scores - 16] ^= 1
             elif fault == "missing":
                 data.pop()
             elif fault == "padding":

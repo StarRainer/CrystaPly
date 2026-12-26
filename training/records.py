@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .generate import cache_path
+from .generate import cache_path, read_shard
 from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights
 
 HEADER = struct.Struct("<QQQQBBHH")
@@ -123,9 +123,9 @@ def _entries(data):
     return tuple(a * 64 + b for a, b in zip(src, dst, strict=True)), visits
 
 
-def samples(path, *, compact=False):
+def samples(path, *, compact=False, dataset_id=None):
     """Read targets and check v2 games from the first recorded move to the last shot."""
-    raw = memoryview(Path(path).read_bytes())
+    raw = read_shard(path, dataset_id)
     if raw[:8] != b"CPAZ02\0\0":
         raise ValueError("Unknown shard format")
 

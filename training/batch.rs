@@ -79,7 +79,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    pub fn report(&self) {
+    pub fn report(&self) -> String {
         // Numeric fields only. Keep stdout reserved for data frames.
         let sizes = self
             .sizes
@@ -87,7 +87,7 @@ impl Stats {
             .map(|(k, v)| format!(r#""{k}":{v}"#))
             .collect::<Vec<_>>()
             .join(",");
-        eprintln!(
+        format!(
             r#"{{"batch_sizes":{{{sizes}}},"evaluations":{},"peak_reserved":{},"full":{},"selection_ns":{},"evaluation_ns":{},"backup_ns":{},"queue_ns":{}}}"#,
             self.evaluations,
             self.peak_reserved,
@@ -96,7 +96,7 @@ impl Stats {
             self.evaluation.as_nanos(),
             self.backup.as_nanos(),
             self.queue.as_nanos()
-        );
+        )
     }
 }
 
@@ -118,11 +118,15 @@ impl Scheduler {
         let memory = number()?
             .checked_mul(1024 * 1024)
             .ok_or("invalid memory budget")?;
-        let micros = number()?;
+        let wait = match args.next().as_deref() {
+            Some("fixed") => Duration::MAX,
+            Some(value) => Duration::from_micros(value.parse()?),
+            None => return Err("missing collection timeout".into()),
+        };
         if !(1..=512).contains(&width)
             || !(1..=4096).contains(&roots)
             || memory == 0
-            || micros > 1_000_000
+            || (wait != Duration::MAX && wait > Duration::from_secs(1))
         {
             return Err("invalid scheduler limits".into());
         }
@@ -131,7 +135,7 @@ impl Scheduler {
             roots,
             memory,
             max_actions,
-            wait: Duration::from_micros(micros as u64),
+            wait,
             generation: 0,
             stats: Stats::default(),
         })

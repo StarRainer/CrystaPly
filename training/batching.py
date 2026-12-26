@@ -73,7 +73,7 @@ def limits(args, workers):
             args.batch_size,
             args.active_roots,
             args.tree_mib // workers,
-            args.wait_us,
+            "fixed" if args.fixed_shape else args.wait_us,
         )
     ]
 

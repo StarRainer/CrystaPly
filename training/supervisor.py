@@ -9,13 +9,21 @@ from threading import Thread
 import time
 
 
-def drain(pipe, tail, progress=None):
+def drain(pipe, tail):
     """Drain continuously even if a failing worker emits more than a pipe."""
     while data := os.read(pipe.fileno(), 65536):
-        if progress is not None:
-            progress[0] = time.monotonic()
         tail.extend(data)
         del tail[:-8192]
+
+
+def heartbeats(pipe, token, progress):
+    """Only a complete progress message can renew the worker deadline."""
+    buffer = bytearray()
+    while chunk := os.read(pipe.fileno(), 65536):
+        buffer.extend(chunk)
+        if token in buffer:
+            progress[0] = time.monotonic()
+        del buffer[: -(len(token) - 1)]
 
 
 def _job(process):
@@ -100,15 +108,16 @@ def monitor(command, timeout):
     progress = [time.monotonic()]
     errors = bytearray()
     with isolated(command) as child:
-        readers = []
-        for pipe, tail, signal_time in [
-            (child.stderr, errors, None),
-            (child.stdout, bytearray(), progress),
-        ]:
-            thread = Thread(target=drain, args=(pipe, tail, signal_time), daemon=True)
+        token = b"1" + os.urandom(15)
+        readers = [
+            Thread(target=drain, args=(child.stderr, errors), daemon=True),
+            Thread(
+                target=heartbeats, args=(child.stdout, token, progress), daemon=True
+            ),
+        ]
+        for thread in readers:
             thread.start()
-            readers.append(thread)
-        child.stdin.write(b"1")
+        child.stdin.write(token)
         child.stdin.flush()
         while child.poll() is None:
             remaining = timeout - (time.monotonic() - progress[0])
@@ -125,18 +134,23 @@ def monitor(command, timeout):
 
 
 def start_worker():
-    """A dead supervisor closes the sole writer, independent of protocol I/O."""
-    if os.read(sys.stdin.fileno(), 1) != b"1":
+    """Establish lifetime supervision before any CUDA import or Rust launch."""
+    token = sys.stdin.buffer.read(16)
+    if len(token) != 16 or not token.startswith(b"1"):
         raise RuntimeError("Missing supervisor")
-
-    # Job handles already guard parent death on Windows. A concurrent CRT
-    # read on descriptor zero can block DLL initialization during torch import.
-    if os.name == "nt":
-        return
-
-    def watch_parent():
-        if not os.read(sys.stdin.fileno(), 1):
-            _kill_group(os.getpid())
-            os._exit(1)
-
-    Thread(target=watch_parent, daemon=True).start()
+    if os.name != "nt":
+        # A separate sentinel still runs when Python or CUDA in the inference
+        # process is stuck. The parent alone owns the control pipe's writer.
+        if os.getpgrp() != os.getpid():
+            raise RuntimeError("Expected an isolated worker process group")
+        if os.fork() == 0:
+            os.close(1)
+            os.close(2)
+            try:
+                os.read(0, 1)
+            finally:
+                _kill_group(os.getpgrp())
+                os._exit(1)
+    # Job handles already guard parent death on Windows. A second CRT read
+    # on descriptor zero can block DLL initialization during torch import.
+    return lambda: os.write(sys.stdout.fileno(), token)

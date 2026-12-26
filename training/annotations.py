@@ -42,14 +42,16 @@ class Decision:
         return self.game, self.index, self.phase
 
 
-def decisions(path, game, *, compact=False):
+def decisions(path, game, *, compact=False, dataset_id=None):
     """Keep opening moves in replay order but label only searched decisions."""
     if game == "ataxx":
-        for gid, ply, played, planes, target in ataxx.turns(path, compact=compact):
+        for gid, ply, played, planes, target in ataxx.turns(
+            path, compact=compact, dataset_id=dataset_id
+        ):
             yield Decision(gid, ply, 0, played, target, planes[2].bit_count())
     elif game == "amazons":
         for gid, us, them, walls, shooter, target in records.samples(
-            path, compact=compact
+            path, compact=compact, dataset_id=dataset_id
         ):
             phase = int(shooter < 64)
             index = 2 * walls.bit_count() + phase
@@ -143,7 +145,7 @@ def check_played(decision, row, result):
         raise ValueError("Search proof contradicts the played continuation")
 
 
-def save(path, info, payload):
+def save(path, info, payload, *, verify_inputs=None):
     header = json.dumps(info, sort_keys=True).encode("utf8")
     data = MAGIC_RESULT + SIZE.pack(len(header)) + header + payload
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -158,6 +160,8 @@ def save(path, info, payload):
         with staged.open("rb") as stream:
             if stream.read(len(data)) != data or stream.read() != checksum:
                 raise ValueError("Written reanalysis file did not verify")
+        if verify_inputs:
+            verify_inputs()
         publish(staged, path)
 
 
@@ -188,7 +192,9 @@ def aligned(path, game, info, rows):
     """Yield matches in the trainer's row order, checking every key exactly once."""
     if info["game"] != game or info["dataset_id"] != digest(path):
         raise ValueError("Annotation source mismatch")
-    yield from match_replay(decisions(path, game), info["factor"], rows)
+    yield from match_replay(
+        decisions(path, game, dataset_id=info["dataset_id"]), info["factor"], rows
+    )
 
 
 def match_replay(replay, factor, rows, originals=None):

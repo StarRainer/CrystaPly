@@ -14,7 +14,7 @@ from .model_format import inspect_model
 FRAME = struct.Struct("<IcQ")
 NUMBER = struct.Struct("<Q")
 BATCH = struct.Struct("<QHH")
-ROW = struct.Struct("<QIH")
+ROW = struct.Struct("<QIHH")
 MAX_BYTES = 32 * 1024 * 1024
 MAX_GAMES = 16
 
@@ -65,7 +65,7 @@ class Layout:
     def descriptor(self):
         # Version 1 of the packed planes. FP32 scores on both ends.
         return struct.pack(
-            "<4sBBBBHH", b"CPB1", self.side, self.planes, 1, 32, self.pad, self.columns
+            "<4sBBBBHH", b"CPB2", self.side, self.planes, 1, 32, self.pad, self.columns
         )
 
 
@@ -92,9 +92,9 @@ class Batch:
         return cls(n, k, data[:meta], data[meta:end], data[end:])
 
     def reply(self, projected, scores):
-        if projected != self.ids or len(scores) != 4 * self.rows * (self.width + 1):
+        if projected != self.ids or len(scores) != 4 * self.rows * (self.width + 5):
             raise ValueError("Wrong policy projection or output shape")
-        return b"".join((self.tokens, projected, scores))
+        return b"".join((self.tokens[:BATCH.size], projected, scores))
 
 
 def replay_windows(payload):
@@ -139,6 +139,6 @@ def exchange(source, sink, model, game, windows, limit, evaluate, consume, progr
     if kind != b"Z" or source.read(1):
         raise ValueError("Expected one end frame followed by EOF")
     report = json.loads(summary)
-    if report["batches"] != batches:
+    if report["wire"]["batches"] != batches:
         raise ValueError("Incomplete evaluation report")
     return report

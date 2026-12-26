@@ -10,6 +10,7 @@ from pathlib import Path
 import random
 import struct
 import subprocess
+import tempfile
 import time
 
 from .annotations import decisions, decode, match_replay, save, validate
@@ -25,14 +26,15 @@ class Replay:
     covers the retained source buffer plus the per-decision Python objects.
     """
 
-    def __init__(self, path, game, index_mib=256):
+    def __init__(self, path, game, index_mib=256, dataset_id=None):
+        self.dataset_id = dataset_id
         self.path = path
         self.game = game
         self.rows = None
         capacity = (index_mib * 1024**2 - path.stat().st_size) // 640
         if capacity > 0:
             rows = []
-            for row in decisions(path, game, compact=True):
+            for row in decisions(path, game, compact=True, dataset_id=dataset_id):
                 if len(rows) >= capacity:
                     return
                 rows.append(row)
@@ -41,7 +43,7 @@ class Replay:
     def __iter__(self):
         if self.rows is not None:
             return iter(self.rows)
-        return decisions(self.path, self.game)
+        return decisions(self.path, self.game, dataset_id=self.dataset_id)
 
 
 def select(rows, count, sampling, seed, per_game=None):
@@ -123,8 +125,8 @@ def compare(expected, results, factor, verify):
             row.best != original.best_action
             or row.proof != original.proof
             or row.value != original.root_value
-            or dict(zip(row.actions, row.visits))
-            != dict(zip(original.actions, original.visits))
+            or row.actions != original.actions
+            or row.visits != original.visits
         ):
             raise ValueError(f"Search failed to reproduce {key}")
         changes += row.best != original.best_action
@@ -183,7 +185,9 @@ def run(args):
     worker = args.worker.resolve(strict=True)
     worker_id = digest(worker)
     mark("inputs")
-    replay = Replay(path, args.game, getattr(args, "index_mib", 256))
+    replay = Replay(
+        path, args.game, getattr(args, "index_mib", 256), source["dataset_id"]
+    )
     mark("index")
     selected = select(
         replay,
@@ -216,19 +220,30 @@ def run(args):
         report = json.loads(result.stderr) if backend == "batch-cpu" else {}
         return result.stdout, report
 
-    with ThreadPoolExecutor(max_workers=len(batches)) as pool:
-        parts, reports = zip(*pool.map(compute, batches), strict=True)
-        payload = b"".join(parts)
+    with tempfile.TemporaryDirectory() as folder:
+        if backend not in REMOTE:
+            snapshot = Path(folder) / "teacher.bin"
+            snapshot.write_bytes(args.model.read_bytes())
+            if digest(snapshot) != model_id:
+                raise ValueError("Model changed before launching search workers")
+            command[1] = snapshot
+        with ThreadPoolExecutor(max_workers=len(batches)) as pool:
+            parts, reports = zip(*pool.map(compute, batches), strict=True)
+            payload = b"".join(parts)
     mark("search")
     results = decode(payload, args.game)
     stats = compare(expected, results, args.factor, args.verify)
     mark("compare")
-    if (
-        model_id != digest(args.model)
-        or worker_id != digest(worker)
-        or source != manifest(path, args.game)
-    ):
-        raise ValueError("Reanalysis input changed during search")
+
+    def verify_inputs():
+        if (
+            model_id != digest(args.model)
+            or worker_id != digest(worker)
+            or source != manifest(path, args.game)
+        ):
+            raise ValueError("Reanalysis input changed during search")
+
+    verify_inputs()
     info = dict(
         game=args.game,
         dataset_id=source["dataset_id"],
@@ -239,6 +254,22 @@ def run(args):
         indexed=replay.rows is not None,
         backend=backend,
         worker_reports=list(reports),
+        scheduler={
+            key: getattr(args, key, None)
+            for key in (
+                "batch_size",
+                "active_roots",
+                "tree_mib",
+                "wait_us",
+                "fixed_shape",
+                "profile",
+                "gpu_mib",
+                "check_inference",
+                "timeout",
+            )
+        }
+        if backend != "cpu"
+        else None,
         workers=args.workers,
         engine_commit=revision(),
         factor=args.factor,
@@ -254,7 +285,7 @@ def run(args):
     for _ in match_replay(replay, args.factor, results, expected):
         pass
     mark("align")
-    save(args.output, info, payload)
+    save(args.output, info, payload, verify_inputs=verify_inputs)
     mark("save")
     seconds = previous - start
     report = dict(

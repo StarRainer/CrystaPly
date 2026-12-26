@@ -10,6 +10,7 @@ HAS_TORCH = all(importlib.util.find_spec(m) for m in ("numpy", "torch"))
 if HAS_TORCH:
     import numpy as np
     import torch
+    from games.ataxx.verify import index
     from training import ataxx, records
     from training.fit import Net, export, policy_value
     from training.inference import Inference, load_export
@@ -25,7 +26,7 @@ class ExportTests(unittest.TestCase):
     def test_all_formats_with_tail_and_padding(self):
         for game, inputs in (("ataxx", 8), ("amazons", 8), ("amazons", 16)):
             layout = ataxx if game == "ataxx" else records
-            ids = [0, 49, 32] if game == "ataxx" else [1, 64, 4096]
+            ids = [1, index(0, 2), 7] if game == "ataxx" else [1, 64, 4096]
             side = 7 if game == "ataxx" else 8
             for context in (False, True):
                 with self.subTest(game=game, inputs=inputs, context=context):
@@ -68,6 +69,16 @@ class ExportTests(unittest.TestCase):
                         np.testing.assert_array_equal(echo, indices[s])
                         np.testing.assert_allclose(got, wanted[s], atol=2e-6)
                     self.assertEqual(runner.report()["padding"], 3)
+
+    def test_reject_invalid_jump_duplicate_and_misplaced_padding(self):
+        export(Net(16, 1, 8, game="ataxx"), self.path)
+        runner = Inference(self.path.read_bytes(), "ataxx", "torch-cpu", 1)
+        for actions in ([49, 1], [1, 1], [ataxx.PAD, 1], [1, ataxx.PAD, 7]):
+            with self.assertRaisesRegex(ValueError, "projection"):
+                runner.predict(
+                    np.zeros((1, 8), dtype=np.uint64),
+                    np.array([actions], dtype=np.uint16),
+                )
 
     def test_reject_malformed_weights_and_masks(self):
         export(Net(16, 1, 8), self.path)

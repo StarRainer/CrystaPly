@@ -8,7 +8,7 @@ import numpy as np
 
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
-from .generate import cache_path
+from .generate import cache_path, read_shard
 from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights
 
 GAME = struct.Struct("<QHB")
@@ -40,9 +40,9 @@ def _entries(data):
     return zip(*ENTRY.iter_unpack(data), strict=True)
 
 
-def turns(path, *, compact=False):
+def turns(path, *, compact=False, dataset_id=None):
     """Replay every decision, including unlabeled moves needed for circular bans."""
-    raw = memoryview(Path(path).read_bytes())
+    raw = read_shard(path, dataset_id)
     if raw[:8] != b"CPAX02\0\0":
         raise ValueError("Unknown Ataxx shard")
     offset = 8

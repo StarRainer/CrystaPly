@@ -167,7 +167,7 @@ pub fn serve<P: TreePosition>(
         stdout.flush()?;
     }
     if let Some(pool) = scheduler {
-        pool.stats.report();
+        eprintln!("{}", pool.stats.report());
     }
     Ok(())
 }

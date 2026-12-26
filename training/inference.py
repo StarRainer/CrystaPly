@@ -59,12 +59,14 @@ class Slot:
         self.graph = None
         cuda = runner.device.type == "cuda"
         self.plane_host = torch.zeros(
-            (n, runner.inputs), dtype=torch.long, pin_memory=cuda
+            (n, runner.inputs + 2), dtype=torch.long, pin_memory=cuda
         )
         self.id_host = torch.full(
             (n, runner.columns), runner.pad, dtype=torch.long, pin_memory=cuda
         )
-        self.host = torch.empty((n, runner.columns + 1), pin_memory=cuda)
+        self.host = torch.empty(
+            (n, runner.columns + 5), dtype=torch.int32, pin_memory=cuda
+        )
         self.echo = torch.empty((n, runner.columns), dtype=torch.int16, pin_memory=cuda)
         self.masks = self.plane_host.to(runner.device, copy=True)
         self.ids = self.id_host.to(runner.device, copy=True)
@@ -86,19 +88,26 @@ class Slot:
     def forward(self):
         r = self.runner
         # Expand integer bit planes in NHWC order, preserving bit 63.
-        x = ((self.masks[:, None, :] >> r.shifts) & 1).float()
+        x = ((self.masks[:, None, : r.inputs] >> r.shifts) & 1).float()
         x = x.view(self.n, r.side, r.side, r.inputs).permute(0, 3, 1, 2)
         scores, value = policy_value(r.model(x), r.mapping[self.ids], self.ids == r.pad)
+        # Keep the four uint32 identity words in the very same output row
+        # as the FP32 predictions, including during graph capture and DMA.
+        token = self.masks[:, r.inputs :].view(torch.int32)
+        values = (value * 0.5).tanh()[:, None].view(torch.int32)
         return torch.cat(
-            ((value * 0.5).tanh()[:, None], scores), dim=1
+            (token, values, scores.view(torch.int32)), dim=1
         ), self.ids.short()
 
-    def run(self, masks, ids):
+    def run(self, masks, ids, tokens):
         r = self.runner
         count, width = ids.shape
         # Copy only real rows from the wire. Clear every unused cell before
         # replaying a graph that previously held a larger request.
-        self.plane_host.numpy()[:count] = masks.view(np.int64)
+        self.plane_host.numpy()[:count, : r.inputs] = masks.view(np.int64)
+        self.plane_host.numpy()[:count, r.inputs :] = (
+            tokens if tokens is not None else 0
+        )
         self.plane_host.numpy()[count:] = 0
         host_ids = self.id_host.numpy()
         host_ids.fill(r.pad)
@@ -130,7 +139,7 @@ class Slot:
                     r.timings[name] += (
                         self.events[i].elapsed_time(self.events[i + 1]) / 1000
                     )
-        return self.host.numpy()[:count, : width + 1].copy(), self.echo.numpy()[
+        return self.host.numpy()[:count, : width + 5].copy(), self.echo.numpy()[
             :count, :width
         ].view("<u2").copy()
 
@@ -167,6 +176,7 @@ class Inference:
         self.timings = dict(
             upload=0.0, forward=0.0, download=0.0, setup=0.0, evaluate=0.0
         )
+        self.order = hashlib.sha256()
         self.actual = 0
         self.padded = 0
         self.side = 7 if game == "ataxx" else 8
@@ -188,9 +198,10 @@ class Inference:
         )
         self.inputs = self.model.stem.in_channels
         self.shifts = torch.arange(self.side**2, device=self.device)[:, None]
-        self.mapping = torch.as_tensor(
-            layout.symmetry_tables()[1][0], device=self.device
-        )
+        mapping = layout.symmetry_tables()[1][0]
+        self.valid_id = np.any(mapping != mapping[self.pad], axis=1)
+        self.valid_id[self.pad] = True
+        self.mapping = torch.as_tensor(mapping, device=self.device)
         self._slot(batch_size)
 
     def _slot(self, n):
@@ -201,7 +212,7 @@ class Inference:
         return self.slots[n]
 
     @torch.inference_mode()
-    def predict(self, masks, ids):
+    def predict(self, masks, ids, *, tokens=None):
         """Inputs are uint64 bit planes and padded, ordered uint16 action IDs."""
         count, width = ids.shape
         if not (
@@ -213,6 +224,16 @@ class Inference:
             and ids.max() <= self.pad
         ):
             raise ValueError("Invalid evaluation tensor")
+        ordered = np.sort(ids, axis=1)
+        if (
+            not self.valid_id[ids].all()
+            or (ids[:, 0] == self.pad).any()
+            or (
+                (ordered[:, :-1] == ordered[:, 1:]) & (ordered[:, 1:] != self.pad)
+            ).any()
+            or ((ids[:, :-1] == self.pad) & (ids[:, 1:] != self.pad)).any()
+        ):
+            raise ValueError("Invalid action projection or padding")
         # Tail sizes use at most four extra shapes, so graph memory is bounded.
         n = (
             self.batch_size
@@ -221,14 +242,15 @@ class Inference:
         )
         slot = self._slot(n)
         started = time.perf_counter()
-        output, projected = slot.run(masks, ids)
+        raw, projected = slot.run(masks, ids, tokens)
+        output = raw[:, 4:].view(np.float32)
         if not np.isfinite(output).all() or np.any(np.abs(output[:, 0]) > 1):
             raise ValueError("Non-finite or out-of-range prediction")
         self.sizes[n] = self.sizes.get(n, 0) + 1
         self.actual += count
         self.padded += n - count
         self.timings["evaluate"] += time.perf_counter() - started
-        return output, projected
+        return (output if tokens is None else raw), projected
 
     def evaluate(self, batch):
         """Validate row boundaries and return the IDs used for projection."""
@@ -236,7 +258,7 @@ class Inference:
 
         metadata = np.frombuffer(
             batch.tokens,
-            dtype=[("tree", "<u8"), ("seq", "<u4"), ("count", "<u2")],
+            dtype=[("tree", "<u8"), ("seq", "<u4"), ("count", "<u2"), ("row", "<u2")],
             offset=BATCH.size,
         )
         if metadata.dtype.itemsize != ROW.size:
@@ -249,13 +271,15 @@ class Inference:
             counts.min() == 0
             or counts.max() != k
             or np.unique(metadata["tree"]).size != n
+            or not np.array_equal(metadata["row"], np.arange(n))
             or np.any((np.arange(k) >= counts[:, None]) != (ids == self.pad))
         ):
             raise ValueError("Invalid search identities or action padding")
-        results, projected = self.predict(boards, ids)
-        return batch.reply(
-            projected.tobytes(), results.astype("<f4", copy=False).tobytes()
-        )
+        self.order.update(batch.tokens)
+        self.order.update(batch.ids)
+        tags = np.frombuffer(batch.tokens, dtype="<i8", offset=BATCH.size).reshape(n, 2)
+        results, projected = self.predict(boards, ids, tokens=tags)
+        return batch.reply(projected.tobytes(), results.tobytes())
 
     def report(self):
         gpu = self.device.type == "cuda"
@@ -266,6 +290,7 @@ class Inference:
             cuda=torch.version.cuda if gpu else None,
             peak_device_bytes=torch.cuda.max_memory_reserved() if gpu else 0,
             shapes=self.sizes,
+            layout_digest=self.order.hexdigest(),
             fixed_shape=self.fixed,
             rows=self.actual,
             padding=self.padded,

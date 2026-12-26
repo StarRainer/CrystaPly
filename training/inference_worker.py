@@ -1,7 +1,6 @@
 """Private child entry point. Only the supervisor publishes completed output."""
 
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +11,7 @@ from .supervisor import drain, start_worker
 from .wire import exchange, replay_windows
 
 
-def run(root):
+def run(root, progress):
     started = time.perf_counter()
     config = json.loads((root / "job.json").read_text(encoding="utf8"))
     from .inference import Inference
@@ -22,9 +21,6 @@ def run(root):
     if runner.model_id != config["model_id"]:
         raise ValueError("The model changed before inference")
     ready = time.perf_counter()
-
-    def progress():
-        os.write(sys.stdout.fileno(), b".")
 
     progress()
     errors = bytearray()
@@ -66,17 +62,19 @@ def run(root):
         proc.stdout.close()
         proc.stderr.close()
     report = dict(
-        wire=wire,
+        wire=wire["wire"],
         inference=runner.report(),
-        scheduler=json.loads(errors),
+        scheduler=wire["scheduler"],
         startup_seconds=ready - started,
         total_seconds=time.perf_counter() - started,
     )
-    if report["scheduler"]["evaluations"] != report["inference"]["rows"]:
+    expected = report["inference"]["rows"]
+    if report["scheduler"]["evaluations"] != expected or report["wire"]["checked"] != (
+        expected if config["cmd"][-1] == "check" else 0
+    ):
         raise ValueError("Incomplete search evaluations")
     (root / "report.json").write_text(json.dumps(report), encoding="utf8")
 
 
 if __name__ == "__main__":
-    start_worker()
-    run(Path(sys.argv[1]))
+    run(Path(sys.argv[1]), start_worker())

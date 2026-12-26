@@ -14,6 +14,14 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def read_shard(path, expected=None):
+    """Bind the exact buffer consumed by replay, even across path replacement."""
+    raw = memoryview(Path(path).read_bytes())
+    if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("Replayed bytes do not match the expected shard")
+    return raw
+
+
 def cache_path(path, game):
     with path.open("rb") as stream:
         if stream.read(8) != MAGIC[game]:

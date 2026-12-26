@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
 if HAS_ARRAYS:
@@ -74,6 +75,20 @@ class ReanalysisTests(unittest.TestCase):
         for raw in (reply(proof=-1), reply(actions=(72, 9))):
             with self.assertRaises(ValueError):
                 reanalysis.compare(expected, ann.decode(raw, "amazons"), 2, False)
+
+    def test_replacement_during_replay_and_before_publication(self):
+        expected = ann.digest(self.path)
+        with patch.object(Path, "read_bytes", return_value=b"changed"):
+            for limit in (0, 256):
+                with self.assertRaisesRegex(ValueError, "Replayed bytes"):
+                    list(reanalysis.Replay(self.path, "amazons", limit, expected))
+
+        def changed():
+            raise ValueError("input changed")
+
+        with self.assertRaisesRegex(ValueError, "input changed"):
+            ann.save(self.output, {}, reply(), verify_inputs=changed)
+        self.assertFalse(self.output.exists())
 
     def test_index_preserves_order_sampling_and_raw_targets(self):
         for game in ("amazons", "ataxx"):

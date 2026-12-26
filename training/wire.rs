@@ -78,7 +78,7 @@ impl<P: TreePosition> Channel<'_, P> {
         // The game-specific native loader has already validated this file.
         // Bind both ends to every model byte even for equal-shaped networks.
         let request = self.expect(b'H')?;
-        let mut descriptor = b"CPB1".to_vec();
+        let mut descriptor = b"CPB2".to_vec();
         descriptor.extend([self.layout.side, self.layout.planes, 1, 32]);
         descriptor.extend_from_slice(&self.layout.pad.to_le_bytes());
         descriptor.extend_from_slice(&(self.layout.max_actions as u16).to_le_bytes());
@@ -126,7 +126,7 @@ impl<P: TreePosition> Channel<'_, P> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
+    fn finish(&mut self, scheduler: &str) -> Result<()> {
         let stats = &self.profile;
         let gap = stats
             .min_changed_gap
@@ -143,7 +143,10 @@ impl<P: TreePosition> Channel<'_, P> {
             stats.exchange.as_nanos(),
             stats.decoding.as_nanos()
         );
-        self.send(b'Z', report.as_bytes())
+        self.send(
+            b'Z',
+            format!(r#"{{"wire":{report},"scheduler":{scheduler}}}"#).as_bytes(),
+        )
     }
 }
 
@@ -162,11 +165,13 @@ impl<P: TreePosition> Evaluator<P> for Channel<'_, P> {
         let mut frame = self.batch.to_le_bytes().to_vec();
         frame.extend_from_slice(&(requests.len() as u16).to_le_bytes());
         frame.extend_from_slice(&(width as u16).to_le_bytes());
-        for q in requests {
+        for (number, q) in requests.iter().enumerate() {
             frame.extend_from_slice(&q.tree.to_le_bytes());
             frame.extend_from_slice(&q.leaf.sequence.to_le_bytes());
             frame.extend_from_slice(&(q.leaf.actions.len() as u16).to_le_bytes());
+            frame.extend_from_slice(&(number as u16).to_le_bytes());
         }
+        let metadata = frame.len();
         for q in requests {
             for &(a, _) in q.leaf.actions {
                 let id = u16::try_from((self.layout.index)(a))?;
@@ -194,14 +199,23 @@ impl<P: TreePosition> Evaluator<P> for Channel<'_, P> {
         let start = Instant::now();
         // The response must echo the actual policy indices used in projection.
         let scores = response
-            .strip_prefix(&frame[..identity])
+            .strip_prefix(&frame[..12])
+            .and_then(|tail| tail.strip_prefix(&frame[metadata..identity]))
             .ok_or("unexpected batch, tree, sequence or policy indices")?;
-        if scores.len() != requests.len() * (width + 1) * 4 {
+        if scores.len() != requests.len() * (width + 5) * 4 {
             return Err("incorrect result length".into());
         }
         let mut replies = Vec::with_capacity(requests.len());
-        for (req, bytes) in requests.iter().zip(scores.chunks_exact((width + 1) * 4)) {
+        for ((req, bytes), token) in requests
+            .iter()
+            .zip(scores.chunks_exact((width + 5) * 4))
+            .zip(frame[12..metadata].chunks_exact(16))
+        {
+            // Tree, sequence, count and row travelled with the board through
+            // the graph and were copied back in the same row as its scores.
             let mut row = bytes
+                .strip_prefix(token)
+                .ok_or("prediction row identity mismatch")?
                 .chunks_exact(4)
                 .map(|n| f32::from_le_bytes(n.try_into().unwrap()));
             let value = row.next().unwrap();
@@ -259,8 +273,7 @@ pub fn serve<P: TreePosition>(
             if channel.input.read(&mut [0u8])? != 0 {
                 return Err("trailing data after finish".into());
             }
-            pool.stats.report();
-            channel.finish()?;
+            channel.finish(&pool.stats.report())?;
             return Ok(());
         }
         let id = expected.to_le_bytes();
