@@ -1,5 +1,7 @@
 //! PUCT with a joint policy/value evaluator and exact terminal scores.
 //! Values at each node belong to its player, even for multi-action turns.
+mod session;
+pub use self::session::{PolicySession, Reuse, Simulations, TurnSearch};
 use super::{TreePosition, Visits};
 use std::time::{Duration, Instant};
 
@@ -79,6 +81,7 @@ struct PolicyTree<A> {
     nodes: Vec<Node<A>>,
     cfg: Puct,
     full: bool,
+    node_limit: usize,
 }
 
 impl<A: Copy> PolicyTree<A> {
@@ -174,18 +177,24 @@ impl<P: TreePosition> PolicySearch<P> {
         let first = board.legal_actions().next()?;
         let mut nodes = Vec::with_capacity((visits.min(1024) as usize + 1) * 32);
         nodes.push(Node::new(first, 1.0));
-        Some(Self {
+        let tree = PolicyTree {
+            nodes,
+            cfg,
+            full: false,
+            node_limit: NODE_BYTES / std::mem::size_of::<Node<P::Action>>(),
+        };
+        Some(Self::from_tree(board, tree, visits.saturating_add(1)))
+    }
+
+    fn from_tree(board: P, tree: PolicyTree<P::Action>, goal: u32) -> Self {
+        Self {
             board,
-            tree: PolicyTree {
-                nodes,
-                cfg,
-                full: false,
-            },
-            goal: visits.saturating_add(1),
+            tree,
+            goal,
             path: Vec::new(),
             leaf: None,
             work: Vec::new(),
-        })
+        }
     }
 
     /// Upper bound for node storage while growing the vector. Include the
@@ -247,8 +256,7 @@ impl<P: TreePosition> PolicySearch<P> {
                 self.tree.nodes[i].solved = Some(score);
                 f32::from(score)
             } else if self.work.len() > u16::MAX as usize
-                || self.tree.nodes.len() + self.work.len()
-                    > NODE_BYTES / std::mem::size_of::<Node<P::Action>>()
+                || self.tree.nodes.len() + self.work.len() > self.tree.node_limit
             {
                 self.tree.full = true;
                 board.value()

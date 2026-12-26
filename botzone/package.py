@@ -56,7 +56,15 @@ def flatten(root, crate, filename, inputs):
 
     def child(match):
         visibility, name = match.groups()
-        body = flatten(root, crate, name + ".rs", inputs)
+        # A module declared in policy.rs lives under policy/. Crate roots
+        # and binary entry points resolve children directly under src/.
+        parent = Path(filename)
+        directory = (
+            parent.parent
+            if crate == "botzone" or parent.name in ("lib.rs", "mod.rs")
+            else parent.with_suffix("")
+        )
+        body = flatten(root, crate, directory / (name + ".rs"), inputs)
         return f"{visibility or ''}mod {name} {{\n{body}\n}}"
 
     return re.sub(r"(?m)^(pub )?mod (\w+);[ \t]*$", child, text)
