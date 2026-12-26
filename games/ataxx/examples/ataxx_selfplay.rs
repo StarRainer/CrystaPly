@@ -46,6 +46,8 @@ impl Match {
 }
 
 impl Task<Board> for Match {
+    type Played = Action;
+
     fn next(&mut self) -> Option<(Board, u32)> {
         if self.board.outcome().is_some() {
             return None;
@@ -56,7 +58,7 @@ impl Task<Board> for Match {
         Some((self.board.clone(), budget))
     }
 
-    fn accept(&mut self, target: SearchTarget<Action>, _: std::time::Duration) {
+    fn accept(&mut self, target: SearchTarget<Action>, _: std::time::Duration) -> Action {
         // Proven Ataxx moves consume no sampling randomness.
         let played = if target.proof.is_some() {
             target.best_action
@@ -76,6 +78,7 @@ impl Task<Board> for Match {
             self.data.extend_from_slice(&count.to_le_bytes());
         }
         self.board = self.board.advance(played);
+        played
     }
 }
 
@@ -93,18 +96,9 @@ impl Episode<Board> for Match {
     }
 }
 
-fn game(id: u64, visits: u32, eval: &Evaluator, sampling: Sampling) -> Vec<u8> {
-    let mut game = Match::new(id, visits, sampling);
-    while let Some((board, budget)) = game.next() {
-        let target = SearchTarget::search(board, budget, |b, a| eval.evaluate(b, a));
-        game.accept(target, std::time::Duration::ZERO);
-    }
-    game.finish()
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = selfplay::Options::parse(
-        "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
+        "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
     )?;
     let evaluator = match &options.model {
         Some(bytes) => Evaluator::load(bytes)?,
@@ -119,15 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Match::new,
         );
     }
-    selfplay::generate(
-        options.path,
-        magic,
-        options.start,
-        options.games,
-        options.workers,
-        |id| game(id, options.visits, &evaluator, options.sampling),
-    )?;
-    Ok(())
+    options.generate_puct(magic, |b, a| evaluator.evaluate(b, a), Match::new)
 }
 
 #[cfg(test)]
@@ -142,7 +128,13 @@ mod tests {
         let (path, schedule) = Sampling::parse(args, 2, "usage").unwrap();
         assert_eq!(path.as_deref(), Some("net.bin"));
         // ID zero starts with search on the first turn.
-        let data = game(0, 2, &Evaluator::default(), schedule);
+        let evaluator = Evaluator::default();
+        let data = selfplay::play_puct(
+            Match::new(0, 2, schedule),
+            |b, a| evaluator.evaluate(b, a),
+            false,
+            &mut selfplay::SearchStats::default(),
+        );
         let mut tail = &data[11..];
         for ply in 0..u16::from_le_bytes([data[8], data[9]]) {
             let len = u16::from_le_bytes([tail[2], tail[3]]) as usize;

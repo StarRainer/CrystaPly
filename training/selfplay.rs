@@ -8,10 +8,13 @@ use batch::{
     Local, Scheduler, Task,
     wire::{self, Layout},
 };
-use crystaply_engine::TreePosition;
+use crystaply_engine::{PolicySession, Puct, Reuse, TreePosition};
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::sync::Mutex;
 use std::sync::mpsc;
+use std::time::Duration;
+use targets::SearchTarget;
 
 pub fn next(state: &mut u64) -> u64 {
     *state = state
@@ -155,8 +158,83 @@ pub fn generate(
     Ok(())
 }
 
-pub trait Episode<P: TreePosition>: Task<P> {
+pub trait Episode<P: TreePosition>: Task<P, Played = P::Action> {
     fn finish(self) -> Vec<u8>;
+}
+
+#[derive(Default)]
+pub struct SearchStats {
+    decisions: u64,
+    hits: u64,
+    over_budget: u64,
+    inherited: u64,
+    simulations: u64,
+    evaluations: u64,
+}
+
+impl SearchStats {
+    fn merge(&mut self, game: Self) {
+        self.decisions += game.decisions;
+        self.hits += game.hits;
+        self.over_budget += game.over_budget;
+        self.inherited += game.inherited;
+        self.simulations += game.simulations;
+        self.evaluations += game.evaluations;
+    }
+
+    fn report(&self, reuse: bool) {
+        println!(
+            r#"{{"reuse_tree":{},"decisions":{},"hits":{},"over_budget":{},"inherited":{},"simulations":{},"evaluations":{}}}"#,
+            reuse,
+            self.decisions,
+            self.hits,
+            self.over_budget,
+            self.inherited,
+            self.simulations,
+            self.evaluations
+        );
+    }
+}
+
+/// One model, RNG stream and session per game. Only completed searches survive
+/// a decision. The evaluator may be shared across games, the tree never is.
+pub fn play_puct<P: TreePosition + Eq>(
+    mut game: impl Episode<P>,
+    evaluate: impl Fn(&P, &mut [(P::Action, f32)]) -> f32,
+    reuse: bool,
+    stats: &mut SearchStats,
+) -> Vec<u8> {
+    let mut session = PolicySession::new(Puct::default(), targets::checked(&evaluate));
+    let mut played = None;
+    while let Some((board, budget)) = game.next() {
+        let target = if reuse {
+            let turn = session
+                .search_decision(board, played, budget)
+                .expect("expected a nonterminal decision");
+            stats.hits += u64::from(turn.reuse == Reuse::Hit);
+            stats.over_budget += u64::from(turn.reuse == Reuse::OverBudget);
+            // The first visit expands the root without visiting a child.
+            stats.inherited += u64::from(turn.inherited.saturating_sub(1));
+            stats.simulations += u64::from(turn.simulations);
+            stats.evaluations += u64::from(turn.evaluations);
+            SearchTarget::from_policy(turn.result, budget)
+        } else {
+            let target = SearchTarget::search(board, budget, |b, a| {
+                stats.evaluations += 1;
+                evaluate(b, a)
+            });
+            stats.simulations += target
+                .root
+                .actions
+                .iter()
+                .map(|pair| u64::from(pair.1))
+                .sum::<u64>();
+            target
+        };
+        stats.decisions += 1;
+        played = Some(game.accept(target, Duration::ZERO));
+    }
+    game.finish()
 }
 
 pub struct Options {
@@ -167,6 +245,7 @@ pub struct Options {
     pub workers: usize,
     pub model: Option<Vec<u8>>,
     pub sampling: Sampling,
+    pub reuse_tree: bool,
     backend: Vec<String>,
 }
 
@@ -187,6 +266,15 @@ impl Options {
             .position(|v| matches!(v.as_str(), "--batch-cpu" | "--remote"))
             .map(|i| rest.split_off(i))
             .unwrap_or_default();
+        let reuse_tree = if let Some(index) = rest.iter().position(|arg| arg == "--reuse-tree") {
+            rest.remove(index);
+            if !backend.is_empty() {
+                return Err("tree reuse requires native CPU self-play".into());
+            }
+            true
+        } else {
+            false
+        };
         let (file, sampling) = Sampling::parse(rest.into_iter(), visits, usage)?;
         if !backend.is_empty() && (workers != 1 || file.is_none()) {
             return Err("batch generation requires a model and one worker".into());
@@ -200,12 +288,38 @@ impl Options {
             workers,
             model,
             sampling,
+            reuse_tree,
             backend,
         })
     }
 
     pub fn batched(&self) -> bool {
         !self.backend.is_empty()
+    }
+
+    pub fn generate_puct<P: TreePosition + Eq, T: Episode<P>>(
+        &self,
+        magic: &[u8; 8],
+        evaluate: impl Fn(&P, &mut [(P::Action, f32)]) -> f32 + Sync,
+        create: impl Fn(u64, u32, Sampling) -> T + Sync,
+    ) -> batch::Result<()> {
+        let total = Mutex::new(SearchStats::default());
+        generate(
+            self.path.clone(),
+            magic,
+            self.start,
+            self.games,
+            self.workers,
+            |id| {
+                let mut stats = SearchStats::default();
+                let game = create(id, self.visits, self.sampling);
+                let bytes = play_puct(game, &evaluate, self.reuse_tree, &mut stats);
+                total.lock().unwrap().merge(stats);
+                bytes
+            },
+        )?;
+        total.into_inner().unwrap().report(self.reuse_tree);
+        Ok(())
     }
 
     pub fn generate_batches<P: TreePosition, T: Episode<P>>(
