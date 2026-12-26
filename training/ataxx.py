@@ -58,7 +58,7 @@ def samples(path):
             raise ValueError("Duplicate game ID or invalid Ataxx header")
         seen.add(game)
         board = Board()
-        training = False
+        previous = None
         for ply in range(plies):
             white = ply % 2
             if board.outcome is not None:
@@ -84,13 +84,15 @@ def samples(path):
                         raise ValueError(
                             "Ataxx move disagrees with the proven loss recommendation"
                         )
+                    if previous is not None:
+                        target.check_after(previous, same_player=False)
                     if ply + 1 == plies:
                         target.check_terminal(require_win_proof=True)
                 else:
                     target = Target(ids, visits, outcome, played, None)
-                training = True
+                previous = target
                 yield game, board.planes, target
-            elif training:
+            elif previous is not None:
                 raise ValueError("Missing policy after the random opening")
             board.advance(played)
         if board.outcome != (2 - black if plies % 2 else black):

@@ -117,7 +117,10 @@ read as `None`. V1 Amazons retains the root estimate and v1 Ataxx retains
 the played action. Neither reader guesses missing evidence from a label.
 Consume the entire iterator to verify game endings. For v2 Amazons the
 reader checks each move and shot from the first recorded position,
-including the change of perspective after the shot.
+including the change of perspective after the shot. Both readers check
+consecutive proofs from the correct player's perspective. Each game uses
+one teacher. Any proof identifies a PUCT game, where a visited winning
+terminal action must carry a win proof. UCT games can finish without one.
 
 ## Distill a larger network
 

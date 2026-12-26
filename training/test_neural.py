@@ -69,14 +69,28 @@ class RecordTests(unittest.TestCase):
         offset = len(raw) - records.ENTRY.size - SEARCH.size
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "shots.bin"
+            SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, 0, 3, Proof.UNKNOWN, 8)
             SEARCH.pack_into(raw, offset, -1, 6, Proof.LOSS, 4096)
             path.write_bytes(raw)
             with self.assertRaisesRegex(ValueError, "terminal"):
                 list(records.samples(path))
-            SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, 1, 3, Proof.UNKNOWN, 8)
+            SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, 1, 12, Proof.WIN, 8)
             SEARCH.pack_into(raw, offset, 1, 1, Proof.UNKNOWN, 4096)
             path.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "terminal"):
+                list(records.samples(path))
+            SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, 1, 3, Proof.UNKNOWN, 8)
+            path.write_bytes(raw)
             self.assertEqual(list(records.samples(path))[-1][-1].proof, Proof.UNKNOWN)
+
+    def test_move_and_shot_proofs_must_agree(self):
+        raw = bytearray(self.search_game())
+        SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, -1, 12, Proof.LOSS, 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "conflict.bin"
+            path.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "consecutive"):
+                records.make_cache(path)
 
     def test_search_metadata_preserves_the_move_shot_perspective(self):
         us, them = 15, 15 << 60

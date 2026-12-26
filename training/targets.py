@@ -33,6 +33,19 @@ class Target:
     proof: Proof | None = None
     best_action: int | None = None
 
+    def check_after(self, previous, *, same_player):
+        """Compare adjacent proofs only. An unresolved decision breaks the chain."""
+        if previous.proof in (None, Proof.UNKNOWN) or self.proof in (
+            None,
+            Proof.UNKNOWN,
+        ):
+            return
+        # A proven win or draw follows the proven choice. In a proven loss
+        # every legal choice loses, even if the sampler picked another move.
+        expected = previous.proof if same_player else -previous.proof
+        if self.proof != expected:
+            raise ValueError("Inconsistent proofs for consecutive decisions")
+
     def check_terminal(self, *, require_win_proof):
         """Only the decision that ended play can be checked against the result."""
         if self.proof is None:

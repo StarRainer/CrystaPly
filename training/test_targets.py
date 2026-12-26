@@ -6,6 +6,20 @@ from training.targets import Proof, Target
 
 
 class TargetTests(unittest.TestCase):
+    def test_consecutive_proofs_follow_control_of_the_turn(self):
+        def decision(proof):
+            value = 0 if proof == Proof.UNKNOWN else float(proof)
+            return Target.from_search((4,), (1,), 0.5, 4, (value, 1, proof, 4))
+
+        win, loss = decision(Proof.WIN), decision(Proof.LOSS)
+        win.check_after(win, same_player=True)
+        loss.check_after(win, same_player=False)
+        draw = decision(Proof.DRAW)
+        draw.check_after(draw, same_player=False)
+        win.check_after(decision(Proof.UNKNOWN), same_player=False)
+        with self.assertRaisesRegex(ValueError, "consecutive"):
+            win.check_after(win, same_player=False)
+
     def test_terminal_non_wins_can_leave_alternatives_unresolved(self):
         for outcome in (0, 0.5):
             unknown = Target.from_search(

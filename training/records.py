@@ -58,14 +58,14 @@ def legal_ids(us, occupied, shooter):
     return actions
 
 
-def _check_terminal(expected, last_target):
+def _check_terminal(expected, last_target, has_proof):
     if expected is None:
         return
     us, them, walls, shooter, outcome = expected
     if shooter != 64 or outcome != 0 or legal_ids(us, us | them | walls, shooter):
         raise ValueError("Incomplete Amazons game or incorrect result")
-    # Amazons can use UCT, which never emits a proof.
-    last_target.check_terminal(require_win_proof=False)
+    # One teacher plays the whole game. Any proof rules out plain UCT.
+    last_target.check_terminal(require_win_proof=has_proof)
 
 
 def _decisions(raw, v2):
@@ -149,16 +149,21 @@ def samples(path):
 
     previous_game = expected = None
     last_target = None
+    has_proof = False
     seen = set()
     for game, us, them, walls, shooter, target in _decisions(raw, v2=True):
         if game != previous_game:
-            _check_terminal(expected, last_target)
+            _check_terminal(expected, last_target, has_proof)
             if shooter != 64 or game in seen or game >= 2**63:
                 raise ValueError("Invalid start of an Amazons game")
             seen.add(game)
             previous_game = game
+            has_proof = False
         elif expected != (us, them, walls, shooter, target.outcome):
             raise ValueError("Amazons position or outcome disagrees with prior action")
+        else:
+            target.check_after(last_target, same_player=shooter != 64)
+        has_proof |= target.proof != Proof.UNKNOWN
         src, dst = divmod(target.played_action, 64)
         if shooter == 64:
             moved = us ^ (1 << src) ^ (1 << dst)
@@ -167,7 +172,7 @@ def samples(path):
             expected = them, us, walls | (1 << dst), 64, 1 - target.outcome
         last_target = target
         yield game, us, them, walls, shooter, target
-    _check_terminal(expected, last_target)
+    _check_terminal(expected, last_target, has_proof)
 
 
 def records(path):
