@@ -5,6 +5,11 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import tempfile
+import time
+
+from .batching import REMOTE, add_options, limits, remote, scheduler_options
+from .publish import publish
 
 MAGIC = {"ataxx": b"CPAX02\0\0", "amazons": b"CPAZ02\0\0"}
 
@@ -52,6 +57,82 @@ def manifest(path, game):
     return data
 
 
+def game_windows(args):
+    # Leave at least half the budget for live trees. Rust checks the same
+    # conservative episode bound again before opening each window.
+    largest = (
+        401 * (15 + 6 * 408) + 11 if args.game == "ataxx" else 112 * (49 + 6 * 108)
+    )
+    retained = largest * 3 + 32 * 1024
+    n = max(1, min(args.active_roots, 512, args.tree_mib * 1024**2 // retained // 2))
+    end = args.start + args.games
+    return b"".join(
+        f"{start} {min(end - start, n)}\n".encode()
+        for start in range(args.start, end, n)
+    )
+
+
+def inspect_games(path, info):
+    """Replay every move and verify the complete ordered range before publishing."""
+    from .annotations import decisions
+    from .targets import Proof
+
+    next_id = info["generation_seed"]
+    current = None
+    searched = training = proved = simulations = early = 0
+    for row in decisions(path, info["game"], dataset_id=info["dataset_id"]):
+        if current != row.game:
+            if row.game != next_id:
+                raise ValueError("Unexpected or missing game ID")
+            current = row.game
+            next_id += 1
+        if row.target is None:
+            continue
+        target = row.target
+        budget = info["visits"]
+        if row.phase:
+            budget = max(1, budget // 2)
+        schedule = info["deepen"]
+        turn = row.index // 2 if info["game"] == "amazons" else row.index
+        if target.budget != budget and not (
+            schedule and turn < schedule[0] and target.budget == budget * schedule[2]
+        ):
+            raise ValueError("Unexpected self-play search budget")
+        searched += 1
+        training += row.game % 20 != 0
+        proved += target.proof != Proof.UNKNOWN
+        count = sum(target.visits)
+        early += target.proof == Proof.UNKNOWN and count < target.budget
+        simulations += count
+    if next_id != info["generation_seed"] + info["games"]:
+        raise ValueError("Missing final game")
+    if info["search"] == "puct" and early:
+        raise ValueError("Unproven self-play decision stopped before its budget")
+    return dict(
+        decisions=searched,
+        training=training,
+        held_out=searched - training,
+        proved=proved,
+        simulations=simulations,
+        unresolved_short=early,
+    )
+
+
+def run_generator(args, cmd, info):
+    if args.backend in REMOTE:
+        payload = game_windows(args)
+        ack, report = remote(args, info["model_id"], cmd, payload, generation=True)
+        if ack != payload:
+            raise ValueError("Incomplete or reordered generation windows")
+        return report
+    if args.backend == "batch-cpu":
+        cmd.extend(["--batch-cpu", *limits(args, 1)])
+        result = subprocess.run(cmd, check=True, stderr=subprocess.PIPE)
+        return {"scheduler": json.loads(result.stderr)}
+    subprocess.run(cmd, check=True)
+    return {}
+
+
 def generate(args):
     if not (0 <= args.start < args.start + args.games <= 2**63):
         raise ValueError("Expected a nonempty range of nonnegative signed game IDs")
@@ -78,30 +159,54 @@ def generate(args):
         deepen=args.deepen,
         sharpen=args.sharpen,
     )
-    args.directory.mkdir(parents=True, exist_ok=False)
-    shard = args.directory / "selfplay.bin"
-    cmd = [
-        generator,
-        shard,
-        *(str(n) for n in (args.start, args.games, args.visits, args.workers)),
-    ]
-    if model:
-        cmd.append(model)
-    for name in ("deepen", "sharpen"):
-        if info[name]:
-            cmd.extend([f"--{name}", *map(str, info[name])])
-    subprocess.run(cmd, check=True)
-    with shard.open("rb") as stream:
-        if stream.read(8) != MAGIC[args.game]:
-            raise ValueError("Generator returned the wrong game or format")
-    if digest(generator) != info["generator_id"] or (
-        model and digest(model) != info["model_id"]
-    ):
-        raise ValueError("Generator or model changed during generation")
-    info["dataset_id"] = digest(shard)
-    with (args.directory / "manifest.json").open("x", encoding="utf8") as f:
-        json.dump(info, f, indent=2)
-    print(shard)
+    if args.backend != "cpu":
+        limits(args, 1)
+        if not model or args.workers != 1:
+            raise ValueError("Batch generation requires a model and one worker")
+    if args.check_inference and args.backend not in REMOTE:
+        raise ValueError("Inference checking requires an external backend")
+    dest = args.directory
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        raise FileExistsError(dest)
+    info.update(backend=args.backend, scheduler=scheduler_options(args))
+    started = time.perf_counter()
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        stage = Path(tmp) / "dataset"
+        stage.mkdir()
+        shard = stage / "selfplay.bin"
+        cmd = [
+            generator,
+            shard,
+            *(str(n) for n in (args.start, args.games, args.visits, args.workers)),
+        ]
+        if model:
+            snapshot = Path(tmp) / "teacher.bin"
+            snapshot.write_bytes(model.read_bytes())
+            if digest(snapshot) != info["model_id"]:
+                raise ValueError("Model changed before generation")
+            cmd.append(snapshot)
+        for name in ("deepen", "sharpen"):
+            if info[name]:
+                cmd.extend([f"--{name}", *map(str, info[name])])
+        info["report"] = run_generator(args, cmd, info)
+        finished = time.perf_counter()
+        info["dataset_id"] = digest(shard)
+        info["stats"] = inspect_games(shard, info)
+        info["generation_seconds"] = finished - started
+        info["validation_seconds"] = time.perf_counter() - finished
+        record = stage / "manifest.json"
+        with record.open("x", encoding="utf8") as f:
+            json.dump(info, f, indent=2, allow_nan=False)
+        if manifest(shard, args.game) != info:
+            raise ValueError("Manifest changed during generation")
+        if digest(generator) != info["generator_id"] or (
+            model and not digest(model) == info["model_id"] == digest(snapshot)
+        ):
+            raise ValueError("Generator or model changed during generation")
+        publish(stage, dest)
+    print(dest / "selfplay.bin")
+    return info
 
 
 if __name__ == "__main__":
@@ -116,4 +221,5 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--deepen", type=int, nargs=3)
     parser.add_argument("--sharpen", type=int, nargs=2)
+    add_options(parser)
     generate(parser.parse_args())

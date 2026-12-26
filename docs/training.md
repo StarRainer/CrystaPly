@@ -82,7 +82,18 @@ To keep provenance, use `python -m training.generate amazons datasets/run
 For Ataxx select `ataxx` and `ataxx_selfplay`. Add `--model PATH` for neural
 search. This creates a fresh directory with `selfplay.bin` and `manifest.json`.
 The manifest records the seed range (game IDs), scheduling options, working
-checkout revision and digests of the generator, model and shard.
+checkout revision and digests of the generator, model and shard. Generation
+replays every game before publishing the directory. An interrupted run leaves
+the destination available for a fresh attempt. Existing runs are never replaced.
+
+Neural generation supports the same batching switches as reanalysis below.
+Use one worker for a batched generator. For example, append
+`--model checkpoints/demo/best.bin --backend batch-cpu --batch-size 8
+--active-roots 16` to the Amazons command. The generator searches independent
+games together and writes them in game ID order. Its `stats.training` count
+excludes random openings and held-out games. Different floating-point
+backends can play different moves. Compare search targets on frozen games
+before comparing throughput on fresh trajectories.
 
 To inspect the original search, use `samples()` on the binary file.
 The last item of each row is a [Target](../training/targets.py).

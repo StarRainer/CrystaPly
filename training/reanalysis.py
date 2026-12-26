@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from .annotations import GAME, SIZE, decisions, decode, match_replay, save, validate
-from .batching import REMOTE, add_options, limits, remote
+from .batching import REMOTE, add_options, limits, remote, scheduler_options
 from .generate import MAGIC, digest, manifest, revision
 from .targets import Proof
 
@@ -312,22 +312,7 @@ def run(args):
         indexed=replay.rows is not None,
         backend=backend,
         worker_reports=list(reports),
-        scheduler={
-            key: getattr(args, key, None)
-            for key in (
-                "batch_size",
-                "active_roots",
-                "tree_mib",
-                "wait_us",
-                "fixed_shape",
-                "profile",
-                "gpu_mib",
-                "check_inference",
-                "timeout",
-            )
-        }
-        if backend != "cpu"
-        else None,
+        scheduler=scheduler_options(args),
         workers=args.workers,
         engine_commit=revision(),
         factor=args.factor,

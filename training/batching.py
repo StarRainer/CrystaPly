@@ -78,7 +78,26 @@ def limits(args, workers):
     ]
 
 
-def remote(args, model_id, command, payload):
+def scheduler_options(args):
+    if args.backend == "cpu":
+        return None
+    return {
+        key: getattr(args, key, None)
+        for key in (
+            "batch_size",
+            "active_roots",
+            "tree_mib",
+            "wait_us",
+            "fixed_shape",
+            "profile",
+            "gpu_mib",
+            "check_inference",
+            "timeout",
+        )
+    }
+
+
+def remote(args, model_id, command, payload, *, generation=False):
     """Keep the outer process responsive even if CUDA or a pipe hangs."""
     cmd = [
         *map(str, command),
@@ -88,6 +107,7 @@ def remote(args, model_id, command, payload):
     ]
     config = dict(
         game=args.game,
+        generation=generation,
         cmd=cmd,
         model=str(args.model),
         model_id=model_id,

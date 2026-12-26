@@ -1,0 +1,101 @@
+"""End-to-end generation without third-party dependencies or private models."""
+
+import argparse
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from training import generate
+from training.test_wire import EXAMPLES, weights
+
+
+def generator(game):
+    name = "ataxx_selfplay" if game == "ataxx" else "distill"
+    return EXAMPLES / (name + (".exe" if os.name == "nt" else ""))
+
+
+@unittest.skipUnless(
+    all(generator(g).is_file() for g in ("ataxx", "amazons")),
+    "build both self-play examples",
+)
+class Generation(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def options(self, game="ataxx", backend="cpu"):
+        parser = argparse.ArgumentParser()
+        generate.add_options(parser)
+        args = parser.parse_args(
+            ["--backend", backend, "--batch-size", "3", "--active-roots", "4"]
+        )
+        args.directory = self.root / f"{game}-{backend}"
+        args.generator = generator(game)
+        args.model = self.root / f"{game}.bin"
+        args.model.write_bytes(weights(game))
+        args.game = game
+        args.start, args.games, args.visits = 18, 7, 3
+        args.workers = 2 if backend == "cpu" else 1
+        args.deepen, args.sharpen = [12, 2, 2], [6, 3]
+        return args
+
+    def test_ordered_games_and_complete_targets(self):
+        for game in ("amazons", "ataxx"):
+            cpu = generate.generate(self.options(game))
+            args = self.options(game, "batch-cpu")
+            result = generate.generate(args)
+            self.assertEqual(cpu["dataset_id"], result["dataset_id"])
+            self.assertEqual(cpu["stats"], result["stats"])
+            self.assertGreater(result["stats"]["held_out"], 0)
+            self.assertGreater(result["stats"]["training"], 0)
+            with self.assertRaises(FileExistsError):
+                generate.generate(args)
+
+    def test_shard_without_manifest_never_appears(self):
+        args = self.options()
+
+        def crash(shard, _):
+            self.assertTrue(shard.is_file())
+            self.assertFalse(shard.with_name("manifest.json").exists())
+            self.assertFalse(args.directory.exists())
+            raise OSError("disk full")
+
+        with patch.object(generate, "inspect_games", side_effect=crash):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                generate.generate(args)
+        self.assertFalse(args.directory.exists())
+        generate.generate(args)
+
+    def test_change_and_concurrent_publication_do_not_replace_data(self):
+        args = self.options()
+        original = generate.inspect_games
+
+        def replace(shard, info):
+            stats = original(shard, info)
+            args.model.write_bytes(b"other")
+            return stats
+
+        with patch.object(generate, "inspect_games", side_effect=replace):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                generate.generate(args)
+        self.assertFalse(args.directory.exists())
+        args = self.options()
+
+        def race(shard, info):
+            args.directory.mkdir()
+            return original(shard, info)
+
+        with patch.object(generate, "inspect_games", side_effect=race):
+            with self.assertRaises(FileExistsError):
+                generate.generate(args)
+        self.assertEqual(list(args.directory.iterdir()), [])
+
+    def test_remote_checks_the_full_window_sequence(self):
+        args = self.options(backend="cuda")
+        with patch.object(generate, "remote", return_value=(b"18 4\n", {})):
+            with self.assertRaisesRegex(ValueError, "windows"):
+                generate.generate(args)
+        self.assertFalse(args.directory.exists())

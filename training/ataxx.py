@@ -4,8 +4,6 @@ import struct
 from functools import cache
 from pathlib import Path
 
-import numpy as np
-
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
 from .generate import cache_path, read_shard
@@ -23,6 +21,8 @@ MAX_ACTIONS = 24 * 17
 @cache
 def symmetry_tables():
     """Use the same order of rotations and reflection as Rust."""
+    import numpy as np
+
     board = np.arange(49).reshape(SIDE, SIDE)
     inverse = np.stack(
         [np.rot90(b, -k).reshape(-1) for b in (board, board[:, ::-1]) for k in range(4)]
@@ -127,6 +127,8 @@ def records(path):
 
 
 def make_cache(path):
+    import numpy as np
+
     path = Path(path)
     cache = cache_path(path, "ataxx")
     if cache.exists() and cache.stat().st_mtime_ns >= path.stat().st_mtime_ns:

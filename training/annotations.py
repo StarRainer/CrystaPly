@@ -8,8 +8,6 @@ from pathlib import Path
 import tempfile
 import struct
 
-import numpy as np
-
 from . import ataxx, records
 from .generate import MAGIC, digest
 from .publish import publish
@@ -239,6 +237,8 @@ def match_replay(replay, factor, rows, originals=None):
 
 def mix_policy(source, row, fraction):
     """Mix normalized policies by action ID, keeping a proven move decisive."""
+    import numpy as np
+
     counts = np.asarray(source.policy_counts, dtype=np.float64)
     original = counts / counts.sum()
     if fraction == 0:
@@ -255,6 +255,8 @@ def mix_policy(source, row, fraction):
 
 def apply(shard, path, game, info, rows, fraction):
     """Update the in-memory training weights only, leaving cached rows untouched."""
+    import numpy as np
+
     for i, decision, annotation in aligned(path, game, info, rows):
         target = decision.target
         count = len(target.actions)

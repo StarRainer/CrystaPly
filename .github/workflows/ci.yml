@@ -41,9 +41,11 @@ jobs:
         with:
           python-version: "3.11"
       - name: Exercise offline inference frames with real workers
+        shell: bash
         run: |
-          cargo build --release --locked --example reanalyze --example ataxx_reanalyze
-          python -S -m unittest -v training.test_wire
+          cargo build --release --locked --example reanalyze --example ataxx_reanalyze \
+            --example distill --example ataxx_selfplay
+          python -S -m unittest -v training.test_wire training.test_generate
       - name: Build and exercise both Botzone players offline
         shell: bash
         run: |
@@ -128,6 +130,11 @@ jobs:
           examples=target/release/examples
           check_reanalysis() {
             local game=$1 dir=$2 model=$3 prefix=$4
+            local generator=distill
+            if [[ "$game" == ataxx ]]; then generator=ataxx_selfplay; fi
+            python -m training.generate "$game" "$dir/remote" --generator "$examples/$generator" \
+              --model "$model/best.bin" --backend torch-cpu --check-inference \
+              --games 7 --visits 3 --active-roots 5 --batch-size 4 --start 18
             local options=("$game" "$dir" --worker "$examples/${prefix}reanalyze"
                            --model "$model/best.bin" --samples 40 --seed 7 --sampling stratified)
             python -m training.reanalysis "${options[@]}" --factor 1 --verify --output "$dir/check.bin"

@@ -24,7 +24,12 @@ def run(root, progress):
 
     progress()
     errors = bytearray()
-    windows = replay_windows((root / "input").read_bytes())
+    payload = (root / "input").read_bytes()
+    windows = (
+        payload.splitlines(keepends=True)
+        if config.get("generation")
+        else replay_windows(payload)
+    )
     proc = subprocess.Popen(
         config["cmd"],
         stdin=subprocess.PIPE,
