@@ -94,3 +94,30 @@ cargo run --release --locked -p crystaply-amazons --example search_bench -- dept
 cargo run --release --locked -p crystaply-amazons --example search_bench -- nodes 200000
 cargo run --release --locked -p crystaply-amazons --example search_bench -- ms 900
 ```
+
+## Measure search on fixed trajectories
+
+Build `cargo build --release --locked --example trace`. Supply one legal
+complete turn per line from the initial board. Separate games with a blank
+line. The program searches both seats and advances by the scripted moves
+even when they differ from its recommendations. It never sends scripted
+moves to a running player.
+
+```sh
+printf '0 0 1 1\n6 0 5 1\n1 1 2 2\n' | target/release/examples/trace ataxx checkpoints/demo/best.bin reuse new 128 --verify
+```
+
+Use a matching exported model. Choose `amazons` or `ataxx`, then the path,
+`cold` or `reuse`, and a budget. `new N` adds N simulations, `total N` tops
+up child visits to N and `ms N` sets the time in milliseconds. For finite
+work, `--verify` repeats a cold search with the same effective visit count
+and checks the entire ordered root distribution, value, proof and turn.
+Performance runs should omit it.
+
+Each JSON line reports the actual and proposed policy IDs, elapsed time,
+evaluations, new simulations, inherited visits, migration time and reason.
+An inherited root includes its first expansion. Count only subsequent visits
+toward work saved. Include misses in the timing denominator. Separate the
+first request per seat, early proofs and any overshoot of the total target.
+The node allocation estimate excludes process, model and allocator overhead.
+A trace measures search cost and cannot establish playing strength.

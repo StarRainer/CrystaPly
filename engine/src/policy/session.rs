@@ -7,6 +7,8 @@ use super::{
 #[derive(Clone, Copy)]
 pub enum Simulations {
     New(u32),
+    /// Reach at least this many child visits. Extra inherited visits remain
+    /// visible to callers and must be reported separately in comparisons.
     Total(u32),
 }
 
@@ -53,7 +55,12 @@ impl<A: Copy> PolicyTree<A> {
 
     // Iterate in breadth-first order. Before its turn, each copied node
     // still holds its old child range. Sibling order never changes.
-    fn extract(&self, at: usize, expired: impl Fn() -> bool) -> Result<Self, Reuse> {
+    fn extract(
+        &self,
+        at: usize,
+        peak: &mut usize,
+        expired: impl Fn() -> bool,
+    ) -> Result<Self, Reuse> {
         let remaining = NODE_BYTES.saturating_sub(self.bytes()) / std::mem::size_of::<Node<A>>();
         if remaining == 0 {
             return Err(Reuse::Capacity);
@@ -64,6 +71,8 @@ impl<A: Copy> PolicyTree<A> {
         nodes
             .try_reserve_exact(remaining.min(self.nodes.len()).min(8192))
             .map_err(|_| Reuse::Capacity)?;
+        let node_bytes = std::mem::size_of::<Node<A>>();
+        *peak = self.bytes() + nodes.capacity() * node_bytes;
         let mut root = self.nodes[at];
         root.action = self.nodes[root.start as usize].action;
         root.flip = false;
@@ -83,9 +92,11 @@ impl<A: Copy> PolicyTree<A> {
                         return Err(Reuse::Capacity);
                     }
                     let size = required.max(2 * nodes.capacity()).min(limit);
+                    let previous = nodes.capacity();
                     nodes
                         .try_reserve_exact(size - nodes.len())
                         .map_err(|_| Reuse::Capacity)?;
+                    *peak = self.bytes() + (previous + nodes.capacity()) * node_bytes;
                 }
                 nodes[i].start = nodes.len() as u32;
                 nodes.extend_from_slice(&self.nodes[children]);
@@ -118,9 +129,11 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
         current: &P,
         played: &[P::Action],
         visits: Simulations,
+        peak: &mut usize,
         expired: impl Fn() -> bool,
-    ) -> Result<(PolicyTree<P::Action>, usize), Reuse> {
+    ) -> Result<PolicyTree<P::Action>, Reuse> {
         let (mut board, tree) = self.previous.take().ok_or(Reuse::First)?;
+        *peak = tree.bytes();
         if tree.full {
             return Err(Reuse::Full);
         }
@@ -163,9 +176,7 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
         {
             return Err(Reuse::Overflow);
         }
-        let subtree = tree.extract(index, expired)?;
-        let peak = tree.bytes() + subtree.bytes();
-        Ok((subtree, peak))
+        tree.extract(index, peak, expired)
     }
 
     /// Supply both actual, validated turns since the previous request.
@@ -177,35 +188,45 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
         budget: Duration,
         visits: Simulations,
     ) -> Option<TurnSearch<P::Action>> {
-        let started = Instant::now();
-        let promoted = self.promote(&board, played, visits, || started.elapsed() >= budget);
-        let (mut search, reuse, inherited, peak) = match promoted {
-            Ok((tree, peak)) => {
+        self.search_from(board, played, budget, visits, Instant::now())
+    }
+
+    fn search_from(
+        &mut self,
+        board: P,
+        played: &[P::Action],
+        budget: Duration,
+        visits: Simulations,
+        started: Instant,
+    ) -> Option<TurnSearch<P::Action>> {
+        let mut peak = 0;
+        let promoted = self.promote(&board, played, visits, &mut peak, || {
+            started.elapsed() >= budget
+        });
+        let (mut search, reuse, inherited) = match promoted {
+            Ok(tree) => {
                 let h = tree.nodes[0].visits;
                 let goal = match visits {
                     Simulations::New(n) => h.saturating_add(n),
                     Simulations::Total(n) => n.saturating_add(1),
                 };
-                (
-                    PolicySearch::from_tree(board, tree, goal),
-                    Reuse::Hit,
-                    h,
-                    peak,
-                )
+                (PolicySearch::from_tree(board, tree, goal), Reuse::Hit, h)
             }
             Err(reason) => {
                 let n = match visits {
                     Simulations::New(n) | Simulations::Total(n) => n,
                 };
-                (PolicySearch::new(board, n, self.cfg)?, reason, 0, 0)
+                (PolicySearch::new(board, n, self.cfg)?, reason, 0)
             }
         };
         let migration = started.elapsed();
         let mut evaluations = 0;
-        search.run(started, budget, |b, a| {
-            evaluations += 1;
-            (self.eval)(b, a)
-        });
+        if started.elapsed() < budget {
+            search.run(started, budget, |b, a| {
+                evaluations += 1;
+                (self.eval)(b, a)
+            });
+        }
         let stats = TurnSearch {
             result: search.result(),
             reuse,
@@ -252,6 +273,28 @@ mod tests {
     }
     fn eval(_: &Line, _: &mut [(u8, f32)]) -> f32 {
         0.
+    }
+
+    #[test]
+    fn exhausted_time_skips_the_network_and_overshoot_is_visible() {
+        let mut session = PolicySession::new(Puct::default(), eval);
+        session.search(Line(0), &[], Duration::MAX, New(4)).unwrap();
+        let step = session
+            .search(Line(2), &[1, 1], Duration::MAX, Simulations::Total(1))
+            .unwrap();
+        assert_eq!((step.inherited, step.simulations), (3, 0));
+        let cold = session
+            .search_from(
+                Line(4),
+                &[1, 1],
+                Duration::from_millis(1),
+                New(2),
+                Instant::now() - Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(cold.reuse, Reuse::Deadline);
+        assert_eq!(cold.evaluations, 0);
+        assert_eq!(cold.result.path, [1]);
     }
 
     #[test]
@@ -304,7 +347,7 @@ mod tests {
         let mut session = PolicySession::new(Puct::default(), eval);
         session.search(Line(0), &[], Duration::MAX, New(4)).unwrap();
         let calls = std::cell::Cell::new(0);
-        let result = session.promote(&Line(2), &[1, 1], New(1), || {
+        let result = session.promote(&Line(2), &[1, 1], New(1), &mut 0, || {
             calls.set(calls.get() + 1);
             calls.get() >= 4
         });
