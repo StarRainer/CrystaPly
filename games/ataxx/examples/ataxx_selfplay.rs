@@ -38,8 +38,8 @@ fn game(id: u64, visits: u32, eval: &Evaluator, sampling: Sampling) -> Vec<u8> {
         };
         bytes.extend_from_slice(&(played.policy_index() as u16).to_le_bytes());
         if let Some(target) = target {
-            bytes.extend_from_slice(&(target.root.actions.len() as u16).to_le_bytes());
-            for (act, count) in target.policy() {
+            target.write_header(&mut bytes, |a| a.policy_index() as u16);
+            for (act, count) in target.root.actions {
                 bytes.extend_from_slice(&(act.policy_index() as u16).to_le_bytes());
                 bytes.extend_from_slice(&count.to_le_bytes());
             }
@@ -82,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(file) => Evaluator::load(&std::fs::read(file)?)?,
         None => Evaluator::default(),
     };
-    selfplay::generate(path, b"CPAX01\0\0", start, games, workers, |id| {
+    selfplay::generate(path, b"CPAX02\0\0", start, games, workers, |id| {
         game(id, visits, &evaluator, sampling)
     })?;
     Ok(())
@@ -104,7 +104,9 @@ mod tests {
         let mut tail = &data[11..];
         for ply in 0..u16::from_le_bytes([data[8], data[9]]) {
             let len = u16::from_le_bytes([tail[2], tail[3]]) as usize;
-            let visits = tail[4..4 + 6 * len]
+            let budget = u32::from_le_bytes(tail[8..12].try_into().unwrap());
+            assert_eq!(budget, if ply == 0 { 6 } else { 2 });
+            let visits = tail[15..15 + 6 * len]
                 .chunks_exact(6)
                 .map(|entry| u32::from_le_bytes(entry[2..].try_into().unwrap()))
                 .sum::<u32>();
@@ -113,7 +115,7 @@ mod tests {
             } else {
                 assert!((1..=2).contains(&visits));
             }
-            tail = &tail[4 + 6 * len..];
+            tail = &tail[15 + 6 * len..];
         }
         assert!(tail.is_empty());
     }

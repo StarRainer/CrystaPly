@@ -10,7 +10,18 @@ use std::time::Duration;
 mod selfplay;
 use selfplay::{Sampling, next, targets::SearchTarget};
 
-fn encode(bytes: &mut Vec<u8>, board: Board, id: u64, target: &SearchTarget<Action>) -> usize {
+fn action_id(action: Action) -> u16 {
+    let (src, dst) = action.policy_indices();
+    u16::from(src) * 64 + u16::from(dst)
+}
+
+fn encode(
+    bytes: &mut Vec<u8>,
+    board: Board,
+    id: u64,
+    played: Action,
+    target: &SearchTarget<Action>,
+) -> usize {
     let (a, b, obstacles, shooter) = board.planes();
     for bits in [id, a, b, obstacles] {
         bytes.extend_from_slice(&bits.to_le_bytes());
@@ -18,9 +29,9 @@ fn encode(bytes: &mut Vec<u8>, board: Board, id: u64, target: &SearchTarget<Acti
     bytes.push(shooter.map(Square::index).unwrap_or(64));
     let offset = bytes.len();
     bytes.push(0);
-    bytes.extend_from_slice(&(target.root.actions.len() as u16).to_le_bytes());
-    bytes.extend_from_slice(&target.root.value.to_le_bytes());
-    for (action, visits) in target.policy() {
+    bytes.extend_from_slice(&action_id(played).to_le_bytes());
+    target.write_header(bytes, action_id);
+    for &(action, visits) in &target.root.actions {
         let (src, dst) = action.policy_indices();
         bytes.extend_from_slice(&[src, dst]);
         bytes.extend_from_slice(&visits.to_le_bytes());
@@ -81,7 +92,8 @@ fn game(id: u64, visits: u32, teacher: &Teacher, sampling: Sampling) -> Vec<u8> 
             } else {
                 sampling.select(ply / 2, &target.root.actions, &mut rng)
             };
-            positions.push((encode(&mut bytes, board, id, &target), board.to_move()));
+            let offset = encode(&mut bytes, board, id, action, &target);
+            positions.push((offset, board.to_move()));
             action
         };
         board = board.advance(action);
@@ -120,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if games == 0 || visits == 0 || workers == 0 || start.checked_add(games as u64).is_none() {
         return Err(usage.into());
     }
-    selfplay::generate(path, b"CPAZ01\0\0", start, games, workers, |id| {
+    selfplay::generate(path, b"CPAZ02\0\0", start, games, workers, |id| {
         game(id, visits, teacher.as_ref(), sampling)
     })?;
     Ok(())

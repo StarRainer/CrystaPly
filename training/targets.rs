@@ -10,7 +10,7 @@ pub struct SearchTarget<A> {
     pub budget: u32,
 }
 
-impl<A: Copy + Eq> SearchTarget<A> {
+impl<A: Copy> SearchTarget<A> {
     pub fn from_policy(result: PolicyResult<A>, budget: u32) -> Self {
         let proof = match (result.solved, result.proven_draw) {
             (1, false) => Some(Outcome::Win),
@@ -27,19 +27,16 @@ impl<A: Copy + Eq> SearchTarget<A> {
         }
     }
 
-    /// The original shard format stores training counts, losing the raw
-    /// visits when a win or draw forces a single recommended action.
-    pub fn policy(&self) -> impl Iterator<Item = (A, u32)> {
-        debug_assert!(self.budget > 0);
-        let forced = matches!(self.proof, Some(Outcome::Win | Outcome::Draw));
-        self.root.actions.iter().map(move |&(action, visits)| {
-            let count = if forced {
-                u32::from(action == self.best_action)
-            } else {
-                visits
-            };
-            (action, count)
-        })
+    /// Write the action count and the shared search header (training.targets.SEARCH).
+    /// Each game appends its own action encoding and the untouched visits.
+    pub fn write_header(&self, bytes: &mut Vec<u8>, action_id: impl Fn(A) -> u16) {
+        let count = u16::try_from(self.root.actions.len()).expect("too many legal actions");
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(&self.root.value.to_le_bytes());
+        bytes.extend_from_slice(&self.budget.to_le_bytes());
+        // Signed win/draw/loss scores leave 2 available for unresolved roots.
+        bytes.push(self.proof.map_or(2, |score| score as i8) as u8);
+        bytes.extend_from_slice(&action_id(self.best_action).to_le_bytes());
     }
 }
 
@@ -69,6 +66,13 @@ mod tests {
             assert_eq!(target.best_action, 20);
             assert_eq!(target.budget, 12);
             assert_eq!(target.root.actions, [(10, 6), (20, 1)]);
+            let mut bytes = Vec::new();
+            target.write_header(&mut bytes, |a| a);
+            assert_eq!(&bytes[..2], &2_u16.to_le_bytes());
+            assert_eq!(&bytes[2..6], &f32::from(solved).to_le_bytes());
+            assert_eq!(&bytes[6..10], &12_u32.to_le_bytes());
+            assert_eq!(bytes[10] as i8, if proof.is_none() { 2 } else { solved });
+            assert_eq!(&bytes[11..], &20_u16.to_le_bytes());
         }
     }
 }
