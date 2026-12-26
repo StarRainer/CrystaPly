@@ -6,10 +6,10 @@ from pathlib import Path
 
 import numpy as np
 
+from .generate import cache_path
 from .targets import SEARCH, Proof, Target, policy_weights
 
-HEADER = struct.Struct("<QQQQBBHf")
-HEADER_V2 = struct.Struct("<QQQQBBHH")
+HEADER = struct.Struct("<QQQQBBHH")
 ENTRY = struct.Struct("<BBI")
 SIDE = 8
 MAX_ACTIONS = 108
@@ -68,29 +68,18 @@ def _check_terminal(expected, last_target, has_proof):
     last_target.check_terminal(require_win_proof=has_proof)
 
 
-def _decisions(raw, v2):
+def _decisions(raw):
     """Decode individual records before checking the sequence of played moves."""
     pos = 8
-    rays = ray_masks()
     while pos < len(raw):
-        if v2:
-            if pos + HEADER_V2.size + SEARCH.size > len(raw):
-                raise ValueError("Truncated search header")
-            game, us, them, walls, shooter, outcome, played, count = (
-                HEADER_V2.unpack_from(raw, pos)
-            )
-            pos += HEADER_V2.size
-            metadata = SEARCH.unpack_from(raw, pos)
-            pos += SEARCH.size
-        else:
-            if pos + HEADER.size > len(raw):
-                raise ValueError("Truncated record header")
-            game, us, them, walls, shooter, outcome, count, estimate = (
-                HEADER.unpack_from(raw, pos)
-            )
-            pos += HEADER.size
-            if not -1.001 <= estimate <= 1.001:
-                raise ValueError("Invalid root estimate")
+        if pos + HEADER.size + SEARCH.size > len(raw):
+            raise ValueError("Truncated search header")
+        game, us, them, walls, shooter, outcome, played, count = HEADER.unpack_from(
+            raw, pos
+        )
+        pos += HEADER.size
+        metadata = SEARCH.unpack_from(raw, pos)
+        pos += SEARCH.size
         end = pos + ENTRY.size * count
         if (
             not 1 <= count <= MAX_ACTIONS
@@ -113,27 +102,18 @@ def _decisions(raw, v2):
         for src, dst, visits in ENTRY.iter_unpack(raw[pos:end]):
             if (src == 64) != (shooter < 64) or src > 64 or dst >= 64:
                 raise ValueError("Invalid action")
-            if not v2:
-                # Older shards may contain only a subset of the legal actions.
-                origin = shooter if src == 64 else src
-                ray = rays[64 * origin + dst]
-                if not (us >> origin) & 1 or not ray or ray & occupied:
-                    raise ValueError("Illegal policy action")
             ids.append(src * 64 + dst)
             counts.append(visits)
         unique = set(ids)
         if not sum(counts) or len(unique) != len(ids):
             raise ValueError("Missing visits or duplicate moves")
-        if v2:
-            if unique != legal_ids(us, occupied, shooter):
-                raise ValueError("Invalid Amazons legal action mask")
-            target = Target.from_search(
-                tuple(ids), tuple(counts), outcome, played, metadata
-            )
-            if target.proof == Proof.DRAW:
-                raise ValueError("Amazons cannot end in a draw")
-        else:
-            target = Target(tuple(ids), tuple(counts), outcome, None, estimate)
+        if unique != legal_ids(us, occupied, shooter):
+            raise ValueError("Invalid Amazons legal action mask")
+        target = Target.from_search(
+            tuple(ids), tuple(counts), outcome, played, metadata
+        )
+        if target.proof == Proof.DRAW:
+            raise ValueError("Amazons cannot end in a draw")
         yield game, us, them, walls, shooter, target
         pos = end
 
@@ -141,9 +121,6 @@ def _decisions(raw, v2):
 def samples(path):
     """Read targets and check v2 games from the first recorded move to the last shot."""
     raw = memoryview(Path(path).read_bytes())
-    if raw[:8] == b"CPAZ01\0\0":
-        yield from _decisions(raw, v2=False)
-        return
     if raw[:8] != b"CPAZ02\0\0":
         raise ValueError("Unknown shard format")
 
@@ -151,7 +128,7 @@ def samples(path):
     last_target = None
     has_proof = False
     seen = set()
-    for game, us, them, walls, shooter, target in _decisions(raw, v2=True):
+    for game, us, them, walls, shooter, target in _decisions(raw):
         if game != previous_game:
             _check_terminal(expected, last_target, has_proof)
             if shooter != 64 or game in seen or game >= 2**63:
@@ -176,7 +153,7 @@ def samples(path):
 
 
 def records(path):
-    """Keep the v1 training interface for either shard version."""
+    """Project complete evidence to compact training rows."""
     for game, us, them, walls, shooter, target in samples(path):
         yield (
             game,
@@ -213,7 +190,7 @@ def reach(bits, free):
 def make_cache(path):
     """Cache packed planes and compact padded policy rows alongside a complete shard."""
     path = Path(path)
-    cache = path.with_suffix(".v2.npz")
+    cache = cache_path(path, "amazons")
     if cache.exists() and cache.stat().st_mtime_ns >= path.stat().st_mtime_ns:
         return cache
     # Preallocate for all samples without materializing Python objects for every move.
@@ -228,9 +205,6 @@ def make_cache(path):
     for game, us, them, walls, shooter, outcome, estimate, actions, visits in records(
         path
     ):
-        # Legacy shards used unsigned IDs. They remain readable for inspection.
-        if game >= 2**63:
-            raise ValueError(f"Game ID {game} exceeds the signed 64-bit cache range")
         games.append(game)
         boards.append((us, them, walls, (1 << shooter) if shooter < 64 else 0))
         outcomes.append(outcome)

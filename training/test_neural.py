@@ -14,39 +14,13 @@ if HAS_ARRAYS:
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
 class RecordTests(unittest.TestCase):
-    def test_large_legacy_game_id_can_be_inspected_but_cannot_be_cached(self):
+    def test_reject_legacy_shards_even_with_a_previous_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "legacy.bin"
-            path.write_bytes(
-                b"CPAZ01\0\0"
-                + records.HEADER.pack(2**63, 15, 15 << 60, 0, 64, 1, 1, 0)
-                + records.ENTRY.pack(0, 8, 1)
-            )
-            self.assertEqual(next(records.samples(path))[0], 2**63)
-            with self.assertRaisesRegex(ValueError, "signed 64-bit cache range"):
+            path = Path(tmp) / "games.bin"
+            path.write_bytes(b"CPAZ01\0\0")
+            path.with_suffix(".v2.npz").touch()
+            with self.assertRaises(ValueError):
                 records.make_cache(path)
-
-    def test_versions_produce_identical_training_arrays_after_proof_correction(self):
-        us, them = 15, 15 << 60
-        walls = (2**64 - 1) ^ (us | them | (1 << 8))
-        with tempfile.TemporaryDirectory() as tmp:
-            legacy = Path(tmp) / "old.bin"
-            current = Path(tmp) / "new.bin"
-            legacy.write_bytes(
-                b"CPAZ01\0\0"
-                + records.HEADER.pack(17, us, them, walls, 64, 1, 2, 1)
-                + records.ENTRY.pack(0, 8, 1)
-                + records.ENTRY.pack(1, 8, 0)
-                + records.HEADER.pack(17, 270, them, walls, 8, 1, 1, 1)
-                + records.ENTRY.pack(64, 0, 1)
-            )
-            current.write_bytes(self.search_game())
-            with (
-                np.load(records.make_cache(legacy)) as before,
-                np.load(records.make_cache(current)) as after,
-            ):
-                for field in before.files:
-                    np.testing.assert_array_equal(before[field], after[field], strict=True)
 
     @staticmethod
     def search_game():
@@ -55,11 +29,11 @@ class RecordTests(unittest.TestCase):
         walls = (2**64 - 1) ^ (us | them | (1 << 8))
         return (
             b"CPAZ02\0\0"
-            + records.HEADER_V2.pack(17, us, them, walls, 64, 1, 8, 2)
+            + records.HEADER.pack(17, us, them, walls, 64, 1, 8, 2)
             + SEARCH.pack(1, 12, Proof.WIN, 8)
             + records.ENTRY.pack(0, 8, 2)
             + records.ENTRY.pack(1, 8, 1)
-            + records.HEADER_V2.pack(17, 270, them, walls, 8, 1, 4096, 1)
+            + records.HEADER.pack(17, 270, them, walls, 8, 1, 4096, 1)
             + SEARCH.pack(1, 6, Proof.WIN, 4096)
             + records.ENTRY.pack(64, 0, 1)
         )
@@ -69,23 +43,23 @@ class RecordTests(unittest.TestCase):
         offset = len(raw) - records.ENTRY.size - SEARCH.size
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "shots.bin"
-            SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, 0, 3, Proof.UNKNOWN, 8)
+            SEARCH.pack_into(raw, 8 + records.HEADER.size, 0, 3, Proof.UNKNOWN, 8)
             SEARCH.pack_into(raw, offset, -1, 6, Proof.LOSS, 4096)
             path.write_bytes(raw)
             with self.assertRaisesRegex(ValueError, "terminal"):
                 list(records.samples(path))
-            SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, 1, 12, Proof.WIN, 8)
+            SEARCH.pack_into(raw, 8 + records.HEADER.size, 1, 12, Proof.WIN, 8)
             SEARCH.pack_into(raw, offset, 1, 1, Proof.UNKNOWN, 4096)
             path.write_bytes(raw)
             with self.assertRaisesRegex(ValueError, "terminal"):
                 list(records.samples(path))
-            SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, 1, 3, Proof.UNKNOWN, 8)
+            SEARCH.pack_into(raw, 8 + records.HEADER.size, 1, 3, Proof.UNKNOWN, 8)
             path.write_bytes(raw)
             self.assertEqual(list(records.samples(path))[-1][-1].proof, Proof.UNKNOWN)
 
     def test_move_and_shot_proofs_must_agree(self):
         raw = bytearray(self.search_game())
-        SEARCH.pack_into(raw, 8 + records.HEADER_V2.size, -1, 12, Proof.LOSS, 8)
+        SEARCH.pack_into(raw, 8 + records.HEADER.size, -1, 12, Proof.LOSS, 8)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "conflict.bin"
             path.write_bytes(raw)
@@ -109,15 +83,13 @@ class RecordTests(unittest.TestCase):
             with np.load(records.make_cache(path)) as data:
                 self.assertEqual(data["weights"][0, :2].tolist(), [1, 0])
                 self.assertEqual(data["estimates"].tolist(), [1, 1])
-            shot_start = (
-                8 + records.HEADER_V2.size + SEARCH.size + 2 * records.ENTRY.size
-            )
-            for cut in (9, 8 + records.HEADER_V2.size + 1, shot_start, len(raw) - 1):
+            shot_start = 8 + records.HEADER.size + SEARCH.size + 2 * records.ENTRY.size
+            for cut in (9, 8 + records.HEADER.size + 1, shot_start, len(raw) - 1):
                 path.write_bytes(raw[:cut])
                 with self.assertRaises(ValueError):
                     list(records.samples(path))
             wrong_side = bytearray(raw)
-            records.HEADER_V2.pack_into(
+            records.HEADER.pack_into(
                 wrong_side, shot_start, 17, 270, them, walls, 8, 0, 4096, 1
             )
             path.write_bytes(wrong_side)
@@ -126,7 +98,7 @@ class RecordTests(unittest.TestCase):
             missing = bytearray(
                 raw[: shot_start - records.ENTRY.size] + raw[shot_start:]
             )
-            records.HEADER_V2.pack_into(missing, 8, 17, us, them, walls, 64, 1, 8, 1)
+            records.HEADER.pack_into(missing, 8, 17, us, them, walls, 64, 1, 8, 1)
             path.write_bytes(missing)
             with self.assertRaisesRegex(ValueError, "legal action mask"):
                 list(records.samples(path))
@@ -194,33 +166,15 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(b.bit_count(), 15)
 
     def test_shard_retains_game_and_player_across_both_actions(self):
-        header = records.HEADER.pack
-        entry = records.ENTRY.pack
-        raw = (
-            b"CPAZ01\0\0"
-            + header(17, 15, 15 << 60, 0, 64, 1, 2, 0.0)
-            + entry(0, 8, 3)
-            + entry(1, 9, 1)
-            + header(17, 270, 15 << 60, 0, 8, 1, 1, 0.0)
-            + entry(64, 0, 2)
-        )
-        with tempfile.TemporaryDirectory(dir=".") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "game.bin"
-            path.write_bytes(raw)
-            old = next(records.samples(path))[-1]
-            self.assertEqual(old.root_value, 0)
-            self.assertIsNone(old.played_action)
-            self.assertIsNone(old.visits)
+            path.write_bytes(self.search_game())
             with np.load(records.make_cache(path)) as data:
                 self.assertEqual(data["games"].tolist(), [17, 17])
                 self.assertEqual(data["outcome"].tolist(), [1, 1])
                 self.assertEqual(data["ids"][1, 0], 4096)
                 self.assertEqual(data["planes"][1, 3], 256)
                 self.assertEqual(data["planes"][1, 4], -1)
-                self.assertEqual(data["weights"][0, :2].tolist(), [0.75, 0.25])
-            path.write_bytes(raw[:-1])
-            with self.assertRaises(ValueError):
-                list(records.records(path))
 
 
 @unittest.skipUnless(
@@ -258,17 +212,20 @@ class ModelTests(unittest.TestCase):
 
         # One move and one shot by the same player in each partition.
         def game(i):
-            return (
-                records.HEADER.pack(i, 15, 15 << 60, 0, 64, 1, 2, 0.0)
-                + records.ENTRY.pack(0, 8, 3)
-                + records.ENTRY.pack(1, 9, 1)
-                + records.HEADER.pack(i, 270, 15 << 60, 0, 8, 1, 1, 0.0)
-                + records.ENTRY.pack(64, 0, 2)
-            )
+            raw = bytearray(RecordTests.search_game()[8:])
+            shot = records.HEADER.size + SEARCH.size + 2 * records.ENTRY.size
+            for at in (0, shot):
+                raw[at : at + 8] = i.to_bytes(8, "little")
+            offset = records.HEADER.size
+            SEARCH.pack_into(raw, offset, 0, 4, Proof.UNKNOWN, 8)
+            raw[offset + SEARCH.size : shot] = records.ENTRY.pack(
+                0, 8, 3
+            ) + records.ENTRY.pack(1, 8, 1)
+            return raw
 
-        with tempfile.TemporaryDirectory(dir=".") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             data_file = Path(tmp) / "game.bin"
-            data_file.write_bytes(b"CPAZ01\0\0" + game(1) + game(20))
+            data_file.write_bytes(b"CPAZ02\0\0" + game(1) + game(20))
             data = Shards([data_file], torch.device("cpu"), territory=True)
             checkpoint = Path(tmp) / "teacher.pt"
             model = Net(24, 1, context=True)

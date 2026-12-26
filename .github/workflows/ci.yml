@@ -98,11 +98,12 @@ jobs:
           "$examples/distill" target/demo.bin 0 40 128 2
           python -m training.fit target/demo.bin --device cpu --output target/demo
           python -m training.parity "$examples/infer" target/demo
-          "$examples/distill" target/selfplay.bin 40 20 8 2 target/demo/best.bin
-          python -m training.fit target/selfplay.bin --device cpu --resume target/demo/best.pt \
+          python -m training.generate amazons target/az-games --generator "$examples/distill" \
+            --start 40 --games 20 --visits 8 --workers 2 --model target/demo/best.bin
+          python -m training.fit target/az-games/selfplay.bin --device cpu --resume target/demo/best.pt \
               --territory --arrow-weight 1 --output target/extended
           python -m training.parity "$examples/infer" target/extended
-          python -m training.fit target/selfplay.bin --device cpu --resume target/demo/best.pt \
+          python -m training.fit target/az-games/selfplay.bin --device cpu --resume target/demo/best.pt \
             --grow --width 48 --blocks 3 --context --output target/context
           python -m training.parity "$examples/infer" target/context
       - name: Train Ataxx, replay neural games and verify both exports
@@ -112,10 +113,27 @@ jobs:
           "$examples/ataxx_selfplay" target/ataxx.bin 0 40 32 2
           python -m training.fit --game ataxx target/ataxx.bin --device cpu --output target/ataxx
           python -m training.parity "$examples/ataxx_infer" target/ataxx
-          "$examples/ataxx_selfplay" target/next.bin 40 40 8 2 target/ataxx/best.bin
-          python -m training.fit --game ataxx target/next.bin --device cpu --resume target/ataxx/best.pt \
+          python -m training.generate ataxx target/ax-games --generator "$examples/ataxx_selfplay" \
+            --start 40 --games 40 --visits 8 --workers 2 --model target/ataxx/best.bin
+          python -m training.fit --game ataxx target/ax-games/selfplay.bin --device cpu --resume target/ataxx/best.pt \
             --context --output target/next
           python -m training.parity "$examples/ataxx_infer" target/next
+      - name: Reproduce neural targets and train with deeper search for both games
+        shell: bash
+        run: |
+          examples=target/release/examples
+          check_reanalysis() {
+            local game=$1 dir=$2 model=$3 prefix=$4
+            local options=("$game" "$dir" --worker "$examples/${prefix}reanalyze"
+                           --model "$model/best.bin" --samples 40 --seed 7 --sampling stratified)
+            python -m training.reanalysis "${options[@]}" --factor 1 --verify --output "$dir/check.bin"
+            python -m training.reanalysis "${options[@]}" --factor 4 --workers 2 --output "$dir/deeper.bin"
+            python -m training.fit --game "$game" "$dir/selfplay.bin" --device cpu --epochs 1 \
+              --resume "$model/best.pt" --reanalysis "$dir/deeper.bin" --policy-mix 0.5 --output "$dir/run"
+            python -m training.parity "$examples/${prefix}infer" "$dir/run"
+          }
+          check_reanalysis amazons target/az-games target/demo ""
+          check_reanalysis ataxx target/ax-games target/ataxx ataxx_
       - name: Package the generated neural players with separate storage files
         run: |
           echo '{"CRYSTAPLY_PUCT_EXPLORATION":1,"CRYSTAPLY_PUCT_FPU":0,"CRYSTAPLY_TIME_MS":10}' > target/runtime.json

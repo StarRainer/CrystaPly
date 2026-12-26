@@ -43,6 +43,12 @@ pub enum Action {
 }
 
 impl Action {
+    /// Flat action ID shared by the self-play and reanalysis formats.
+    pub fn policy_index(self) -> usize {
+        let (src, dst) = self.policy_indices();
+        usize::from(src) * 64 + usize::from(dst)
+    }
+
     /// The extra source row (64) represents a shot. Its origin is already
     /// fixed by the board. The flat policy index is `64 * source + target`.
     pub fn policy_indices(self) -> (u8, u8) {
@@ -75,6 +81,30 @@ impl Default for Board {
 }
 
 impl Board {
+    /// Restore a side-relative snapshot. Exactly one arrow has been placed
+    /// per completed turn. A pending shot is still the mover's decision.
+    pub fn from_planes(us: u64, them: u64, arrows: u64, shooter: Option<Square>) -> Option<Self> {
+        if us.count_ones() != 4
+            || them.count_ones() != 4
+            || us & them != 0
+            || (us | them) & arrows != 0
+            || shooter.is_some_and(|s| us & s.bit() == 0 || targets(s, us | them | arrows) == 0)
+        {
+            return None;
+        }
+        let (player, queens) = if arrows.count_ones().is_multiple_of(2) {
+            (Player::Black, [us, them])
+        } else {
+            (Player::White, [them, us])
+        };
+        Some(Self {
+            queens,
+            arrows,
+            player,
+            shooter,
+        })
+    }
+
     /// Piece masks in side-to-move order, obstacles and the pending shooter.
     pub fn planes(&self) -> (u64, u64, u64, Option<Square>) {
         let side = self.player as usize;

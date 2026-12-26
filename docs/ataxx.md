@@ -112,7 +112,12 @@ action list, played moves and final result before caching the shard. Each
 target uses the player to move, with a draw worth 0.5. Use
 [`training.ataxx.samples()`](training.md#search-evidence-and-training-targets)
 to inspect raw visits, proofs and recommendations alongside those labels.
-The reader accepts both `CPAX01` and `CPAX02` games.
+The reader requires `CPAX02` games. Regenerate older shards.
+
+For [search reanalysis](training.md#reanalyze-training-decisions), create
+the shard with `training.generate ataxx` and use `ataxx_reanalyze` with a
+neural checkpoint. The worker replays the random opening and all later
+moves so that circular bans match the actual game.
 
 The [shared sampler](../training/selfplay.rs) accepts two optional switches.
 Count turns from zero, including the opening. Each Ataxx turn is one move.

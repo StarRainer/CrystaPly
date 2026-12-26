@@ -3,17 +3,11 @@ use crystaply_amazons::{
     Action, Board, Square,
     neural::{Predictor, load_model},
 };
-use crystaply_engine::{Game, Outcome, Puct, TreePosition, Uct, policy_search, tree_policy};
-use std::time::Duration;
+use crystaply_engine::{Game, Outcome, TreePosition, Uct, tree_policy};
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
 use selfplay::{Sampling, next, targets::SearchTarget};
-
-fn action_id(action: Action) -> u16 {
-    let (src, dst) = action.policy_indices();
-    u16::from(src) * 64 + u16::from(dst)
-}
 
 fn encode(
     bytes: &mut Vec<u8>,
@@ -29,8 +23,8 @@ fn encode(
     bytes.push(shooter.map(Square::index).unwrap_or(64));
     let offset = bytes.len();
     bytes.push(0);
-    bytes.extend_from_slice(&action_id(played).to_le_bytes());
-    target.write_header(bytes, action_id);
+    bytes.extend_from_slice(&(played.policy_index() as u16).to_le_bytes());
+    target.write_header(bytes, |a| a.policy_index() as u16);
     for &(action, visits) in &target.root.actions {
         let (src, dst) = action.policy_indices();
         bytes.extend_from_slice(&[src, dst]);
@@ -43,21 +37,7 @@ type Teacher = dyn Fn(Board, u32, u64) -> SearchTarget<Action> + Sync;
 
 fn neural_teacher(model: Box<dyn Predictor>) -> Box<Teacher> {
     Box::new(move |board, visits, _| {
-        let result = policy_search(
-            board,
-            Duration::MAX,
-            visits,
-            Puct::default(),
-            |pos, actions| {
-                let pred = model.predict(pos);
-                for (action, logit) in actions {
-                    *logit = pred.logit(*action);
-                }
-                pred.value
-            },
-        )
-        .unwrap();
-        SearchTarget::from_policy(result, visits)
+        SearchTarget::search(board, visits, |pos, actions| model.evaluate(pos, actions))
     })
 }
 

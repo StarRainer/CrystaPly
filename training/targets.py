@@ -17,28 +17,21 @@ class Proof(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class Target:
-    """A decision and its terminal label. Missing v1 evidence stays None.
-
-    policy_counts are the weights before normalization. Only visits represent
-    the original search, since v1 could overwrite counts with a proof.
-    """
+    """The root search and the associated self-play decision before normalization."""
 
     actions: tuple[int, ...]
     policy_counts: tuple[int, ...]
     outcome: float
-    played_action: int | None
-    root_value: float | None
-    visits: tuple[int, ...] | None = None
-    budget: int | None = None
-    proof: Proof | None = None
-    best_action: int | None = None
+    played_action: int
+    root_value: float
+    visits: tuple[int, ...]
+    budget: int
+    proof: Proof
+    best_action: int
 
     def check_after(self, previous, *, same_player):
         """Compare adjacent proofs only. An unresolved decision breaks the chain."""
-        if previous.proof in (None, Proof.UNKNOWN) or self.proof in (
-            None,
-            Proof.UNKNOWN,
-        ):
+        if Proof.UNKNOWN in (previous.proof, self.proof):
             return
         # A proven win or draw follows the proven choice. In a proven loss
         # every legal choice loses, even if the sampler picked another move.
@@ -48,8 +41,6 @@ class Target:
 
     def check_terminal(self, *, require_win_proof):
         """Only the decision that ended play can be checked against the result."""
-        if self.proof is None:
-            return
         if self.proof == Proof.UNKNOWN:
             # PUCT proves a win as soon as it visits a winning terminal child.
             # A terminal loss or draw can leave other choices unresolved.
@@ -61,28 +52,32 @@ class Target:
     @classmethod
     def from_search(cls, actions, visits, outcome, played, metadata):
         """Rebuild the original supervision without changing the search record."""
-        value, budget, code, best = metadata
-        proof = Proof(code)
-        if not -1 <= value <= 1 or (proof != Proof.UNKNOWN and value != proof):
-            raise ValueError("Invalid root value or inconsistent proof")
-        if not 0 < sum(visits) <= budget:
-            raise ValueError("Invalid simulation count or budget")
-        # A win needs one solved child. A draw or loss requires all of them.
-        if proof in (Proof.DRAW, Proof.LOSS) and 0 in visits:
-            raise ValueError("Draw or loss proof has an unvisited action")
-        if (
-            best not in actions
-            or played not in actions
-            or not visits[actions.index(played)]
-        ):
-            raise ValueError("Invalid search recommendation or played action")
-        if proof in (Proof.WIN, Proof.DRAW):
-            if played != best:
-                raise ValueError("Played action disagrees with the proven choice")
-            policy = tuple(int(action == best) for action in actions)
-        else:
-            policy = visits
+        value, budget, _, best = metadata
+        proof, policy = search_policy(actions, visits, metadata)
+        if played not in actions or not visits[actions.index(played)]:
+            raise ValueError("Invalid played action")
+        if proof in (Proof.WIN, Proof.DRAW) and played != best:
+            raise ValueError("Played action disagrees with the proven choice")
         return cls(actions, policy, outcome, played, value, visits, budget, proof, best)
+
+
+def search_policy(actions, visits, metadata):
+    """Validate one search independently of the action in the original game."""
+    value, budget, code, best = metadata
+    proof = Proof(code)
+    if not -1 <= value <= 1 or (proof != Proof.UNKNOWN and value != proof):
+        raise ValueError("Invalid root value or inconsistent proof")
+    if len(actions) != len(visits) or not 0 < sum(visits) <= budget:
+        raise ValueError("Invalid simulation count or budget")
+    if proof in (Proof.DRAW, Proof.LOSS) and 0 in visits:
+        raise ValueError("Draw or loss proof has an unvisited action")
+    if best not in actions:
+        raise ValueError("Invalid search recommendation")
+    if proof in (Proof.WIN, Proof.DRAW):
+        if not visits[actions.index(best)]:
+            raise ValueError("Unvisited proven recommendation")
+        return proof, tuple(int(action == best) for action in actions)
+    return proof, visits
 
 
 def policy_weights(counts):

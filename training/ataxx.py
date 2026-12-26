@@ -8,6 +8,7 @@ import numpy as np
 
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
+from .generate import cache_path
 from .targets import SEARCH, Proof, Target, policy_weights
 
 GAME = struct.Struct("<QHB")
@@ -35,11 +36,10 @@ def symmetry_tables():
     return inverse, mapping
 
 
-def samples(path):
-    """Yield game, current board planes and the full training target."""
+def turns(path):
+    """Replay every decision, including unlabeled moves needed for circular bans."""
     raw = memoryview(Path(path).read_bytes())
-    v2 = raw[:8] == b"CPAX02\0\0"
-    if not v2 and raw[:8] != b"CPAX01\0\0":
+    if raw[:8] != b"CPAX02\0\0":
         raise ValueError("Unknown Ataxx shard")
     offset = 8
     seen = set()
@@ -67,47 +67,51 @@ def samples(path):
             played, count = read(TURN)
             if played not in moves:
                 raise ValueError("Illegal Ataxx action")
+            target = None
             if count:
                 if count != len(moves):
                     raise ValueError("Incomplete Ataxx policy")
-                if v2:
-                    metadata = read(SEARCH)
+                metadata = read(SEARCH)
                 entries = [read(ENTRY) for _ in range(count)]
                 ids, visits = zip(*entries, strict=True)
                 if set(ids) != moves.keys() or not visits[ids.index(played)]:
                     raise ValueError("Invalid legal mask or unvisited Ataxx action")
                 outcome = (2 - black if white else black) / 2
-                if v2:
-                    target = Target.from_search(ids, visits, outcome, played, metadata)
-                    # Ataxx follows the search recommendation even in a proven loss.
-                    if target.proof == Proof.LOSS and played != target.best_action:
-                        raise ValueError(
-                            "Ataxx move disagrees with the proven loss recommendation"
-                        )
-                    if previous is not None:
-                        target.check_after(previous, same_player=False)
-                    if ply + 1 == plies:
-                        target.check_terminal(require_win_proof=True)
-                else:
-                    target = Target(ids, visits, outcome, played, None)
+                target = Target.from_search(ids, visits, outcome, played, metadata)
+                # Ataxx follows the search recommendation even in a proven loss.
+                if target.proof == Proof.LOSS and played != target.best_action:
+                    raise ValueError(
+                        "Ataxx move disagrees with the proven loss recommendation"
+                    )
+                if previous is not None:
+                    target.check_after(previous, same_player=False)
+                if ply + 1 == plies:
+                    target.check_terminal(require_win_proof=True)
                 previous = target
-                yield game, board.planes, target
             elif previous is not None:
                 raise ValueError("Missing policy after the random opening")
+            yield game, ply, played, board.planes, target
             board.advance(played)
         if board.outcome != (2 - black if plies % 2 else black):
             raise ValueError("Incorrect or premature Ataxx result")
 
 
+def samples(path):
+    """Yield game, current board planes and the full training target."""
+    for game, _, _, planes, target in turns(path):
+        if target is not None:
+            yield game, planes, target
+
+
 def records(path):
-    """Keep the v1 training interface for either shard version."""
+    """Project complete evidence to compact training rows."""
     for game, planes, target in samples(path):
         yield game, planes, target.outcome, target.actions, target.policy_counts
 
 
 def make_cache(path):
     path = Path(path)
-    cache = path.with_suffix(".ataxx-v1.npz")
+    cache = cache_path(path, "ataxx")
     if cache.exists() and cache.stat().st_mtime_ns >= path.stat().st_mtime_ns:
         return cache
     games, planes, outcome, ids, counts = [], [], [], bytearray(), bytearray()

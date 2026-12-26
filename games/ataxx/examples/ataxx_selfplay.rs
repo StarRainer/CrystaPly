@@ -1,8 +1,7 @@
 //! Generate complete Ataxx games. The reader can reconstruct every legal
 //! mask, including circular-move bans, without trusting stored bitboards.
 use crystaply_ataxx::{Board, Player, neural::Evaluator};
-use crystaply_engine::{Game, Puct, TreePosition, policy_search};
-use std::time::Duration;
+use crystaply_engine::{Game, TreePosition};
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
@@ -20,15 +19,7 @@ fn game(id: u64, visits: u32, eval: &Evaluator, sampling: Sampling) -> Vec<u8> {
         } else {
             let turn = usize::from(board.ply());
             let budget = sampling.budget(turn, visits, &mut rng);
-            let result = policy_search(
-                board.clone(),
-                Duration::MAX,
-                budget,
-                Puct::default(),
-                |b, a| eval.evaluate(b, a),
-            )
-            .expect("nonterminal board");
-            let target = SearchTarget::from_policy(result, budget);
+            let target = SearchTarget::search(board.clone(), budget, |b, a| eval.evaluate(b, a));
             let played = if target.proof.is_some() {
                 target.best_action
             } else {
