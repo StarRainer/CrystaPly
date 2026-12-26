@@ -69,112 +69,284 @@ impl<A> Node<A> {
     }
 }
 
-struct Search<A, F> {
+const NODE_BYTES: usize = 64 * 1024 * 1024;
+
+// Only this state can survive a turn. In-flight leaves and clocks belong to a
+// particular query and must never be carried into another search.
+struct PolicyTree<A> {
     nodes: Vec<Node<A>>,
-    work: Vec<(A, f32)>,
-    eval: F,
     cfg: Puct,
     full: bool,
 }
 
-impl<A: Copy, F> Search<A, F> {
-    fn expand<P: TreePosition<Action = A>>(&mut self, i: usize, board: &P) -> f32
-    where
-        F: FnMut(&P, &mut [(A, f32)]) -> f32,
-    {
-        // Only short-circuit after a handoff. A proof in the middle of our
-        // turn would leave the caller without the remaining actions.
-        let proof = if self.nodes[i].flip {
-            board.proven_win()
-        } else {
-            None
-        };
-        if let Some(won) = proof {
-            let result = if won { 1 } else { -1 };
-            self.nodes[i].solved = Some(result);
-            return f32::from(result);
+impl<A: Copy> PolicyTree<A> {
+    fn select(&self, node: Node<A>) -> usize {
+        let scale = self.cfg.exploration * (node.visits as f32).sqrt();
+        let initial = node.sum / node.visits as f32 - self.cfg.first_play_reduction;
+        let mut best = f32::NEG_INFINITY;
+        let mut selected = node.start as usize;
+        for k in node.children() {
+            let child = &self.nodes[k];
+            if child.solved.is_some() {
+                continue;
+            }
+            let q = if child.visits == 0 {
+                initial
+            } else {
+                child.sign() * child.sum / child.visits as f32
+            };
+            let score = q + scale * child.prior / (1 + child.visits) as f32;
+            if score > best {
+                best = score;
+                selected = k;
+            }
         }
-        self.work.clear();
-        self.work.extend(board.legal_actions().map(|a| (a, 0.0)));
-        if self.work.is_empty() {
-            let score = board.no_moves() as i8;
-            self.nodes[i].solved = Some(score);
-            return f32::from(score);
-        }
-        if self.work.len() > u16::MAX as usize
-            || self.nodes.len() + self.work.len()
-                > 64 * 1024 * 1024 / std::mem::size_of::<Node<A>>()
-        {
-            self.full = true;
-            return board.value();
-        }
-        let value = (self.eval)(board, &mut self.work);
-        let high = self
-            .work
-            .iter()
-            .map(|e| e.1)
-            .fold(f32::NEG_INFINITY, f32::max);
+        selected
+    }
+
+    fn install(&mut self, i: usize, work: &mut [(A, f32)]) {
+        let high = work.iter().map(|e| e.1).fold(f32::NEG_INFINITY, f32::max);
         let mut total = 0.0;
-        for (_, weight) in &mut self.work {
+        for (_, weight) in work.iter_mut() {
             *weight = (*weight - high).exp();
             total += *weight;
         }
         self.nodes[i].start = self.nodes.len() as u32;
-        self.nodes[i].len = self.work.len() as u16;
-        self.nodes.extend(
-            self.work
-                .iter()
-                .map(|&(action, p)| Node::new(action, p / total)),
-        );
-        value
+        self.nodes[i].len = work.len() as u16;
+        self.nodes
+            .extend(work.iter().map(|&(action, p)| Node::new(action, p / total)));
     }
 
-    fn visit<P: TreePosition<Action = A>>(&mut self, i: usize, board: &P) -> f32
-    where
-        F: FnMut(&P, &mut [(A, f32)]) -> f32,
-    {
-        let node = self.nodes[i];
-        let value = if node.visits == 0 {
-            self.expand(i, board)
-        } else {
-            let scale = self.cfg.exploration * (node.visits as f32).sqrt();
-            let initial = node.sum / node.visits as f32 - self.cfg.first_play_reduction;
-            let mut best = f32::NEG_INFINITY;
-            let mut selected = node.start as usize;
-            for k in node.children() {
-                let child = &self.nodes[k];
-                if child.solved.is_some() {
-                    continue;
-                }
-                let q = if child.visits == 0 {
-                    initial
-                } else {
-                    child.sign() * child.sum / child.visits as f32
-                };
-                let score = q + scale * child.prior / (1 + child.visits) as f32;
-                if score > best {
-                    best = score;
-                    selected = k;
-                }
-            }
-            let next = board.advance(self.nodes[selected].action);
-            self.nodes[selected].flip = next.to_move() != board.to_move();
-            let sample = self.visit(selected, &next);
-            let edge = self.nodes[selected];
+    fn backup(&mut self, path: &mut Vec<usize>, mut value: f32) {
+        while let Some(i) = path.pop() {
+            let node = &mut self.nodes[i];
+            node.sum += value;
+            node.visits += 1;
+            let Some(&parent) = path.last() else { break };
+            let edge = self.nodes[i];
             if edge.proof() == Some(1) {
-                self.nodes[i].solved = Some(1);
+                self.nodes[parent].solved = Some(1);
             } else if edge.solved.is_some() {
                 // A draw is exact only once every alternative is resolved.
-                self.nodes[i].solved = node.children().try_fold(-1, |best, k| {
-                    self.nodes[k].proof().map(|score| best.max(score))
-                });
+                self.nodes[parent].solved =
+                    self.nodes[parent].children().try_fold(-1, |best, k| {
+                        self.nodes[k].proof().map(|score| best.max(score))
+                    });
             }
-            self.nodes[i].solved.map_or(sample * edge.sign(), f32::from)
+            value = self.nodes[parent]
+                .solved
+                .map_or(value * edge.sign(), f32::from);
+        }
+    }
+}
+
+/// A pending leaf. The sequence number is unique within this search only.
+/// Callers that batch searches must also bind each row to its owning tree.
+pub struct Evaluation<'a, P: TreePosition> {
+    pub sequence: u32,
+    pub board: &'a P,
+    pub actions: &'a [(P::Action, f32)],
+}
+
+/// A fixed-visit PUCT search with at most one outstanding evaluation.
+/// Root expansion is separate from the requested simulation count.
+pub struct PolicySearch<P: TreePosition> {
+    board: P,
+    tree: PolicyTree<P::Action>,
+    goal: u32,
+    path: Vec<usize>,
+    leaf: Option<P>,
+    work: Vec<(P::Action, f32)>,
+}
+
+impl<P: TreePosition> PolicySearch<P> {
+    pub fn new(board: P, visits: u32, cfg: Puct) -> Option<Self> {
+        let first = board.legal_actions().next()?;
+        let mut nodes = Vec::with_capacity((visits.min(1024) as usize + 1) * 32);
+        nodes.push(Node::new(first, 1.0));
+        Some(Self {
+            board,
+            tree: PolicyTree {
+                nodes,
+                cfg,
+                full: false,
+            },
+            goal: visits.saturating_add(1),
+            path: Vec::new(),
+            leaf: None,
+            work: Vec::new(),
+        })
+    }
+
+    /// A full tree stops at the same static fallback as synchronous search.
+    pub fn full(&self) -> bool {
+        self.tree.full
+    }
+
+    fn done(&self) -> bool {
+        let root = self.tree.nodes[0];
+        root.visits >= self.goal || root.solved.is_some() || self.tree.full
+    }
+
+    // Start one simulation. A terminal or proven leaf backs up immediately.
+    // No visit or prior is committed while a network result is outstanding.
+    fn descend(&mut self) {
+        debug_assert!(self.path.is_empty() && !self.done());
+        let mut i = 0;
+        let mut next = None;
+        self.path.push(i);
+        while self.tree.nodes[i].visits > 0 {
+            let parent = next.as_ref().unwrap_or(&self.board);
+            i = self.tree.select(self.tree.nodes[i]);
+            let child = parent.advance(self.tree.nodes[i].action);
+            self.tree.nodes[i].flip = child.to_move() != parent.to_move();
+            self.path.push(i);
+            next = Some(child);
+        }
+        let board = next.as_ref().unwrap_or(&self.board);
+        // A shortcut in the middle of a turn would leave the player without
+        // a complete action sequence. Only check proofs after a handoff.
+        let proof = if self.tree.nodes[i].flip {
+            board.proven_win()
+        } else {
+            None
         };
-        let node = &mut self.nodes[i];
-        node.sum += value;
-        node.visits += 1;
-        value
+        let value = if let Some(won) = proof {
+            let result = if won { 1 } else { -1 };
+            self.tree.nodes[i].solved = Some(result);
+            f32::from(result)
+        } else {
+            self.work.clear();
+            self.work.extend(board.legal_actions().map(|a| (a, 0.0)));
+            if self.work.is_empty() {
+                let score = board.no_moves() as i8;
+                self.tree.nodes[i].solved = Some(score);
+                f32::from(score)
+            } else if self.work.len() > u16::MAX as usize
+                || self.tree.nodes.len() + self.work.len()
+                    > NODE_BYTES / std::mem::size_of::<Node<P::Action>>()
+            {
+                self.tree.full = true;
+                board.value()
+            } else {
+                self.leaf = next;
+                return;
+            }
+        };
+        self.tree.backup(&mut self.path, value);
+    }
+
+    fn finish_leaf(&mut self, value: f32) {
+        let i = *self.path.last().expect("pending evaluation");
+        self.tree.install(i, &mut self.work);
+        self.tree.backup(&mut self.path, value);
+        self.leaf = None;
+    }
+
+    /// Drive local proofs until evaluation is needed or the root is complete.
+    /// Polling again before a reply returns the same request.
+    pub fn request(&mut self) -> Option<Evaluation<'_, P>> {
+        while self.path.is_empty() {
+            if self.done() {
+                return None;
+            }
+            self.descend();
+        }
+        Some(Evaluation {
+            sequence: self.tree.nodes[0].visits,
+            board: self.leaf.as_ref().unwrap_or(&self.board),
+            actions: &self.work,
+        })
+    }
+
+    /// Apply exactly one response in the order exposed by the request.
+    /// Invalid replies leave the pending leaf untouched.
+    pub fn reply(&mut self, sequence: u32, value: f32, logits: &[f32]) -> Result<(), &'static str> {
+        if self.path.is_empty() || self.tree.nodes[0].visits != sequence {
+            return Err("unexpected search response");
+        }
+        if self.work.len() != logits.len()
+            || !(-1.0..=1.0).contains(&value)
+            || logits.iter().any(|x| !x.is_finite())
+        {
+            return Err("invalid policy or value");
+        }
+        for ((_, score), logit) in self.work.iter_mut().zip(logits) {
+            *score = *logit;
+        }
+        self.finish_leaf(value);
+        Ok(())
+    }
+
+    /// Fixed-visit callers cannot accidentally publish a pending search.
+    pub fn into_result(self) -> Option<PolicyResult<P::Action>> {
+        if !self.done() {
+            return None;
+        }
+        Some(self.result())
+    }
+
+    fn run(
+        &mut self,
+        started: Instant,
+        budget: Duration,
+        mut eval: impl FnMut(&P, &mut [(P::Action, f32)]) -> f32,
+    ) {
+        if budget.is_zero() {
+            return;
+        }
+        while !self.done() && (self.tree.nodes[0].visits == 0 || started.elapsed() < budget) {
+            self.descend();
+            if !self.path.is_empty() {
+                let value = eval(self.leaf.as_ref().unwrap_or(&self.board), &mut self.work);
+                self.finish_leaf(value);
+            }
+        }
+    }
+
+    fn result(&self) -> PolicyResult<P::Action> {
+        let mut board = self.board.clone();
+        let root = self.tree.nodes[0];
+        let actions = root
+            .children()
+            .map(|i| {
+                let child = &self.tree.nodes[i];
+                (child.action, child.visits)
+            })
+            .collect();
+        let value = if let Some(score) = root.solved {
+            f32::from(score)
+        } else {
+            root.sum / root.visits.max(1) as f32
+        };
+        let mut path = Vec::new();
+        let player = board.to_move();
+        let mut at = Some(0);
+        while board.to_move() == player {
+            at = at.and_then(|i| {
+                self.tree.nodes[i].children().max_by(|&a, &b| {
+                    let a = &self.tree.nodes[a];
+                    let b = &self.tree.nodes[b];
+                    (a.proof().unwrap_or(0), a.visits)
+                        .cmp(&(b.proof().unwrap_or(0), b.visits))
+                        .then_with(|| a.prior.total_cmp(&b.prior))
+                })
+            });
+            let Some(action) = at
+                .map(|i| self.tree.nodes[i].action)
+                .or_else(|| board.legal_actions().next())
+            else {
+                break;
+            };
+            path.push(action);
+            board = board.advance(action);
+        }
+        PolicyResult {
+            path,
+            root: Visits { actions, value },
+            solved: root.solved.unwrap_or(0),
+            proven_draw: root.solved == Some(0),
+        }
     }
 }
 
@@ -182,70 +354,14 @@ impl<A: Copy, F> Search<A, F> {
 /// return a value in [-1,1] from the player to move. Expansion of the root
 /// precedes the requested number of simulations.
 pub fn policy_search<P: TreePosition>(
-    mut board: P,
+    board: P,
     budget: Duration,
     visits: u32,
     cfg: Puct,
     eval: impl FnMut(&P, &mut [(P::Action, f32)]) -> f32,
 ) -> Option<PolicyResult<P::Action>> {
     let started = Instant::now();
-    let first = board.legal_actions().next()?;
-    let mut search = Search {
-        nodes: Vec::with_capacity((visits.min(1024) as usize + 1) * 32),
-        work: Vec::new(),
-        eval,
-        cfg,
-        full: false,
-    };
-    search.nodes.push(Node::new(first, 1.0));
-    if !budget.is_zero() {
-        search.visit(0, &board);
-        for _ in 0..visits.min(u32::MAX - 1) {
-            if search.nodes[0].solved.is_some() || search.full || started.elapsed() >= budget {
-                break;
-            }
-            search.visit(0, &board);
-        }
-    }
-    let root = search.nodes[0];
-    let actions = root
-        .children()
-        .map(|i| {
-            let child = &search.nodes[i];
-            (child.action, child.visits)
-        })
-        .collect();
-    let value = if let Some(score) = root.solved {
-        f32::from(score)
-    } else {
-        root.sum / root.visits.max(1) as f32
-    };
-    let mut path = Vec::new();
-    let player = board.to_move();
-    let mut at = Some(0);
-    while board.to_move() == player {
-        at = at.and_then(|i| {
-            search.nodes[i].children().max_by(|&a, &b| {
-                let a = &search.nodes[a];
-                let b = &search.nodes[b];
-                (a.proof().unwrap_or(0), a.visits)
-                    .cmp(&(b.proof().unwrap_or(0), b.visits))
-                    .then_with(|| a.prior.total_cmp(&b.prior))
-            })
-        });
-        let Some(action) = at
-            .map(|i| search.nodes[i].action)
-            .or_else(|| board.legal_actions().next())
-        else {
-            break;
-        };
-        path.push(action);
-        board = board.advance(action);
-    }
-    Some(PolicyResult {
-        path,
-        root: Visits { actions, value },
-        solved: root.solved.unwrap_or(0),
-        proven_draw: root.solved == Some(0),
-    })
+    let mut search = PolicySearch::new(board, visits, cfg)?;
+    search.run(started, budget, eval);
+    Some(search.result())
 }
