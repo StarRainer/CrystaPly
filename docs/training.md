@@ -73,10 +73,16 @@ training and choose them independently of model selection.
 
 ## Search evidence and training targets
 
-New generators write `CPAZ02` (Amazons) and `CPAX02` (Ataxx). The current
-trainer accepts v1 and v2 files together for the same game. Keep their game
-IDs disjoint and in the signed 64-bit nonnegative range. Update the reader
-before generating new files. A v1 reader cannot open a v2 shard.
+Training requires `CPAZ02` (Amazons) or `CPAX02` (Ataxx). Regenerate v1
+shards with the current tools. Keep game IDs disjoint and in the signed
+64-bit nonnegative range. Model export formats are unchanged.
+
+To keep provenance, use `python -m training.generate amazons datasets/run
+--generator target/release/examples/distill --games 40 --visits 32`.
+For Ataxx select `ataxx` and `ataxx_selfplay`. Add `--model PATH` for neural
+search. This creates a fresh directory with `selfplay.bin` and `manifest.json`.
+The manifest records the seed range (game IDs), scheduling options, working
+checkout revision and digests of the generator, model and shard.
 
 To inspect the original search, use `samples()` on the binary file.
 The last item of each row is a [Target](../training/targets.py).
@@ -88,8 +94,6 @@ from training import records  # use training.ataxx for Ataxx
 
 searched = corrected = 0
 for *_, target in records.samples("datasets/demo.bin"):
-    if target.visits is None:
-        continue
     searched += 1
     if target.visits != target.policy_counts:
         corrected += 1
@@ -112,9 +116,6 @@ the policy from raw counts. The default trainer normalizes `policy_counts`
 and learns the final outcome. It keeps the existing `records()` interface
 and compact NumPy caches. Keep the binary shards for later analysis.
 
-In v1, `visits`, `budget`, `proof` and `best_action` are unavailable and
-read as `None`. V1 Amazons retains the root estimate and v1 Ataxx retains
-the played action. Neither reader guesses missing evidence from a label.
 Consume the entire iterator to verify game endings. For v2 Amazons the
 reader checks each move and shot from the first recorded position,
 including the change of perspective after the shot. Both readers check

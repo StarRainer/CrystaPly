@@ -17,28 +17,21 @@ class Proof(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class Target:
-    """A decision and its terminal label. Missing v1 evidence stays None.
-
-    policy_counts are the weights before normalization. Only visits represent
-    the original search, since v1 could overwrite counts with a proof.
-    """
+    """The root search and the associated self-play decision before normalization."""
 
     actions: tuple[int, ...]
     policy_counts: tuple[int, ...]
     outcome: float
-    played_action: int | None
-    root_value: float | None
-    visits: tuple[int, ...] | None = None
-    budget: int | None = None
-    proof: Proof | None = None
-    best_action: int | None = None
+    played_action: int
+    root_value: float
+    visits: tuple[int, ...]
+    budget: int
+    proof: Proof
+    best_action: int
 
     def check_after(self, previous, *, same_player):
         """Compare adjacent proofs only. An unresolved decision breaks the chain."""
-        if previous.proof in (None, Proof.UNKNOWN) or self.proof in (
-            None,
-            Proof.UNKNOWN,
-        ):
+        if Proof.UNKNOWN in (previous.proof, self.proof):
             return
         # A proven win or draw follows the proven choice. In a proven loss
         # every legal choice loses, even if the sampler picked another move.
@@ -48,8 +41,6 @@ class Target:
 
     def check_terminal(self, *, require_win_proof):
         """Only the decision that ended play can be checked against the result."""
-        if self.proof is None:
-            return
         if self.proof == Proof.UNKNOWN:
             # PUCT proves a win as soon as it visits a winning terminal child.
             # A terminal loss or draw can leave other choices unresolved.
