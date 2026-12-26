@@ -70,10 +70,39 @@ fn same_stones_and_turn_with_different_bans_discard_the_tree() {
             0.
         });
     session.search(play(&a[..2]), &[], MAX, New(8)).unwrap();
-    let cold = session.search(second, &a[2..], MAX, New(4)).unwrap();
+    let cold = session
+        .search(second.clone(), &a[2..], MAX, New(4))
+        .unwrap();
+    assert_eq!(cold.reuse, Reuse::Mismatch);
+    session.search_decision(play(&a[..3]), None, 8).unwrap();
+    let cold = session.search_decision(second, Some(a[3]), 4).unwrap();
     assert_eq!(cold.reuse, Reuse::Mismatch);
     assert_eq!(cold.inherited, 0);
     assert_eq!(cold.evaluations, 5);
+}
+
+#[test]
+fn self_play_follows_the_sampled_move_even_when_it_is_not_best() {
+    let cfg = Puct::default();
+    let mut session = PolicySession::new(cfg, neutral);
+    let start = session.search_decision(Board::default(), None, 64).unwrap();
+    let &(action, count) = start
+        .result
+        .root
+        .actions
+        .iter()
+        .find(|&&(a, n)| a != start.result.path[0] && n > 1)
+        .unwrap();
+    let board = play(&[action]);
+    let hit = session
+        .search_decision(board.clone(), Some(action), 16)
+        .unwrap();
+    assert_eq!((hit.reuse, hit.inherited), (Reuse::Hit, count));
+    assert_eq!(hit.simulations + count - 1, 16);
+    let cold = policy_search(board, MAX, 16, cfg, neutral).unwrap();
+    assert_eq!(hit.result.root.actions, cold.root.actions);
+    assert_eq!(hit.result.root.value, cold.root.value);
+    assert_eq!(hit.result.path, cold.path);
 }
 
 #[test]

@@ -19,6 +19,7 @@ struct Decision<P: TreePosition> {
 }
 
 impl<P: TreePosition> Task<P> for Decision<P> {
+    type Played = ();
     fn next(&mut self) -> Option<(P, u32)> {
         Some((self.board.take()?, self.visits))
     }

@@ -12,8 +12,10 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// A replay job yields one root. A self-play game yields the next root only
 /// after its preceding search has finished and the sampled move was played.
 pub trait Task<P: TreePosition> {
+    /// Self-play returns the sampled action. Independent replay jobs return ().
+    type Played;
     fn next(&mut self) -> Option<(P, u32)>;
-    fn accept(&mut self, target: SearchTarget<P::Action>, elapsed: Duration);
+    fn accept(&mut self, target: SearchTarget<P::Action>, elapsed: Duration) -> Self::Played;
 }
 
 pub struct Request<'a, P: TreePosition> {
@@ -315,6 +317,7 @@ mod tests {
 
     struct Job(u32, usize);
     impl Task<Position> for Job {
+        type Played = ();
         fn next(&mut self) -> Option<(Position, u32)> {
             if self.1 > 0 {
                 Some((Position(0), self.0))

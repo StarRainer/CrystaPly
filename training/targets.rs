@@ -3,6 +3,20 @@
 use crystaply_engine::{Outcome, PolicyResult, Puct, TreePosition, Visits, policy_search};
 use std::time::Duration;
 
+/// Validate a synchronous teacher before softmax or backup can mask a bad value.
+pub fn checked<P: TreePosition>(
+    mut eval: impl FnMut(&P, &mut [(P::Action, f32)]) -> f32,
+) -> impl FnMut(&P, &mut [(P::Action, f32)]) -> f32 {
+    move |position, actions| {
+        let value = eval(position, actions);
+        assert!(
+            (-1.0..=1.0).contains(&value) && actions.iter().all(|(_, score)| score.is_finite()),
+            "invalid teacher prediction"
+        );
+        value
+    }
+}
+
 pub struct SearchTarget<A> {
     pub root: Visits<A>,
     pub best_action: A,
@@ -17,26 +31,10 @@ impl<A: Copy> SearchTarget<A> {
     pub fn search<P: TreePosition<Action = A>>(
         board: P,
         budget: u32,
-        mut eval: impl FnMut(&P, &mut [(A, f32)]) -> f32,
+        eval: impl FnMut(&P, &mut [(A, f32)]) -> f32,
     ) -> Self {
-        let result = policy_search(
-            board,
-            Duration::MAX,
-            budget,
-            Puct::default(),
-            |position, actions| {
-                let value = eval(position, actions);
-                // The synchronous teacher must reject the same invalid outputs as
-                // the asynchronous scheduler before softmax or backup can hide them.
-                assert!(
-                    (-1.0..=1.0).contains(&value)
-                        && actions.iter().all(|(_, score)| score.is_finite()),
-                    "invalid teacher prediction"
-                );
-                value
-            },
-        )
-        .expect("expected a nonterminal replay position");
+        let result = policy_search(board, Duration::MAX, budget, Puct::default(), checked(eval))
+            .expect("expected a nonterminal replay position");
         Self::from_policy(result, budget)
     }
 
