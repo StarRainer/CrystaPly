@@ -40,6 +40,27 @@ fn scripted(root: Board, path: &[Action]) -> impl Fn(&Board, &mut [(Action, f32)
 }
 
 #[test]
+fn consecutive_self_play_decisions_keep_the_correct_perspective() {
+    let root = Board::default();
+    let path = turn(2, 0);
+    let cfg = Puct::default();
+    let mut session = PolicySession::new(cfg, scripted(root, &path));
+    session.search_decision(root, None, 8).unwrap();
+    let mut board = root;
+    for action in path {
+        board = board.after(action).unwrap();
+        let resumed = session.search_decision(board, Some(action), 12).unwrap();
+        assert_eq!(resumed.reuse, Reuse::Hit);
+        assert!(resumed.inherited > 1);
+        assert_eq!(resumed.simulations + resumed.inherited - 1, 12);
+        let cold = policy_search(board, Duration::MAX, 12, cfg, scripted(root, &path)).unwrap();
+        assert_eq!(resumed.result.root.value, cold.root.value);
+        assert_eq!(resumed.result.root.actions, cold.root.actions);
+        assert_eq!(resumed.result.path, cold.path);
+    }
+}
+
+#[test]
 fn both_shots_are_part_of_the_path_and_the_root_keeps_its_sign() {
     let root = Board::default();
     let path = [turn(2, 0), turn(58, 56)].concat();
