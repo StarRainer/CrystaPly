@@ -78,6 +78,44 @@ class Generation(unittest.TestCase):
                 generate.manifest(args.directory / "selfplay.bin", game), reused
             )
 
+    def test_cached_evaluations_preserve_targets_with_and_without_tree_reuse(self):
+        for game in ("ataxx", "amazons"):
+            args = self.options(game)
+            args.visits = 12
+            cold = generate.generate(args)
+            for reuse in (False, True):
+                args.reuse_tree = reuse
+                args.eval_cache = 128
+                args.directory = self.root / f"{game}-cache-{reuse}"
+                cached = generate.generate(args)
+                self.assertEqual(cached["dataset_id"], cold["dataset_id"])
+                self.assertEqual(cached["stats"], cold["stats"])
+                report = cached["report"]
+                self.assertEqual(report["eval_cache"], args.eval_cache)
+                if not reuse:
+                    self.assertGreater(report["cache_hits"], 0)
+                    self.assertEqual(
+                        report["evaluations"] + report["cache_hits"],
+                        cold["report"]["evaluations"],
+                    )
+                with self.assertRaisesRegex(ValueError, "accounting"):
+                    generate.inspect_games(
+                        args.directory / "selfplay.bin", cached | {"eval_cache": 0}
+                    )
+
+    def test_cache_bounds_and_backend_are_checked_before_generation(self):
+        for size in (-1, 1025):
+            args = self.options()
+            args.eval_cache = size
+            with self.assertRaisesRegex(ValueError, "evaluation slots"):
+                generate.generate(args)
+            self.assertFalse(args.directory.exists())
+        args = self.options(backend="batch-cpu")
+        args.eval_cache = 8
+        with self.assertRaisesRegex(ValueError, "native CPU PUCT"):
+            generate.generate(args)
+        self.assertFalse(args.directory.exists())
+
     def test_reuse_rejects_uct_batching_and_unverified_generator_reports(self):
         for backend in ("cpu", "batch-cpu", "torch-cpu", "cuda-graph"):
             args = self.options("amazons", backend)

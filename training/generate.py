@@ -30,6 +30,14 @@ def add_options(parser):
         help="inherit the sampled subtree in native CPU PUCT self-play",
     )
 
+    parser.add_argument(
+        "--eval-cache",
+        type=int,
+        default=0,
+        metavar="ENTRIES",
+        help="per-game native PUCT evaluation slots (0 disables, maximum 1024)",
+    )
+
 
 def digest(path):
     with Path(path).open("rb") as stream:
@@ -90,7 +98,14 @@ def game_windows(args):
 
 
 def check_native(
-    report, reuse, decisions, simulations, opportunities, overshoots, available
+    report,
+    reuse,
+    capacity,
+    decisions,
+    simulations,
+    opportunities,
+    overshoots,
+    available,
 ):
     """Bound inherited work using consecutive sampled edges in the actual shard."""
     fields = (
@@ -100,14 +115,20 @@ def check_native(
         "inherited",
         "simulations",
         "evaluations",
+        "eval_cache",
+        "cache_hits",
     )
     if not isinstance(report, dict) or any(
         type(report.get(key)) is not int or report[key] < 0 for key in fields
     ):
         raise ValueError("Missing native search accounting")
     fresh = decisions - report["hits"]
+    requests = report["evaluations"] + report["cache_hits"]
     if (
         report.get("reuse_tree") is not reuse
+        or report["eval_cache"] != capacity
+        or (not capacity and report["cache_hits"])
+        or (decisions > 0 and report["evaluations"] == 0)
         or report["decisions"] != decisions
         or report["hits"] > opportunities
         or report["over_budget"] > overshoots
@@ -115,7 +136,7 @@ def check_native(
         or (not report["hits"] and report["inherited"])
         or (not reuse and (report["hits"] or report["over_budget"]))
         or report["simulations"] + report["inherited"] != simulations
-        or not fresh <= report["evaluations"] <= fresh + report["simulations"]
+        or not fresh <= requests <= fresh + report["simulations"]
     ):
         raise ValueError("Inconsistent native search accounting")
 
@@ -169,10 +190,12 @@ def inspect_games(path, info):
         raise ValueError("Missing final game")
     if info["search"] == "puct" and early:
         raise ValueError("Unproven self-play decision stopped before its budget")
-    if reuse or (info.get("backend") == "cpu" and info.get("report")):
+    capacity = info.get("eval_cache", 0)
+    if reuse or capacity or (info.get("backend") == "cpu" and info.get("report")):
         check_native(
             info.get("report"),
             reuse,
+            capacity,
             searched,
             simulations,
             opportunities,
@@ -202,8 +225,10 @@ def run_generator(args, cmd, info):
         return {"scheduler": json.loads(result.stderr)}
     if info["reuse_tree"]:
         cmd.append("--reuse-tree")
+    if info["eval_cache"]:
+        cmd.extend(["--eval-cache", str(info["eval_cache"])])
     result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE)
-    if not result.stdout and not info["reuse_tree"]:
+    if not result.stdout and not (info["reuse_tree"] or info["eval_cache"]):
         # UCT and older native generators have no search report.
         return {}
     return json.loads(result.stdout)
@@ -233,11 +258,16 @@ def generate(args):
         visits=args.visits,
         workers=args.workers,
         reuse_tree=args.reuse_tree,
+        eval_cache=args.eval_cache,
         deepen=args.deepen,
         sharpen=args.sharpen,
     )
-    if args.reuse_tree and (args.backend != "cpu" or info["search"] != "puct"):
-        raise ValueError("Tree reuse requires native CPU PUCT self-play")
+    if not 0 <= args.eval_cache <= 1024:
+        raise ValueError("Expected 0 to 1024 evaluation slots per game")
+    if (args.reuse_tree or args.eval_cache) and (
+        args.backend != "cpu" or info["search"] != "puct"
+    ):
+        raise ValueError("Reuse requires native CPU PUCT self-play")
     if args.backend != "cpu":
         limits(args, 1)
         if not model or args.workers != 1:

@@ -98,7 +98,7 @@ impl Episode<Board> for Match {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = selfplay::Options::parse(
-        "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
+        "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
     )?;
     let evaluator = match &options.model {
         Some(bytes) => Evaluator::load(bytes)?,
@@ -133,6 +133,7 @@ mod tests {
             Match::new(0, 2, schedule),
             |b, a| evaluator.evaluate(b, a),
             false,
+            0,
             &mut selfplay::SearchStats::default(),
         );
         let mut tail = &data[11..];

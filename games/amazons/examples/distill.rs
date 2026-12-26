@@ -144,7 +144,7 @@ fn uct_game(id: u64, visits: u32, sampling: Sampling) -> Vec<u8> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = selfplay::Options::parse(
-        "distill FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
+        "distill FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
     )?;
     let magic = b"CPAZ02\0\0";
     if let Some(bytes) = &options.model {
@@ -159,8 +159,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return options.generate_puct(magic, |b, a| model.evaluate(b, a), Match::new);
     }
-    if options.reuse_tree {
-        return Err("Amazons tree reuse requires a PUCT model".into());
+    if options.reuse_tree || options.eval_cache != 0 {
+        return Err("Amazons reuse requires a PUCT model".into());
     }
     selfplay::generate(
         options.path,
