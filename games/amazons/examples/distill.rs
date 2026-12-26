@@ -108,6 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 root,
                 best_action,
                 proof: None,
+                capacity_limited: false,
                 budget,
             }
         })

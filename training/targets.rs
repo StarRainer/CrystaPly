@@ -9,6 +9,7 @@ pub struct SearchTarget<A> {
     pub proof: Option<Outcome>,
     /// Requested simulations. A proof can stop search before this limit.
     pub budget: u32,
+    pub capacity_limited: bool,
 }
 
 impl<A: Copy> SearchTarget<A> {
@@ -33,6 +34,7 @@ impl<A: Copy> SearchTarget<A> {
         };
         Self {
             root: result.root,
+            capacity_limited: result.capacity_limited,
             best_action: result.path[0],
             proof,
             budget,
@@ -42,6 +44,7 @@ impl<A: Copy> SearchTarget<A> {
     /// Write the action count and the shared search header (training.targets.SEARCH).
     /// Each game appends its own action encoding and the untouched visits.
     pub fn write_header(&self, bytes: &mut Vec<u8>, action_id: impl Fn(A) -> u16) {
+        debug_assert!(!self.capacity_limited || self.proof.is_none());
         let count = u16::try_from(self.root.actions.len()).expect("too many legal actions");
         bytes.extend_from_slice(&count.to_le_bytes());
         bytes.extend_from_slice(&self.root.value.to_le_bytes());
@@ -72,6 +75,7 @@ mod tests {
                 path: vec![20, 30],
                 solved,
                 proven_draw,
+                capacity_limited: false,
             };
             let target = SearchTarget::from_policy(result, 12);
             assert_eq!(target.proof, proof);

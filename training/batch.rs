@@ -3,7 +3,7 @@
 pub mod wire;
 
 use super::targets::SearchTarget;
-use crystaply_engine::{Evaluation, PolicySearch, Puct, TreePosition};
+use crystaply_engine::{Evaluation, PolicySearch, Puct, SearchState, TreePosition};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -59,7 +59,7 @@ where
 pub struct Scheduler {
     pub width: usize,
     pub roots: usize,
-    memory: usize,
+    pub memory: usize,
     max_actions: usize,
     wait: Duration,
     generation: u64,
@@ -71,7 +71,8 @@ pub struct Stats {
     sizes: std::collections::BTreeMap<usize, u64>,
     evaluations: u64,
     peak_reserved: usize,
-    full: usize,
+    pub full: usize,
+    pub limited: Vec<(u64, u16, u8)>,
     selection: Duration,
     evaluation: Duration,
     backup: Duration,
@@ -87,8 +88,14 @@ impl Stats {
             .map(|(k, v)| format!(r#""{k}":{v}"#))
             .collect::<Vec<_>>()
             .join(",");
+        let limited = self
+            .limited
+            .iter()
+            .map(|(id, i, p)| format!("[{id},{i},{p}]"))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            r#"{{"batch_sizes":{{{sizes}}},"evaluations":{},"peak_reserved":{},"full":{},"selection_ns":{},"evaluation_ns":{},"backup_ns":{},"queue_ns":{}}}"#,
+            r#"{{"limited":[{limited}],"batch_sizes":{{{sizes}}},"evaluations":{},"peak_reserved":{},"full":{},"selection_ns":{},"evaluation_ns":{},"backup_ns":{},"queue_ns":{}}}"#,
             self.evaluations,
             self.peak_reserved,
             self.full,
@@ -143,7 +150,7 @@ impl Scheduler {
 
     /// Charge node capacity, growth peaks and scratch storage. Both supported
     /// games have at most 401 decisions and at most 402 history snapshots.
-    fn reservation<P: TreePosition>(&self, visits: u32) -> usize {
+    pub fn reservation<P: TreePosition>(&self, visits: u32) -> usize {
         PolicySearch::<P>::allocation_bound(visits, self.max_actions)
             + 2 * std::mem::size_of::<P>()
             + 128 * 1024
@@ -153,11 +160,15 @@ impl Scheduler {
         &mut self,
         tasks: &mut [impl Task<P>],
         backend: &mut impl Evaluator<P>,
+        retained: usize,
     ) -> Result<()> {
+        if retained > self.memory {
+            return Err("task window exceeds memory allowance".into());
+        }
         let mut ready: VecDeque<_> = (0..tasks.len()).collect();
         let mut active: VecDeque<Active<P>> = VecDeque::new();
         let mut pending = None;
-        let mut used = 0;
+        let mut used = retained;
         loop {
             while active.len() < self.roots {
                 if pending.is_none() {
@@ -171,7 +182,7 @@ impl Scheduler {
                 }
                 let (index, board, visits) = pending.take().unwrap();
                 let reserved = self.reservation::<P>(visits);
-                if reserved > self.memory {
+                if reserved > self.memory - retained {
                     return Err("tree budget cannot fit one complete search".into());
                 }
                 if reserved > self.memory - used {
@@ -198,9 +209,19 @@ impl Scheduler {
             let mut batch = Vec::with_capacity(self.width);
             let mut queued = None;
             let candidates = active.len();
-            for _ in 0..candidates {
+            'collect: for _ in 0..candidates {
                 let mut item = active.pop_front().unwrap();
-                if item.search.request().is_none() {
+                let state = loop {
+                    if queued.is_some_and(|first: Instant| first.elapsed() >= self.wait) {
+                        active.push_front(item);
+                        break 'collect;
+                    }
+                    let current = item.search.step();
+                    if current != SearchState::Running {
+                        break current;
+                    }
+                };
+                if state == SearchState::Complete {
                     used -= item.reserved;
                     self.stats.full += usize::from(item.search.full());
                     let result = item.search.into_result().ok_or("unfinished search")?;
@@ -321,20 +342,20 @@ mod tests {
         for count in [1, 3, 4, 5] {
             let mut jobs: Vec<_> = (0..count).map(|_| Job(1, 2)).collect();
             let mut p = pool();
-            p.run(&mut jobs, &mut Local(evaluate)).unwrap();
+            p.run(&mut jobs, &mut Local(evaluate), 0).unwrap();
             assert_eq!(p.stats.evaluations, 4 * count);
             assert!(jobs.iter().all(|j| j.1 == 0));
             assert!(p.stats.sizes.keys().all(|k| *k <= 4));
         }
         let mut p = pool();
         p.memory = p.reservation::<Position>(1);
-        p.run(&mut [Job(1, 1), Job(1, 1)], &mut Local(evaluate))
+        p.run(&mut [Job(1, 1), Job(1, 1)], &mut Local(evaluate), 0)
             .unwrap();
         assert_eq!(p.stats.sizes[&1], 4);
         p.memory -= 1;
-        assert!(p.run(&mut [Job(1, 1)], &mut Local(evaluate)).is_err());
+        assert!(p.run(&mut [Job(1, 1)], &mut Local(evaluate), 0).is_err());
         let mut empty: [Job; 0] = [];
-        p.run(&mut empty, &mut Local(evaluate)).unwrap();
+        p.run(&mut empty, &mut Local(evaluate), 0).unwrap();
     }
 
     struct Fault(u8);
@@ -359,7 +380,7 @@ mod tests {
         for failure in 0..7 {
             let mut jobs = [Job(1, 1), Job(1, 1)];
             let mut p = pool();
-            assert!(p.run(&mut jobs, &mut Fault(failure)).is_err());
+            assert!(p.run(&mut jobs, &mut Fault(failure), 0).is_err());
             assert_eq!(p.stats.evaluations, 0);
             assert!(jobs.iter().all(|j| j.1 == 1));
         }

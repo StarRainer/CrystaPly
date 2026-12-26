@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -163,6 +164,26 @@ class ReanalysisTests(unittest.TestCase):
         changed = rows.copy()
         changed[17, 111, 0] = changed.pop((17, 111, 1))
         self.assertNotEqual(identify(rows, 1), identify(changed, 1))
+
+    def test_native_merge_restores_order_and_rejects_trailing_results(self):
+        expected = {(i, 110, 0): None for i in (9, 2, 7)}
+        workers = [io.BytesIO(reply(9) + reply(7)), io.BytesIO(reply(2))]
+        output = reanalysis.merge_frames(workers, expected)
+        self.assertEqual(list(ann.decode(output, "amazons")), list(expected))
+        for bad in (reply(7) + reply(9), reply(9), reply(9) + reply(7) + b"x"):
+            with self.assertRaises(ValueError):
+                reanalysis.merge_frames(
+                    [io.BytesIO(bad), io.BytesIO(reply(2))], expected
+                )
+
+    def test_short_unproven_search_requires_an_explicit_stop(self):
+        partial = ann.decode(reply(), "amazons")
+        with self.assertRaisesRegex(ValueError, "Unexplained"):
+            reanalysis.check_stops(partial, [{}])
+        report = dict(full=1, limited=[[17, 110, 0]])
+        self.assertEqual(reanalysis.check_stops(partial, [report]), 1)
+        with self.assertRaisesRegex(ValueError, "Invalid memory stop"):
+            reanalysis.check_stops(partial, [report, report])
 
     def test_invalid_worker_replies(self):
         for raw in (

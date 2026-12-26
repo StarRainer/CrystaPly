@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from .annotations import decisions, decode, match_replay, save, validate
+from .annotations import GAME, SIZE, decisions, decode, match_replay, save, validate
 from .batching import REMOTE, add_options, limits, remote
 from .generate import MAGIC, digest, manifest, revision
 from .targets import Proof
@@ -143,6 +143,53 @@ def compare(expected, results, factor, verify):
     )
 
 
+def merge_frames(streams, expected):
+    """Read at most one game ahead, undoing round-robin worker assignment."""
+    payload = bytearray()
+    for i, gid in enumerate(dict.fromkeys(k[0] for k in expected)):
+        stream = streams[i % len(streams)]
+        header = stream.read(SIZE.size)
+        if len(header) != SIZE.size:
+            raise ValueError("Missing search game")
+        (size,) = SIZE.unpack(header)
+        if not GAME.size < size <= 2 * 1024**2:
+            raise ValueError("Invalid reanalysis game size")
+        data = stream.read(size)
+        if len(data) != size or GAME.unpack_from(data)[0] != gid:
+            raise ValueError("Incomplete or out-of-order search game")
+        payload.extend(header)
+        payload.extend(data)
+    if any(stream.read(1) for stream in streams):
+        raise ValueError("Trailing worker results")
+    return payload
+
+
+def check_stops(results, reports):
+    """A proof or an explicitly recorded capacity stop can save simulations."""
+    limited = set()
+    for report in reports:
+        stats = report.get("scheduler", report)
+        keys = stats.get("limited", [])
+        if len(keys) != stats.get("full", 0):
+            raise ValueError("Incomplete memory stop report")
+        for key in map(tuple, keys):
+            if (
+                key in limited
+                or key not in results
+                or results[key].proof != Proof.UNKNOWN
+            ):
+                raise ValueError("Invalid memory stop")
+            limited.add(key)
+    for key, row in results.items():
+        if (
+            row.proof == Proof.UNKNOWN
+            and sum(row.visits) != row.budget
+            and key not in limited
+        ):
+            raise ValueError(f"Unexplained early stop at {key}")
+    return len(limited)
+
+
 def workload_digest(expected, factor):
     """Identify the same work across different scheduling and output orders."""
     digest = hashlib.sha256()
@@ -209,30 +256,41 @@ def run(args):
     elif backend != "cpu" and backend not in REMOTE:
         raise ValueError("Unknown evaluation backend")
 
-    def compute(batch):
-        if backend in REMOTE:
-            return remote(args, model_id, command, batch)
-        result = subprocess.run(command, input=batch, capture_output=True)
+    def compute(batch, stream):
+        result = subprocess.run(
+            command, input=batch, stdout=stream, stderr=subprocess.PIPE
+        )
         if result.returncode:
             raise ValueError(
                 f"Worker exited {result.returncode}: {result.stderr[-512:]!r}"
             )
-        report = json.loads(result.stderr) if backend == "batch-cpu" else {}
-        return result.stdout, report
+        stream.seek(0)
+        return json.loads(result.stderr) if result.stderr else {}
 
-    with tempfile.TemporaryDirectory() as folder:
-        if backend not in REMOTE:
+    if backend in REMOTE:
+        payload, report = remote(args, model_id, command, batches[0])
+        reports = [report]
+    else:
+        from contextlib import ExitStack
+
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as files:
             snapshot = Path(folder) / "teacher.bin"
             snapshot.write_bytes(args.model.read_bytes())
             if digest(snapshot) != model_id:
                 raise ValueError("Model changed before launching search workers")
             command[1] = snapshot
-        with ThreadPoolExecutor(max_workers=len(batches)) as pool:
-            parts, reports = zip(*pool.map(compute, batches), strict=True)
-            payload = b"".join(parts)
+            streams = [
+                files.enter_context(tempfile.TemporaryFile(dir=folder)) for _ in batches
+            ]
+            with ThreadPoolExecutor(max_workers=len(batches)) as pool:
+                reports = list(pool.map(compute, batches, streams))
+            payload = merge_frames(streams, expected)
     mark("search")
     results = decode(payload, args.game)
+    if list(expected) != list(results):
+        raise ValueError("Out-of-order search decisions")
     stats = compare(expected, results, args.factor, args.verify)
+    stats["capacity_limited"] = check_stops(results, reports)
     mark("compare")
 
     def verify_inputs():

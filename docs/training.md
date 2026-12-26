@@ -186,7 +186,10 @@ Windows executable paths need the `.exe` suffix.
   the first leaf. Partial groups run immediately when there is no more work.
   `--tree-mib` is divided across workers. The scheduler reserves space for
   growth before starting a root and fails if even one tree cannot fit.
-  Input windows, output records and neural weights use additional memory.
+  The allowance includes retained position histories and estimated window
+  results. File buffers, Python data and model weights use additional memory.
+  Reports identify memory-limited decisions separately from proof stops.
+  Multiple workers write separate streams merged in input order.
   Worker reports include leaf counts, batch sizes and selection, evaluation
   and backup times. Queuing overlaps selection. Per-root elapsed times
   include waits and can overlap, so use command wall time for throughput.
@@ -195,7 +198,9 @@ Windows executable paths need the `.exe` suffix.
   evaluator. Set `--workers 1`. All three read the exported model and
   project legal logits in FP32. CUDA disables TF32. The graph variant
   preallocates persistent buffers for the requested batch and smaller tails.
-  Use `--fixed-shape` for one layout and `--profile` to collect GPU timings.
+  Use `--fixed-shape` to disable time-based collection and use one layout,
+  and `--profile` to collect GPU timings. Compare the layout digest as well
+  as the workload digest when repeating a measurement.
   `--gpu-mib` caps the PyTorch allocator, excluding driver and other usage.
   `--timeout` limits seconds without progress, including interpreter startup.
   Failure cancels the whole run. Retry in a new process with the original input.

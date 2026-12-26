@@ -27,6 +27,8 @@ pub struct PolicyResult<A> {
     pub solved: i8,
     /// Distinguishes a proved draw from an unresolved zero.
     pub proven_draw: bool,
+    /// The node storage limit caused a static evaluation and stopped search.
+    pub capacity_limited: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +150,14 @@ pub struct Evaluation<'a, P: TreePosition> {
     pub actions: &'a [(P::Action, f32)],
 }
 
+/// Observable states of an independent search. Drop the search on failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchState {
+    Running,
+    Waiting,
+    Complete,
+}
+
 /// A fixed-visit PUCT search with at most one outstanding evaluation.
 /// Root expansion is separate from the requested simulation count.
 pub struct PolicySearch<P: TreePosition> {
@@ -257,14 +267,30 @@ impl<P: TreePosition> PolicySearch<P> {
         self.leaf = None;
     }
 
+    /// Advance at most one simulation. A scheduler can yield after each
+    /// local proof to honor the first outstanding leaf's collection deadline.
+    pub fn step(&mut self) -> SearchState {
+        if self.path.is_empty() && !self.done() {
+            self.descend();
+        }
+        if !self.path.is_empty() {
+            SearchState::Waiting
+        } else if self.done() {
+            SearchState::Complete
+        } else {
+            SearchState::Running
+        }
+    }
+
     /// Drive local proofs until evaluation is needed or the root is complete.
     /// Polling again before a reply returns the same request.
     pub fn request(&mut self) -> Option<Evaluation<'_, P>> {
-        while self.path.is_empty() {
-            if self.done() {
-                return None;
+        loop {
+            match self.step() {
+                SearchState::Waiting => break,
+                SearchState::Complete => return None,
+                SearchState::Running => continue,
             }
-            self.descend();
         }
         Some(Evaluation {
             sequence: self.tree.nodes[0].visits,
@@ -360,6 +386,7 @@ impl<P: TreePosition> PolicySearch<P> {
             root: Visits { actions, value },
             solved: root.solved.unwrap_or(0),
             proven_draw: root.solved == Some(0),
+            capacity_limited: self.tree.full,
         }
     }
 }

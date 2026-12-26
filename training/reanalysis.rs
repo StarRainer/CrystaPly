@@ -30,6 +30,8 @@ impl<P: TreePosition> Task<P> for Decision<P> {
 struct Window<P: TreePosition> {
     games: Vec<(u64, usize)>,
     jobs: Vec<Decision<P>>,
+    retained: usize,
+    largest: usize,
 }
 
 type Initial<P> = fn(&mut std::str::SplitWhitespace<'_>) -> Result<(P, u16)>;
@@ -39,6 +41,8 @@ impl<P: TreePosition> Window<P> {
         Self {
             games: Vec::new(),
             jobs: Vec::new(),
+            retained: 0,
+            largest: 0,
         }
     }
 
@@ -47,7 +51,9 @@ impl<P: TreePosition> Window<P> {
         line: &str,
         initial: Initial<P>,
         index: fn(P::Action) -> usize,
+        pool: Option<&Scheduler>,
     ) -> Result<()> {
+        self.retained += line.len();
         let mut fields = line.split_whitespace();
         let id: u64 = fields.next().ok_or("missing game ID")?.parse()?;
         let (mut board, mut decision) = initial(&mut fields)?;
@@ -61,6 +67,19 @@ impl<P: TreePosition> Window<P> {
                 .find(|&a| index(a) == usize::from(played))
                 .ok_or("illegal replay action")?;
             if visits > 0 {
+                if let Some(pool) = pool {
+                    // Before cloning the board, account for its history, the
+                    // retained visit vector and the growing encoded frame.
+                    let actions = board.legal_actions().count();
+                    self.retained += 3 * std::mem::size_of::<Decision<P>>()
+                        + 256
+                        + 16 * (usize::from(decision) + 1)
+                        + actions * (std::mem::size_of::<(P::Action, u32)>() + 18);
+                    self.largest = self.largest.max(pool.reservation::<P>(visits));
+                    if self.retained + self.largest > pool.memory {
+                        return Err("replay window and search exceed memory allowance".into());
+                    }
+                }
                 self.jobs.push(Decision {
                     board: Some(board.clone()),
                     visits,
@@ -85,7 +104,7 @@ impl<P: TreePosition> Window<P> {
         Ok(())
     }
 
-    fn encode(&self, index: fn(P::Action) -> usize) -> Result<Vec<u8>> {
+    fn encode(&self, index: fn(P::Action) -> usize, stats: &mut batch::Stats) -> Result<Vec<u8>> {
         let mut data = Vec::new();
         let mut start = 0;
         for &(id, end) in &self.games {
@@ -94,6 +113,9 @@ impl<P: TreePosition> Window<P> {
             data.extend_from_slice(&id.to_le_bytes());
             for decision in &self.jobs[start..end] {
                 let (search, elapsed) = decision.result.as_ref().ok_or("missing search result")?;
+                if search.capacity_limited {
+                    stats.limited.push((id, decision.index, decision.phase));
+                }
                 data.extend_from_slice(&decision.index.to_le_bytes());
                 data.push(decision.phase);
                 data.extend_from_slice(&u64::try_from(elapsed.as_nanos())?.to_le_bytes());
@@ -129,10 +151,10 @@ pub fn serve<P: TreePosition>(
                     if window.games.len() >= 16 {
                         return Err("reanalysis window too large".into());
                     }
-                    window.replay(line, initial, index)?;
+                    window.replay(line, initial, index, Some(pool))?;
                 }
-                pool.run(&mut window.jobs, channel)?;
-                window.encode(index)
+                pool.run(&mut window.jobs, channel, window.retained)?;
+                window.encode(index, &mut pool.stats)
             });
         }
         Some("--batch-cpu") => Some(Scheduler::parse(&mut args, max_actions)?),
@@ -141,6 +163,7 @@ pub fn serve<P: TreePosition>(
     if args.next().is_some() {
         return Err("unexpected scheduler option".into());
     }
+    let mut stats = batch::Stats::default();
     let mut stdout = io::stdout().lock();
     let mut lines = io::stdin().lock().lines();
     // A whole game is never split across input windows.
@@ -148,26 +171,31 @@ pub fn serve<P: TreePosition>(
     loop {
         let mut window = Window::new();
         for line in lines.by_ref().take(limit) {
-            window.replay(&line?, initial, index)?;
+            window.replay(&line?, initial, index, scheduler.as_ref())?;
         }
         if window.jobs.is_empty() {
             break;
         }
         if let Some(pool) = &mut scheduler {
-            pool.run(&mut window.jobs, &mut Local(&evaluate))?;
+            pool.run(&mut window.jobs, &mut Local(&evaluate), window.retained)?;
         } else {
             for job in &mut window.jobs {
                 let (board, visits) = job.next().unwrap();
                 let start = Instant::now();
                 let target = SearchTarget::search(board, visits, &evaluate);
+                stats.full += usize::from(target.capacity_limited);
                 job.accept(target, start.elapsed());
             }
         }
-        stdout.write_all(&window.encode(index)?)?;
+        let report = if let Some(pool) = &mut scheduler {
+            &mut pool.stats
+        } else {
+            &mut stats
+        };
+        stdout.write_all(&window.encode(index, report)?)?;
         stdout.flush()?;
     }
-    if let Some(pool) = scheduler {
-        eprintln!("{}", pool.stats.report());
-    }
+    let report = scheduler.map_or(stats, |pool| pool.stats);
+    eprintln!("{}", report.report());
     Ok(())
 }
