@@ -1,4 +1,7 @@
 //! Helpers shared by game-specific Rust self-play generators.
+#[path = "targets.rs"]
+pub mod targets;
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::sync::{
@@ -90,6 +93,14 @@ impl Sampling {
     }
 }
 
+/// The Python training cache stores game IDs as signed 64-bit integers.
+pub fn valid_game_range(start: u64, games: usize) -> bool {
+    games > 0
+        && start
+            .checked_add(games as u64)
+            .is_some_and(|end| end <= 1 << 63)
+}
+
 /// Write each game contiguously. IDs are independent of worker scheduling.
 pub fn generate(
     path: String,
@@ -138,4 +149,17 @@ pub fn generate(
     })?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_game_range;
+
+    #[test]
+    fn game_ids_must_fit_the_training_cache() {
+        assert!(valid_game_range(i64::MAX as u64, 1));
+        assert!(!valid_game_range(i64::MAX as u64, 2));
+        assert!(!valid_game_range(u64::MAX, 1));
+        assert!(!valid_game_range(0, 0));
+    }
 }

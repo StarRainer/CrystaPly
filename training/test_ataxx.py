@@ -10,9 +10,10 @@ from games.ataxx import verify as rules
 HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
 if HAS_ARRAYS:
     from training import ataxx as ax
+    from training.targets import SEARCH, Proof
 
 
-def game(number, result=2):
+def game(number, result=2, *, search=False):
     # Four jumps bring both white stones next to black's winning clone.
     moves = [(0, 2), (42, 30), (2, 4), (30, 18), (None, 12)]
     data = bytearray(ax.GAME.pack(number, len(moves), result))
@@ -21,8 +22,17 @@ def game(number, result=2):
         actions = rules.legal(rules.features(us, them), None, False)
         played = rules.index(src, dst)
         data.extend(ax.TURN.pack(played, len(actions)))
+        other = None
+        if search:
+            won = src is None
+            data.extend(
+                SEARCH.pack(float(won), 8, Proof.WIN if won else Proof.UNKNOWN, played)
+            )
+            if won:
+                other = next(a for a in actions if a != played)
         for index in actions:
-            data.extend(ax.ENTRY.pack(index, int(index == played)))
+            count = 3 if index == other else int(index == played)
+            data.extend(ax.ENTRY.pack(index, count))
         us, them = them, us | (1 << dst)
         if src is not None:
             them ^= 1 << src
@@ -49,6 +59,60 @@ class ReplayTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
 class AtaxxTests(unittest.TestCase):
+    def test_cannot_erase_the_proof_of_an_immediate_win(self):
+        raw = bytearray(b"CPAX02\0\0" + game(0, search=True))
+        offset = 8 + ax.GAME.size
+        for _ in range(4):
+            _, count = ax.TURN.unpack_from(raw, offset)
+            offset += ax.TURN.size + SEARCH.size + count * ax.ENTRY.size
+        # Leave the winning capture and counts intact, changing only the proof.
+        offset += ax.TURN.size
+        value, budget, proof, best = SEARCH.unpack_from(raw, offset)
+        self.assertEqual(proof, Proof.WIN)
+        SEARCH.pack_into(raw, offset, value, budget, Proof.UNKNOWN, best)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing-proof.bin"
+            path.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "terminal"):
+                ax.make_cache(path)
+
+    def test_proven_loss_must_play_the_recommended_ataxx_action(self):
+        data = game(0, search=True)
+        played, count = ax.TURN.unpack_from(data, ax.GAME.size)
+        offset = ax.GAME.size + ax.TURN.size
+        actions = rules.Board().moves
+        other = next(action for action in actions if action != played)
+        SEARCH.pack_into(data, offset, -1, count, Proof.LOSS, other)
+        for i, action in enumerate(actions):
+            ax.ENTRY.pack_into(data, offset + SEARCH.size + i * ax.ENTRY.size, action, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "loss.bin"
+            path.write_bytes(b"CPAX02\0\0" + data)
+            with self.assertRaisesRegex(ValueError, "proven loss"):
+                list(ax.samples(path))
+
+    def test_search_metadata_preserves_the_original_visits_and_legacy_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "games.bin"
+            path.write_bytes(b"CPAX01\0\0" + game(0))
+            old = list(ax.samples(path))[-1][-1]
+            self.assertIsNone(old.root_value)
+            self.assertIsNone(old.proof)
+            self.assertIsNone(old.visits)
+            raw = b"CPAX02\0\0" + game(0, search=True)
+            path.write_bytes(raw)
+            targets = [target for _, _, target in ax.samples(path)]
+            self.assertEqual([t.outcome for t in targets], [1, 0, 1, 0, 1])
+            self.assertEqual(targets[0].proof, Proof.UNKNOWN)
+            self.assertEqual(targets[-1].proof, Proof.WIN)
+            self.assertEqual(targets[-1].budget, 8)
+            self.assertEqual(sum(targets[-1].visits), 4)
+            self.assertEqual(targets[-1].policy_counts, old.policy_counts)
+            self.assertEqual(targets[-1].played_action, old.played_action)
+            path.write_bytes(raw[:-1])
+            with self.assertRaises(ValueError):
+                list(ax.samples(path))
+
     def test_replay_checks_labels_masks_and_whole_games(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "games.bin"
@@ -75,7 +139,8 @@ class AtaxxTests(unittest.TestCase):
             for src, jumps in enumerate(rules.JUMPS):
                 for dst, index in jumps.items():
                     self.assertEqual(
-                        mapping[rotation, index, 0], rules.index(mapped[src], mapped[dst])
+                        mapping[rotation, index, 0],
+                        rules.index(mapped[src], mapped[dst]),
                     )
 
     def test_repeated_pre_conversion_transition_is_masked(self):
@@ -93,10 +158,15 @@ class AtaxxTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "games.bin"
-            path.write_bytes(b"CPAX01\0\0" + game(0) + game(1))
-            data = Shards([path], torch.device("cpu"), game="ataxx")
+            current = Path(tmp) / "current.bin"
+            path.write_bytes(b"CPAX01\0\0" + game(0))
+            current.write_bytes(b"CPAX02\0\0" + game(1, search=True))
+            data = Shards([path, current], torch.device("cpu"), game="ataxx")
             self.assertEqual(data.valid.tolist(), list(range(5)))
             self.assertEqual(data.train.tolist(), list(range(5, 10)))
+            torch.testing.assert_close(
+                data.batch(data.valid, 0), data.batch(data.train, 0)
+            )
             x, ids, pad, target, *_ = data.batch(data.train, 3)
             self.assertEqual(x.shape, (5, 8, 7, 7))
             self.assertEqual(target.sum(1).tolist(), [1] * 5)

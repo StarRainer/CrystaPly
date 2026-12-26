@@ -43,7 +43,7 @@ actions and non-finite predictions. Measure playing strength separately.
 Use fresh dataset and output paths when repeating the example.
 
 `distill FILE START_ID GAMES VISITS WORKERS [MODEL]` starts from the standard
-board, varies the opening and generates one record per decision. It uses UCT
+board, varies the opening and records each decision after that opening. It uses UCT
 by default. An optional exported model switches the teacher to neural PUCT.
 The visit count applies to queen moves. Shots receive half as many simulations,
 with a minimum of one. Solved winning positions put their target mass on a
@@ -70,6 +70,57 @@ files as positional arguments to `training.fit`. Every game whose ID is
 divisible by 20 goes to validation. Rotations and reflections transform the
 training inputs and action labels together. Leave match openings out of
 training and choose them independently of model selection.
+
+## Search evidence and training targets
+
+New generators write `CPAZ02` (Amazons) and `CPAX02` (Ataxx). The current
+trainer accepts v1 and v2 files together for the same game. Keep their game
+IDs disjoint and in the signed 64-bit nonnegative range. Update the reader
+before generating new files. A v1 reader cannot open a v2 shard.
+
+To inspect the original search, use `samples()` on the binary file.
+The last item of each row is a [Target](../training/targets.py).
+The UCT demo above reports zero corrections because UCT supplies no proofs.
+Use a neural self-play shard to look for changes made by the PUCT solver.
+
+```python
+from training import records  # use training.ataxx for Ataxx
+
+searched = corrected = 0
+for *_, target in records.samples("datasets/demo.bin"):
+    if target.visits is None:
+        continue
+    searched += 1
+    if target.visits != target.policy_counts:
+        corrected += 1
+print(f"{searched} decisions with raw visits, {corrected} corrected policies")
+```
+
+| Field | Meaning |
+| --- | --- |
+| `actions`, `visits` | Game-specific legal action IDs and their raw child visit counts, including zeros |
+| `budget` | Requested simulations for this decision after scheduling. A proof can end search early. |
+| `root_value` | Search score in [−1, 1] for the player making the decision |
+| `proof` | Win, loss, draw or unknown. An unresolved zero estimate and a proven draw are distinct. |
+| `best_action`, `played_action` | Search recommendation and actual move. Sampling can select a different action. |
+| `policy_counts` | Counts used for training. A proven win or Ataxx draw puts unit mass on the recommended action. |
+| `outcome` | Final result for the same player. A win scores 1, a draw 0.5 and a loss 0. |
+
+The [Rust writer](../training/targets.rs) stores the root value, budget,
+proof and recommended action once per searched decision. The reader rebuilds
+the policy from raw counts. The default trainer normalizes `policy_counts`
+and learns the final outcome. It keeps the existing `records()` interface
+and compact NumPy caches. Keep the binary shards for later analysis.
+
+In v1, `visits`, `budget`, `proof` and `best_action` are unavailable and
+read as `None`. V1 Amazons retains the root estimate and v1 Ataxx retains
+the played action. Neither reader guesses missing evidence from a label.
+Consume the entire iterator to verify game endings. For v2 Amazons the
+reader checks each move and shot from the first recorded position,
+including the change of perspective after the shot. Both readers check
+consecutive proofs from the correct player's perspective. Each game uses
+one teacher. Any proof identifies a PUCT game, where a visited winning
+terminal action must carry a win proof. UCT games can finish without one.
 
 ## Distill a larger network
 

@@ -8,6 +8,8 @@ import numpy as np
 
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
+from .targets import SEARCH, Proof, Target, policy_weights
+
 GAME = struct.Struct("<QHB")
 TURN = struct.Struct("<HH")
 ENTRY = struct.Struct("<HI")
@@ -33,9 +35,11 @@ def symmetry_tables():
     return inverse, mapping
 
 
-def records(path):
+def samples(path):
+    """Yield game, current board planes and the full training target."""
     raw = memoryview(Path(path).read_bytes())
-    if raw[:8] != b"CPAX01\0\0":
+    v2 = raw[:8] == b"CPAX02\0\0"
+    if not v2 and raw[:8] != b"CPAX01\0\0":
         raise ValueError("Unknown Ataxx shard")
     offset = 8
     seen = set()
@@ -54,7 +58,7 @@ def records(path):
             raise ValueError("Duplicate game ID or invalid Ataxx header")
         seen.add(game)
         board = Board()
-        training = False
+        previous = None
         for ply in range(plies):
             white = ply % 2
             if board.outcome is not None:
@@ -66,17 +70,39 @@ def records(path):
             if count:
                 if count != len(moves):
                     raise ValueError("Incomplete Ataxx policy")
+                if v2:
+                    metadata = read(SEARCH)
                 entries = [read(ENTRY) for _ in range(count)]
                 ids, visits = zip(*entries, strict=True)
                 if set(ids) != moves.keys() or not visits[ids.index(played)]:
                     raise ValueError("Invalid legal mask or unvisited Ataxx action")
-                training = True
-                yield game, board.planes, (2 - black if white else black) / 2, ids, visits
-            elif training:
+                outcome = (2 - black if white else black) / 2
+                if v2:
+                    target = Target.from_search(ids, visits, outcome, played, metadata)
+                    # Ataxx follows the search recommendation even in a proven loss.
+                    if target.proof == Proof.LOSS and played != target.best_action:
+                        raise ValueError(
+                            "Ataxx move disagrees with the proven loss recommendation"
+                        )
+                    if previous is not None:
+                        target.check_after(previous, same_player=False)
+                    if ply + 1 == plies:
+                        target.check_terminal(require_win_proof=True)
+                else:
+                    target = Target(ids, visits, outcome, played, None)
+                previous = target
+                yield game, board.planes, target
+            elif previous is not None:
                 raise ValueError("Missing policy after the random opening")
             board.advance(played)
         if board.outcome != (2 - black if plies % 2 else black):
             raise ValueError("Incorrect or premature Ataxx result")
+
+
+def records(path):
+    """Keep the v1 training interface for either shard version."""
+    for game, planes, target in samples(path):
+        yield game, planes, target.outcome, target.actions, target.policy_counts
 
 
 def make_cache(path):
@@ -101,7 +127,7 @@ def make_cache(path):
             games=np.array(games, dtype=np.int64),
             planes=np.array(planes, dtype=np.int64),
             ids=np.frombuffer(ids, dtype="<i2").reshape(-1, MAX_ACTIONS),
-            weights=(visits / visits.sum(1, keepdims=True)).astype(np.float16),
+            weights=policy_weights(visits),
             outcome=np.asarray(outcome, dtype=np.float32),
         )
     cache.with_suffix(".tmp").replace(cache)

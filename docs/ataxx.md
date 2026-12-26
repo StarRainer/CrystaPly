@@ -109,7 +109,10 @@ training targets. Thereafter it samples from visit counts, using a proven
 result when available. A proven win or draw puts all target mass on the
 selected action. The [reader](../training/ataxx.py) verifies the full
 action list, played moves and final result before caching the shard. Each
-target uses the player to move, with a draw worth 0.5.
+target uses the player to move, with a draw worth 0.5. Use
+[`training.ataxx.samples()`](training.md#search-evidence-and-training-targets)
+to inspect raw visits, proofs and recommendations alongside those labels.
+The reader accepts both `CPAX01` and `CPAX02` games.
 
 The [shared sampler](../training/selfplay.rs) accepts two optional switches.
 Count turns from zero, including the opening. Each Ataxx turn is one move.

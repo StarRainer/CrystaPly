@@ -6,7 +6,7 @@ use std::time::Duration;
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
-use selfplay::{Sampling, next};
+use selfplay::{Sampling, next, targets::SearchTarget};
 
 fn game(id: u64, visits: u32, eval: &Evaluator, sampling: Sampling) -> Vec<u8> {
     let mut rng = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(31);
@@ -16,36 +16,35 @@ fn game(id: u64, visits: u32, eval: &Evaluator, sampling: Sampling) -> Vec<u8> {
     bytes.extend_from_slice(&[0; 3]);
     while board.outcome().is_none() {
         let (played, target) = if board.ply() < opening {
-            (board.sample(next(&mut rng)).unwrap(), Vec::new())
+            (board.sample(next(&mut rng)).unwrap(), None)
         } else {
             let turn = usize::from(board.ply());
+            let budget = sampling.budget(turn, visits, &mut rng);
             let result = policy_search(
                 board.clone(),
                 Duration::MAX,
-                sampling.budget(turn, visits, &mut rng),
+                budget,
                 Puct::default(),
                 |b, a| eval.evaluate(b, a),
             )
             .expect("nonterminal board");
-            let best = result.path[0];
-            let mut target = result.root.actions;
-            if result.solved == 1 || result.proven_draw {
-                for (action, count) in &mut target {
-                    *count = u32::from(*action == best);
-                }
-            }
-            let played = if result.solved != 0 || result.proven_draw {
-                best
+            let target = SearchTarget::from_policy(result, budget);
+            let played = if target.proof.is_some() {
+                target.best_action
             } else {
-                sampling.select(turn, &target, &mut rng)
+                sampling.select(turn, &target.root.actions, &mut rng)
             };
-            (played, target)
+            (played, Some(target))
         };
         bytes.extend_from_slice(&(played.policy_index() as u16).to_le_bytes());
-        bytes.extend_from_slice(&(target.len() as u16).to_le_bytes());
-        for (act, count) in target {
-            bytes.extend_from_slice(&(act.policy_index() as u16).to_le_bytes());
-            bytes.extend_from_slice(&count.to_le_bytes());
+        if let Some(target) = target {
+            target.write_header(&mut bytes, |a| a.policy_index() as u16);
+            for (act, count) in target.root.actions {
+                bytes.extend_from_slice(&(act.policy_index() as u16).to_le_bytes());
+                bytes.extend_from_slice(&count.to_le_bytes());
+            }
+        } else {
+            bytes.extend_from_slice(&0_u16.to_le_bytes());
         }
         board = board.advance(played);
     }
@@ -70,20 +69,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let visits: u32 = args.next().ok_or(usage)?.parse()?;
     let workers: usize = args.next().ok_or(usage)?.parse()?;
     let (path_model, sampling) = Sampling::parse(args, visits, usage)?;
-    if games == 0
-        || visits == 0
-        || workers == 0
-        || start
-            .checked_add(games as u64)
-            .is_none_or(|n| n > i64::MAX as u64)
-    {
+    if !selfplay::valid_game_range(start, games) || visits == 0 || workers == 0 {
         return Err(usage.into());
     }
     let evaluator = match path_model {
         Some(file) => Evaluator::load(&std::fs::read(file)?)?,
         None => Evaluator::default(),
     };
-    selfplay::generate(path, b"CPAX01\0\0", start, games, workers, |id| {
+    selfplay::generate(path, b"CPAX02\0\0", start, games, workers, |id| {
         game(id, visits, &evaluator, sampling)
     })?;
     Ok(())
@@ -105,7 +98,9 @@ mod tests {
         let mut tail = &data[11..];
         for ply in 0..u16::from_le_bytes([data[8], data[9]]) {
             let len = u16::from_le_bytes([tail[2], tail[3]]) as usize;
-            let visits = tail[4..4 + 6 * len]
+            let budget = u32::from_le_bytes(tail[8..12].try_into().unwrap());
+            assert_eq!(budget, if ply == 0 { 6 } else { 2 });
+            let visits = tail[15..15 + 6 * len]
                 .chunks_exact(6)
                 .map(|entry| u32::from_le_bytes(entry[2..].try_into().unwrap()))
                 .sum::<u32>();
@@ -114,7 +109,7 @@ mod tests {
             } else {
                 assert!((1..=2).contains(&visits));
             }
-            tail = &tail[4 + 6 * len..];
+            tail = &tail[15 + 6 * len..];
         }
         assert!(tail.is_empty());
     }
