@@ -130,8 +130,12 @@ jobs:
           examples=target/release/examples
           check_reanalysis() {
             local game=$1 dir=$2 model=$3 prefix=$4
-            local generator=distill
-            if [[ "$game" == ataxx ]]; then generator=ataxx_selfplay; fi
+            local generator=distill games=20
+            if [[ "$game" == ataxx ]]; then generator=ataxx_selfplay; games=40; fi
+            python -m training.generate "$game" "$dir/reused" --generator "$examples/$generator" \
+              --start 40 --games "$games" --visits 8 --workers 1 --model "$model/best.bin" \
+              --reuse-tree --eval-cache 64
+            cmp "$dir/selfplay.bin" "$dir/reused/selfplay.bin"
             python -m training.generate "$game" "$dir/remote" --generator "$examples/$generator" \
               --model "$model/best.bin" --backend torch-cpu --check-inference \
               --games 7 --visits 3 --active-roots 5 --batch-size 4 --start 18

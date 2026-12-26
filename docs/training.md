@@ -86,6 +86,8 @@ checkout revision and digests of the generator, model and shard. Generation
 replays every game before publishing the directory. An interrupted run leaves
 the destination available for a fresh attempt. Existing runs are never replaced.
 
+### Self-play reuse
+
 For native CPU PUCT self-play, add `--reuse-tree` to follow the actual
 sampled action after each decision. This is opt-in and works with multiple
 workers. Amazons requires a neural model and can inherit both the move and
@@ -100,6 +102,14 @@ fixed total. A missing, incomplete or oversized subtree triggers a fresh
 search. This also covers a smaller shooting budget or a return to the base
 budget after `--deepen`. Search proofs can still stop early.
 
+Use `--eval-cache ENTRIES` independently or with tree reuse. The capacity is
+per active game, from 0 (default, disabled) through 1024. A cache hit requires
+an identical board, including rule history, and the same ordered actions.
+Each slot holds one position, value and raw logits. A collision replaces the
+old entry. Games never share cached predictions. This can save evaluations
+when a subtree exceeds the new budget and the search must rebuild its visits.
+Memory grows with the worker count, capacity, history and action widths.
+
 For an A/B check, generate two separate directories with identical seeds,
 model, generator and sampling options, enabling reuse in just one. Compare
 `dataset_id` to require byte-identical shards before comparing generation
@@ -109,6 +119,11 @@ performed `simulations` and actual `evaluations` under `report`.
 The complete training distributions include both old and new visits.
 Their total, `stats.simulations`, must equal `report.inherited` plus
 `report.simulations`. The generator checks this before publishing.
+`report.evaluations` counts calls to the evaluator after cache lookups.
+Add `report.cache_hits` to recover the number of evaluation requests.
+A smaller call count can still take longer if lookups and copies are costly.
+
+### Batched generation
 
 Neural generation supports the same batching switches as reanalysis below.
 Use one worker for a batched generator. For example, append
@@ -121,6 +136,8 @@ before comparing throughput on fresh trajectories. If the supervisor itself
 is forcibly terminated, its private staging directory can survive beside the
 destination. It can contain model bytes. Keep the parent directory private
 and discard the abandoned temporary directory once the processes have exited.
+
+### Inspect training targets
 
 To inspect the original search, use `samples()` on the binary file.
 The last item of each row is a [Target](../training/targets.py).
