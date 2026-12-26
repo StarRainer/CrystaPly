@@ -1,0 +1,189 @@
+"""Re-search sampled training decisions with persistent, fixed-visit Rust workers."""
+
+import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
+import json
+from pathlib import Path
+import random
+import subprocess
+import time
+
+from .annotations import decisions, decode, save, validate
+from .generate import MAGIC, digest, manifest, revision
+from .targets import Proof
+
+
+def select(rows, count, sampling, seed, per_game=None):
+    """Sample without replacement. Stratification balances phases, space and branching."""
+    rng = random.Random(seed)
+    if count < 1 or (per_game is not None and per_game < 1):
+        raise ValueError("Sample sizes must be positive")
+    buckets = defaultdict(list)
+    for gid, group in groupby(rows, key=lambda r: r.game):
+        if gid % 20 == 0:
+            continue
+        choices = [r for r in group if r.target is not None]
+        if per_game and len(choices) > per_game:
+            choices = rng.sample(choices, per_game)
+        for row in choices:
+            bucket = ()
+            if sampling == "stratified":
+                bucket = (
+                    row.phase,
+                    row.empty // 10,
+                    len(row.target.actions).bit_length(),
+                )
+            elif sampling != "uniform":
+                raise ValueError("Unknown sampling mode")
+            buckets[bucket].append(row.key)
+    if sum(map(len, buckets.values())) < count:
+        raise ValueError("Too few eligible training decisions for the requested sample")
+    active = list(buckets.values())
+    for bucket in active:
+        rng.shuffle(bucket)
+    selected = set()
+    while len(selected) < count:
+        rng.shuffle(active)
+        for bucket in active:
+            selected.add(bucket.pop())
+            if len(selected) == count:
+                break
+        active = [b for b in active if b]
+    return selected
+
+
+def requests(path, game, selected, factor, workers):
+    """Assign whole games to workers. Send zero budgets for replay-only moves."""
+    batches = [bytearray() for _ in range(workers)]
+    expected = {}
+    jobs = 0
+    for gid, group in groupby(decisions(path, game), key=lambda r: r.game):
+        rows = list(group)
+        if not any(r.key in selected for r in rows):
+            continue
+        fields = [gid, *rows[0].opening]
+        for row in rows:
+            visits = 0
+            if row.key in selected:
+                expected[row.key] = row.target
+                visits = row.target.budget * factor
+                if visits >= 2**32:
+                    raise ValueError("Search multiplier exceeds the visit range")
+            fields.extend((row.played, visits))
+        batches[jobs % workers].extend(
+            (" ".join(map(str, fields)) + "\n").encode("ascii")
+        )
+        jobs += 1
+    if expected.keys() != selected:
+        raise ValueError("Incomplete source replay")
+    return expected, [batch for batch in batches if batch]
+
+
+def compare(expected, results, factor, verify):
+    if expected.keys() != results.keys():
+        raise ValueError("Worker returned the wrong decision set")
+    changes = proofs = visits = corrected = elapsed = 0
+    for key, original in expected.items():
+        row = results[key]
+        validate(original, row, factor)
+        if verify and (
+            row.best != original.best_action
+            or row.proof != original.proof
+            or row.value != original.root_value
+            or dict(zip(row.actions, row.visits))
+            != dict(zip(original.actions, original.visits))
+        ):
+            raise ValueError(f"Search failed to reproduce {key}")
+        changes += row.best != original.best_action
+        proofs += row.proof != Proof.UNKNOWN
+        corrected += row.proof == Proof.WIN and original.best_action != row.best
+        visits += sum(row.visits)
+        elapsed += row.elapsed_ns
+    return dict(
+        changed=changes,
+        proofs=proofs,
+        new_winning_choices=corrected,
+        visits=visits,
+        worker_seconds=elapsed / 1e9,
+    )
+
+
+def run(args):
+    start = time.monotonic()
+    path = args.directory / "selfplay.bin"
+    if args.factor < 1 or not 1 <= args.workers <= 256:
+        raise ValueError("Expected a positive factor and 1 to 256 workers")
+    source = manifest(path, args.game)
+    model_id = digest(args.model)
+    if args.verify and (args.factor != 1 or model_id != source["model_id"]):
+        raise ValueError("Verification needs the original neural teacher at factor 1")
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    worker = args.worker.resolve(strict=True)
+    worker_id = digest(worker)
+    selected = select(
+        decisions(path, args.game),
+        args.samples,
+        args.sampling,
+        args.seed,
+        args.per_game,
+    )
+    expected, batches = requests(path, args.game, selected, args.factor, args.workers)
+
+    def compute(batch):
+        return subprocess.run(
+            [worker, args.model], input=batch, stdout=subprocess.PIPE, check=True
+        ).stdout
+
+    with ThreadPoolExecutor(max_workers=len(batches)) as pool:
+        payload = b"".join(pool.map(compute, batches))
+    results = decode(payload, args.game)
+    stats = compare(expected, results, args.factor, args.verify)
+    if (
+        model_id != digest(args.model)
+        or worker_id != digest(worker)
+        or source != manifest(path, args.game)
+    ):
+        raise ValueError("Reanalysis input changed during search")
+    info = dict(
+        game=args.game,
+        dataset_id=source["dataset_id"],
+        model_id=model_id,
+        search="puct",
+        worker_id=worker_id,
+        engine_commit=revision(),
+        factor=args.factor,
+        seed=args.seed,
+        sampling=args.sampling,
+        per_game=args.per_game,
+        count=len(results),
+        verified=args.verify,
+        **stats,
+    )
+    save(args.output, info, payload)
+    print(
+        json.dumps(dict(rows=len(results), seconds=time.monotonic() - start, **stats))
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("game", choices=MAGIC)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--samples", type=int, required=True)
+    parser.add_argument("--factor", type=int, required=True)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--per-game", type=int)
+    parser.add_argument(
+        "--sampling", choices=("uniform", "stratified"), default="uniform"
+    )
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument(
+        "--verify", action="store_true", help="require exact one-times reproduction"
+    )
+    run(parser.parse_args())
