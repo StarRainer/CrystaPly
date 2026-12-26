@@ -123,6 +123,58 @@ consecutive proofs from the correct player's perspective. Each game uses
 one teacher. Any proof identifies a PUCT game, where a visited winning
 terminal action must carry a win proof. UCT games can finish without one.
 
+## Reanalyze training decisions
+
+Reanalysis runs a neural PUCT search on selected decisions from existing
+games. It writes a separate binary file. The original moves, search data
+and game outcomes remain available for a baseline run.
+
+After the [small CPU run](#build-a-small-training-run), use the exported
+model to generate a fresh shard. First reproduce a sample with the original
+model and budgets. Then increase the visits on the same sample and train
+with a mixture of both policies.
+
+```sh
+python -m training.generate amazons datasets/run-1 --generator target/release/examples/distill --start 40 --games 20 --visits 8 --model checkpoints/demo/best.bin
+python -m training.reanalysis amazons datasets/run-1 --worker target/release/examples/reanalyze --model checkpoints/demo/best.bin --samples 40 --seed 7 --factor 1 --verify --output datasets/run-1/check.bin
+python -m training.reanalysis amazons datasets/run-1 --worker target/release/examples/reanalyze --model checkpoints/demo/best.bin --samples 40 --seed 7 --factor 4 --output datasets/run-1/reanalysis/search-1.bin
+python -m training.fit datasets/run-1/selfplay.bin --reanalysis datasets/run-1/reanalysis/search-1.bin --policy-mix 0.5 --resume checkpoints/demo/best.pt --device cpu --output checkpoints/reanalyzed
+python -m training.parity target/release/examples/infer checkpoints/reanalyzed
+```
+
+For [Ataxx](ataxx.md#train-and-play), change the game to `ataxx`, add
+`--game ataxx` to `training.fit`, and use the Ataxx checkpoint and executables
+`ataxx_selfplay`, `ataxx_reanalyze` and `ataxx_infer`. Use fresh paths.
+Windows executable paths need the `.exe` suffix.
+
+- The sampling unit is a searched decision. IDs divisible by 20 stay in
+  validation. Random openings supply replay history only. Sampling is
+  uniform by default. Use `--sampling stratified` to balance decision
+  phase, remaining space and legal action count. An optional `--per-game`
+  cap applies before sampling. Keep the input shard, count, seed, cap and
+  sampling mode fixed for paired searches. Insufficient samples cause an error.
+- Each of the `--workers` processes loads the model once and replays whole
+  games. Ataxx retains circular bans. Amazons starts with the first recorded
+  board after the opening. Moves and shots use their own recorded budgets
+  multiplied by `--factor`. The next position always follows the original action.
+- `--verify` requires a neural source and compares the raw visit map, root
+  value, proof and recommended action exactly. Use the original build and
+  hardware for this check. Different floating-point behavior may change search.
+  For a new teacher, omit `--verify`. The report includes actual simulations,
+  changed recommendations, proofs and search time summed across workers.
+  A changed choice can be equally good or worse. Test strength with side swaps.
+- Repeat `--reanalysis` for disjoint input shards, with at most one file
+  per shard. The trainer checks the checksum, shard digest, game ID, absolute
+  decision index, phase, legal actions, budgets and proof compatibility.
+  The file also records the model and worker digests and checkout revision.
+  The `training.annotations.load` helper returns this metadata and the rows.
+- `--policy-mix` is required with annotations. Zero keeps the original
+  policies. A positive fraction blends normalized counts by action ID before
+  symmetry augmentation. One uses the new policy alone. A proven win or draw
+  takes priority over a mixture, preferring the new proof if both agree.
+  Unselected rows, validation games, cached arrays and value labels stay
+  unchanged. Run teacher distillation separately.
+
 ## Distill a larger network
 
 Pass a frozen PyTorch checkpoint to `training.fit` with `--teacher PATH`.
