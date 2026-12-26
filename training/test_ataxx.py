@@ -58,6 +58,23 @@ class ReplayTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
 class AtaxxTests(unittest.TestCase):
+    def test_turns_retain_unlabeled_opening_for_rust_replay(self):
+        data = game(0)
+        played, count = ax.TURN.unpack_from(data, ax.GAME.size)
+        start = ax.GAME.size + ax.TURN.size
+        ax.TURN.pack_into(data, ax.GAME.size, played, 0)
+        del data[start : start + SEARCH.size + count * ax.ENTRY.size]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opening.bin"
+            path.write_bytes(b"CPAX02\0\0" + data)
+            turns = list(ax.turns(path))
+            self.assertEqual(turns[0][1:3], (0, played))
+            self.assertIsNone(turns[0][-1])
+            self.assertEqual([r[1] for r in turns], list(range(5)))
+            self.assertEqual(
+                list(ax.samples(path)), [(g, p, t) for g, _, _, p, t in turns[1:]]
+            )
+
     def test_cannot_erase_the_proof_of_an_immediate_win(self):
         raw = bytearray(b"CPAX02\0\0" + game(0))
         offset = 8 + ax.GAME.size

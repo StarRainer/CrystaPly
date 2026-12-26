@@ -36,8 +36,8 @@ def symmetry_tables():
     return inverse, mapping
 
 
-def samples(path):
-    """Yield game, current board planes and the full training target."""
+def turns(path):
+    """Replay every decision, including unlabeled moves needed for circular bans."""
     raw = memoryview(Path(path).read_bytes())
     if raw[:8] != b"CPAX02\0\0":
         raise ValueError("Unknown Ataxx shard")
@@ -67,6 +67,7 @@ def samples(path):
             played, count = read(TURN)
             if played not in moves:
                 raise ValueError("Illegal Ataxx action")
+            target = None
             if count:
                 if count != len(moves):
                     raise ValueError("Incomplete Ataxx policy")
@@ -87,12 +88,19 @@ def samples(path):
                 if ply + 1 == plies:
                     target.check_terminal(require_win_proof=True)
                 previous = target
-                yield game, board.planes, target
             elif previous is not None:
                 raise ValueError("Missing policy after the random opening")
+            yield game, ply, played, board.planes, target
             board.advance(played)
         if board.outcome != (2 - black if plies % 2 else black):
             raise ValueError("Incorrect or premature Ataxx result")
+
+
+def samples(path):
+    """Yield game, current board planes and the full training target."""
+    for game, _, _, planes, target in turns(path):
+        if target is not None:
+            yield game, planes, target
 
 
 def records(path):

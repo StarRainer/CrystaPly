@@ -10,11 +10,6 @@ use std::time::Duration;
 mod selfplay;
 use selfplay::{Sampling, next, targets::SearchTarget};
 
-fn action_id(action: Action) -> u16 {
-    let (src, dst) = action.policy_indices();
-    u16::from(src) * 64 + u16::from(dst)
-}
-
 fn encode(
     bytes: &mut Vec<u8>,
     board: Board,
@@ -29,8 +24,8 @@ fn encode(
     bytes.push(shooter.map(Square::index).unwrap_or(64));
     let offset = bytes.len();
     bytes.push(0);
-    bytes.extend_from_slice(&action_id(played).to_le_bytes());
-    target.write_header(bytes, action_id);
+    bytes.extend_from_slice(&(played.policy_index() as u16).to_le_bytes());
+    target.write_header(bytes, |a| a.policy_index() as u16);
     for &(action, visits) in &target.root.actions {
         let (src, dst) = action.policy_indices();
         bytes.extend_from_slice(&[src, dst]);

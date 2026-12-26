@@ -2,6 +2,29 @@ use crystaply_amazons::{Action, Board, Player, Square};
 use crystaply_engine::{Game, Position, TreePosition};
 
 #[test]
+fn snapshots_restore_both_sides_and_pending_shots() {
+    let mut board = Board::default();
+    for _ in 0..112 {
+        let (us, them, walls, shooter) = board.planes();
+        assert_eq!(Board::from_planes(us, them, walls, shooter), Some(board));
+        let Some(action) = board.legal_actions().next() else {
+            break;
+        };
+        let (src, dst) = action.policy_indices();
+        assert_eq!(action.policy_index(), 64 * src as usize + dst as usize);
+        board = board.advance(action);
+    }
+    let (us, them, _, _) = Board::default().planes();
+    assert_eq!(Board::from_planes(us, us, 0, None), None);
+    assert_eq!(Board::from_planes(us, them, us, None), None);
+    assert_eq!(Board::from_planes(us, them, 0, Square::new(0, 0)), None);
+    assert_eq!(
+        Board::from_planes(us, them, !(us | them), Square::new(2, 0)),
+        None
+    );
+}
+
+#[test]
 fn opening_has_60_queen_moves_and_1232_complete_turns() {
     let board = Board::default();
     assert_eq!(board.to_move(), Player::Black);
