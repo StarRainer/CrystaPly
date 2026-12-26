@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from random import Random
+import subprocess
 import time
 
 from games.amazons import verify as amazons
@@ -82,15 +83,28 @@ def play(game, players, moves, index, candidate, timeout_ms, restart=0):
     faults = []
 
     def close(seat):
+        nonlocal error
         player = active.pop(seat)
-        exits.append(player.close() | dict(session=sessions.pop(seat)))
+        session = sessions.pop(seat)
+        try:
+            status = player.close()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            # Collect the other seat and preserve the failed exchange too.
+            error = f"Could not supervise seat {seat}: {type(exc).__name__}"
+            status = dict(
+                seat=seat, code=None, requests=len(player.calls), fault=player.fault
+            )
+            for call in player.calls:
+                if isinstance(call["raw"], bytearray):
+                    call["raw"] = call["raw"].hex()
+        exits.append(status | dict(session=session))
         if player.fault:
             faults.append(player.fault)
 
     error = None
     try:
         while not rules.finished(board):
-            if any(p.fault for p in active.values()):
+            if error or any(p.fault for p in active.values()):
                 break
             ply = len(history)
             seat = ply % 2
@@ -100,7 +114,7 @@ def play(game, players, moves, index, candidate, timeout_ms, restart=0):
             if restart_now:
                 for s in list(active):
                     close(s)
-                if faults:
+                if error or faults:
                     break
             new = seat not in active
             if new:
@@ -235,6 +249,27 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def checked_pairs(folder, plan, hashes):
+    """Only the ordered, complete on-disk series may support a report."""
+    if set(p.name for p in folder.glob("[0-9]*.json")) != set(hashes):
+        raise ValueError("Missing or unexpected game file")
+    if len(hashes) % 2:
+        raise ValueError("Unpaired game file")
+    for index in range(len(hashes) // 2):
+        games = []
+        for slot, seat in enumerate(plan["order"][index]):
+            filename = f"{index:05}-{slot}.json"
+            raw = (folder / filename).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != hashes[filename]:
+                raise ValueError("Game evidence changed during play")
+            record = json.loads(raw)
+            if record["index"] != index or record["candidate"] != seat:
+                raise ValueError("Unexpected pair or seat order")
+            audit(record, plan)
+            games.append(record)
+        yield games
+
+
 def run(args):
     if (
         min(args.pairs, args.timeout_ms, args.time_ms) <= 0
@@ -244,8 +279,12 @@ def run(args):
         raise ValueError("Expected positive limits and 0 to 4 opening plies")
     if args.superiority and not args.confirm:
         raise ValueError("--superiority needs --confirm")
-    if args.confirm and (args.plies < 2 or args.restart):
-        raise ValueError("Confirmation requires randomized openings without restarts")
+    if args.confirm and (
+        args.plies < 2 or args.restart or args.single_a or args.single_b
+    ):
+        raise ValueError(
+            "Confirmation requires randomized openings and persistent players without restarts"
+        )
     rng = Random(args.seed)
     order = [rng.sample([0, 1], 2) for _ in range(args.pairs)]
     seeds = [rng.getrandbits(64) for _ in order]
@@ -291,11 +330,13 @@ def run(args):
     args.out.mkdir(parents=True, exist_ok=False)
 
     def save(name, record):
-        with (args.out / name).open("x", encoding="utf8") as f:
-            json.dump(record, f, indent=2)
+        raw = json.dumps(record, indent=2).encode()
+        with (args.out / name).open("xb") as f:
+            f.write(raw)
+        return hashlib.sha256(raw).hexdigest()
 
     save("plan.json", plan)
-    records = []
+    hashes = {}
     test = Evidence()
     started = time.perf_counter()
     for i, seed in enumerate(seeds):
@@ -306,16 +347,7 @@ def run(args):
                 args.game, players, moves, i, seat, args.timeout_ms, args.restart
             )
             filename = f"{i:05}-{j}.json"
-            save(filename, record)
-            record = json.loads((args.out / filename).read_bytes())
-            if (
-                record["game"] != plan["game"]
-                or record["opening"]
-                != opening(plan["game"], plan["plies"], plan["seeds"][i])
-                or record["index"] != i
-                or record["candidate"] != seat
-            ):
-                raise ValueError("Game does not match the registered plan")
+            hashes[filename] = save(filename, record)
             audit(record, plan)
             if args.confirm and record["fault"]:
                 save(
@@ -331,7 +363,6 @@ def run(args):
                 raise RuntimeError("Game fault invalidated the confirmation series")
             games.append(record)
         score = score_pair(i, games, order[i])
-        records.append(games)
         test.add(score)
         if args.confirm and (0.50 if args.superiority else 0.48) in test.crossings:
             break
@@ -341,10 +372,11 @@ def run(args):
         raise ValueError("Match inputs changed during play")
     if json.loads((args.out / "plan.json").read_bytes()) != plan:
         raise ValueError("Match plan changed during play")
-    report = summarize(records, plan)
+    report = summarize(checked_pairs(args.out, plan, hashes), plan)
+    report["game_digests"] = hashes
     report["elapsed"] = time.perf_counter() - started
     save("report.json", report)
-    print(json.dumps(report))
+    print(json.dumps({k: v for k, v in report.items() if k != "game_digests"}))
 
 
 if __name__ == "__main__":

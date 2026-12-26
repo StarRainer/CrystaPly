@@ -201,6 +201,26 @@ class StatisticsTests(unittest.TestCase):
                     break
             self.assertEqual(0.5 - k / 400, low)
 
+    def test_missing_or_changed_pair_evidence_invalidates_the_series(self):
+        from arena.duel import checked_pairs
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import hashlib
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            hashes = {
+                name: hashlib.sha256(b"{}").hexdigest()
+                for name in ("00000-0.json", "00000-1.json")
+            }
+            plan = dict(order=[[0, 1]])
+            (root / "00000-1.json").write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                list(checked_pairs(root, plan, hashes))
+            (root / "00000-0.json").write_bytes(b"{ }")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                list(checked_pairs(root, plan, hashes))
+
     def test_strict_order_and_fault_invalidation(self):
         games = [
             dict(index=0, candidate=i, opening=[], winner=i, fault=None, calls=[])
@@ -212,10 +232,13 @@ class StatisticsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             score_pair(1, games, [0, 1])
         self.assertEqual(score_pair(0, games, [0, 1]), 1)
-        plan = dict(order=[[0, 1]] * 100, confirm=True)
+        plan = dict(order=[[0, 1]] * 100, confirm=True, superiority=True)
         records = [[g | dict(index=i) for g in games] for i in range(100)]
         report = summarize(records, plan)
         self.assertEqual(report["status"], "superior")
+        only = summarize(records, plan | dict(superiority=False))
+        self.assertEqual(only["status"], "noninferior")
+        self.assertNotIn(0.5, only["crossings"])
         self.assertLessEqual(report["crossings"][0.48], report["crossings"][0.5])
         records[-1][-1].update(winner=0, fault=dict(seat=1, reason="timeout"))
         report = summarize(records, plan)

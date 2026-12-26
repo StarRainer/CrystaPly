@@ -113,7 +113,7 @@ def summarize(records, plan, invalid=False):
 
     if (
         "pairs" in plan
-        and len(records) != plan["pairs"]
+        and len(scores) != plan["pairs"]
         and not (
             plan["confirm"] and (0.5 if plan["superiority"] else 0.48) in test.crossings
         )
@@ -121,6 +121,8 @@ def summarize(records, plan, invalid=False):
         raise ValueError("Premature end of series")
     confirmed = plan["confirm"] and not faults and not invalid
     crossings = test.crossings if confirmed else {}
+    if not plan.get("superiority", False):
+        crossings = {key: n for key, n in crossings.items() if key == 0.48}
     if invalid or (faults and plan["confirm"]):
         status = "invalid"
     elif not confirmed:
