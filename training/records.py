@@ -34,12 +34,40 @@ def ray_masks():
     return tuple(masks)
 
 
-def samples(path):
-    """Yield game, current board planes, shooter and the full training target."""
-    raw = memoryview(Path(path).read_bytes())
-    v2 = raw[:8] == b"CPAZ02\0\0"
-    if not v2 and raw[:8] != b"CPAZ01\0\0":
-        raise ValueError("Unknown shard format")
+@cache
+def _rays_by_source():
+    masks = ray_masks()
+    return tuple(
+        tuple((dst, ray) for dst, ray in enumerate(masks[i : i + 64]) if ray)
+        for i in range(0, 4096, 64)
+    )
+
+
+def legal_ids(us, occupied, shooter):
+    """Enumerate the full policy mask independently of the Rust generator."""
+    if not 0 <= us < 2**64:
+        raise ValueError("Invalid Amazons queen mask")
+    origins = us if shooter == 64 else 1 << shooter
+    rays = _rays_by_source()
+    actions = set()
+    while origins:
+        src = (origins & -origins).bit_length() - 1
+        origins &= origins - 1
+        base = 64 * (src if shooter == 64 else 64)
+        actions.update(base + dst for dst, ray in rays[src] if not ray & occupied)
+    return actions
+
+
+def _check_terminal(expected):
+    if expected is None:
+        return
+    us, them, walls, shooter, outcome = expected
+    if shooter != 64 or outcome != 0 or legal_ids(us, us | them | walls, shooter):
+        raise ValueError("Incomplete Amazons game or incorrect result")
+
+
+def _decisions(raw, v2):
+    """Decode individual records before checking the sequence of played moves."""
     pos = 8
     rays = ray_masks()
     while pos < len(raw):
@@ -83,15 +111,20 @@ def samples(path):
         for src, dst, visits in ENTRY.iter_unpack(raw[pos:end]):
             if (src == 64) != (shooter < 64) or src > 64 or dst >= 64:
                 raise ValueError("Invalid action")
-            origin = shooter if src == 64 else src
-            ray = rays[64 * origin + dst]
-            if not (us >> origin) & 1 or not ray or ray & occupied:
-                raise ValueError("Illegal policy action")
+            if not v2:
+                # Older shards may contain only a subset of the legal actions.
+                origin = shooter if src == 64 else src
+                ray = rays[64 * origin + dst]
+                if not (us >> origin) & 1 or not ray or ray & occupied:
+                    raise ValueError("Illegal policy action")
             ids.append(src * 64 + dst)
             counts.append(visits)
-        if not sum(counts) or len(set(ids)) != len(ids):
+        unique = set(ids)
+        if not sum(counts) or len(unique) != len(ids):
             raise ValueError("Missing visits or duplicate moves")
         if v2:
+            if unique != legal_ids(us, occupied, shooter):
+                raise ValueError("Invalid Amazons legal action mask")
             target = Target.from_search(
                 tuple(ids), tuple(counts), outcome, played, metadata
             )
@@ -101,6 +134,36 @@ def samples(path):
             target = Target(tuple(ids), tuple(counts), outcome, None, estimate)
         yield game, us, them, walls, shooter, target
         pos = end
+
+
+def samples(path):
+    """Read targets and check v2 games from the first recorded move to the last shot."""
+    raw = memoryview(Path(path).read_bytes())
+    if raw[:8] == b"CPAZ01\0\0":
+        yield from _decisions(raw, v2=False)
+        return
+    if raw[:8] != b"CPAZ02\0\0":
+        raise ValueError("Unknown shard format")
+
+    previous_game = expected = None
+    seen = set()
+    for game, us, them, walls, shooter, target in _decisions(raw, v2=True):
+        if game != previous_game:
+            _check_terminal(expected)
+            if shooter != 64 or game in seen or game >= 2**63:
+                raise ValueError("Invalid start of an Amazons game")
+            seen.add(game)
+            previous_game = game
+        elif expected != (us, them, walls, shooter, target.outcome):
+            raise ValueError("Amazons position or outcome disagrees with prior action")
+        src, dst = divmod(target.played_action, 64)
+        if shooter == 64:
+            moved = us ^ (1 << src) ^ (1 << dst)
+            expected = moved, them, walls, dst, target.outcome
+        else:
+            expected = them, us, walls | (1 << dst), 64, 1 - target.outcome
+        yield game, us, them, walls, shooter, target
+    _check_terminal(expected)
 
 
 def records(path):

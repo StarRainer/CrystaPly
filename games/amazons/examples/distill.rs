@@ -115,6 +115,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let visits: u32 = args.next().ok_or(usage)?.parse()?;
     let workers: usize = args.next().ok_or(usage)?.parse()?;
     let (model, sampling) = Sampling::parse(args, visits, usage)?;
+    if !selfplay::valid_game_range(start, games) || visits == 0 || workers == 0 {
+        return Err(usage.into());
+    }
     let teacher: Box<Teacher> = if let Some(path) = model {
         neural_teacher(load_model(&std::fs::read(path)?)?)
     } else {
@@ -129,9 +132,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    if games == 0 || visits == 0 || workers == 0 || start.checked_add(games as u64).is_none() {
-        return Err(usage.into());
-    }
     selfplay::generate(path, b"CPAZ02\0\0", start, games, workers, |id| {
         game(id, visits, teacher.as_ref(), sampling)
     })?;

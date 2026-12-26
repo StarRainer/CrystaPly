@@ -69,13 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let visits: u32 = args.next().ok_or(usage)?.parse()?;
     let workers: usize = args.next().ok_or(usage)?.parse()?;
     let (path_model, sampling) = Sampling::parse(args, visits, usage)?;
-    if games == 0
-        || visits == 0
-        || workers == 0
-        || start
-            .checked_add(games as u64)
-            .is_none_or(|n| n > i64::MAX as u64)
-    {
+    if !selfplay::valid_game_range(start, games) || visits == 0 || workers == 0 {
         return Err(usage.into());
     }
     let evaluator = match path_model {

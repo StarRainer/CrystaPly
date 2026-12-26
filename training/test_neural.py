@@ -40,10 +40,27 @@ class RecordTests(unittest.TestCase):
             with np.load(records.make_cache(path)) as data:
                 self.assertEqual(data["weights"][0, :2].tolist(), [1, 0])
                 self.assertEqual(data["estimates"].tolist(), [1, 0])
-            for cut in (9, 8 + records.HEADER_V2.size + 1, len(raw) - 1):
+            shot_start = (
+                8 + records.HEADER_V2.size + SEARCH.size + 2 * records.ENTRY.size
+            )
+            for cut in (9, 8 + records.HEADER_V2.size + 1, shot_start, len(raw) - 1):
                 path.write_bytes(raw[:cut])
                 with self.assertRaises(ValueError):
                     list(records.samples(path))
+            wrong_side = bytearray(raw)
+            records.HEADER_V2.pack_into(
+                wrong_side, shot_start, 17, 270, them, walls, 8, 0, 4096, 1
+            )
+            path.write_bytes(wrong_side)
+            with self.assertRaisesRegex(ValueError, "prior action"):
+                list(records.samples(path))
+            missing = bytearray(
+                raw[: shot_start - records.ENTRY.size] + raw[shot_start:]
+            )
+            records.HEADER_V2.pack_into(missing, 8, 17, us, them, walls, 64, 1, 8, 1)
+            path.write_bytes(missing)
+            with self.assertRaisesRegex(ValueError, "legal action mask"):
+                list(records.samples(path))
 
     def test_arrival_maps_distinguish_ties_from_separate_rooms(self):
         # First row is a corridor from a1 to g1. Both queens reach the

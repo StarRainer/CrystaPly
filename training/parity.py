@@ -12,7 +12,7 @@ from games.ataxx import verify as rules
 
 from . import ataxx
 from .fit import load_frozen
-from .records import ray_masks, reach, symmetry_tables, territory
+from .records import legal_ids, reach, symmetry_tables, territory
 
 
 def parse_actions(pairs, value):
@@ -36,17 +36,7 @@ def parse_prediction(line):
 
     # A missing action must fail even if the remaining scores agree exactly.
     shot = 1 << shooter if shooter < 64 else 0
-    origins = shot or us
-    occupied = us | them | walls
-    rays = ray_masks()
-    expected = set()
-    for source in range(64):
-        if not origins & (1 << source):
-            continue
-        for target in range(64):
-            ray = rays[64 * source + target]
-            if ray and not ray & occupied:
-                expected.add(64 * (64 if shot else source) + target)
+    expected = legal_ids(us, us | them | walls, shooter)
     if len(ids) != len(expected) or set(ids) != expected:
         raise ValueError("Expected every legal action exactly once")
     return (us, them, walls, shot), value, (ids, logits)
