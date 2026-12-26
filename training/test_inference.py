@@ -70,6 +70,36 @@ class ExportTests(unittest.TestCase):
                         np.testing.assert_allclose(got, wanted[s], atol=2e-6)
                     self.assertEqual(runner.report()["padding"], 3)
 
+    def test_two_slots_reverse_completion_and_reuse(self):
+        from training.leaf_trace import load_trace
+        from training.test_leaf_trace import write_sample
+        from training.wire import Batch, Layout
+
+        for game in ("ataxx", "amazons"):
+            path = self.path.with_name(game)
+            model = write_sample(path, game)
+            _, requests = load_trace(path, model)
+            layout = Layout.inspect(model, game)
+            batches = [
+                Batch.parse(item.frame, layout, i, 2)
+                for i, item in enumerate(requests, 1)
+            ]
+            runner = Inference(model, game, "torch-cpu", 2)
+            runner.prewarm([1, 2], 2)
+            runner.submit(batches[0], 0)
+            with self.assertRaisesRegex(ValueError, "Unavailable"):
+                runner.submit(batches[1], 0)
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                runner.prewarm([1], 1)
+            runner.submit(batches[1], 1)
+            requests[1].check(runner.finish(1))
+            with self.assertRaisesRegex(ValueError, "pending"):
+                runner.finish(1)
+            requests[0].check(runner.finish(0))
+            requests[2].check(runner.evaluate(batches[2]))
+            self.assertEqual(runner.report()["rows"], 4)
+            self.assertEqual(runner.report()["padding"], 2)
+
     def test_reject_invalid_jump_duplicate_and_misplaced_padding(self):
         export(Net(16, 1, 8, game="ataxx"), self.path)
         runner = Inference(self.path.read_bytes(), "ataxx", "torch-cpu", 1)
