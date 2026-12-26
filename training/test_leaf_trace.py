@@ -45,7 +45,11 @@ def write_sample(path, game="ataxx", *, last_tree=3, checked=True):
             )
         ],
     )
-    seal(stage, path, info)
+    try:
+        seal(stage, path, info)
+    finally:
+        # POSIX publishes files by hard link. The staging name still exists.
+        stage.unlink(missing_ok=True)
     return model
 
 
