@@ -110,6 +110,25 @@ class ExportTests(unittest.TestCase):
                     np.array([actions], dtype=np.uint16),
                 )
 
+    def test_projection_marks_are_row_local_and_reset_on_reuse(self):
+        from training.test_wire import weights
+
+        for game in ("ataxx", "amazons"):
+            runner = Inference(weights(game), game, "torch-cpu", 3)
+            high = int(np.flatnonzero(runner.valid_id[:-1])[-1])
+            ids = np.array(
+                [[1, high, 7, 2], [high, 1, runner.pad, runner.pad], [1, 7, 2, high]],
+                dtype=np.uint16,
+            )
+            masks = np.zeros((3, 8), dtype=np.uint64)
+            for i in range(3):
+                bad = ids.copy()
+                bad[i, 1] = bad[i, 0]
+                with self.assertRaisesRegex(ValueError, "projection"):
+                    runner.predict(masks, bad)
+                _, actual = runner.predict(masks[: i + 1], ids[: i + 1])
+                np.testing.assert_array_equal(actual, ids[: i + 1])
+
     def test_reject_malformed_weights_and_masks(self):
         export(Net(16, 1, 8), self.path)
         data = self.path.read_bytes()

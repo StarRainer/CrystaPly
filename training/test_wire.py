@@ -49,6 +49,15 @@ def zeros(batch):
 
 
 class WireTests(unittest.TestCase):
+    def test_projection_echo_requires_every_byte_in_order(self):
+        frame = wire.BATCH.pack(1, 1, 2) + wire.ROW.pack(1, 0, 2, 0)
+        frame += struct.pack("<HH", 1, 257) + bytes(64)
+        layout = wire.Layout.inspect(weights("ataxx"), "ataxx")
+        batch = wire.Batch.parse(frame, layout, 1, 2)
+        for wrong in (struct.pack("<HH", 257, 1), struct.pack("<HH", 1, 1)):
+            with self.assertRaisesRegex(ValueError, "projection"):
+                batch.reply(wrong, bytes(28))
+
     def test_bad_frames_and_stale_jobs(self):
         for frame in (
             b"x",

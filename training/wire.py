@@ -93,7 +93,11 @@ class Batch:
         return cls(n, k, data[:meta], data[meta:end], data[end:])
 
     def reply(self, projected, scores):
-        if projected != self.ids or len(scores) != 4 * self.rows * (self.width + 5):
+        # Compare contiguous bytes in bulk. memoryview equality checks each
+        # logical element even though both projections use the same encoding.
+        if projected != bytes(self.ids) or len(scores) != 4 * self.rows * (
+            self.width + 5
+        ):
             raise ValueError("Wrong policy projection or output shape")
         return b"".join((self.tokens[: BATCH.size], projected, scores))
 

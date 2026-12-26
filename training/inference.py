@@ -69,6 +69,11 @@ class Slot:
             (n, runner.columns + 5), dtype=torch.int32, pin_memory=cuda
         )
         self.echo = torch.empty((n, runner.columns), dtype=torch.int16, pin_memory=cuda)
+        # These arrays share pinned storage for the entire lifetime of the slot.
+        self.planes = self.plane_host.numpy()
+        self.actions = self.id_host.numpy()
+        self.results = self.host.numpy()
+        self.projected_ids = self.echo.numpy().view("<u2")
         self.masks = self.plane_host.to(runner.device, copy=True)
         self.ids = self.id_host.to(runner.device, copy=True)
         if cuda:
@@ -107,14 +112,12 @@ class Slot:
         count, width = ids.shape
         # Copy only real rows from the wire. Clear every unused cell before
         # replaying a graph that previously held a larger request.
-        self.plane_host.numpy()[:count, : r.inputs] = masks.view(np.int64)
-        self.plane_host.numpy()[:count, r.inputs :] = (
-            tokens if tokens is not None else 0
-        )
-        self.plane_host.numpy()[count:] = 0
-        host_ids = self.id_host.numpy()
-        host_ids.fill(r.pad)
-        host_ids[:count, :width] = ids
+        self.planes[:count, : r.inputs] = masks.view(np.int64)
+        self.planes[:count, r.inputs :] = tokens if tokens is not None else 0
+        self.planes[count:] = 0
+        self.actions[:count, :width] = ids
+        self.actions[:count, width:] = r.pad
+        self.actions[count:] = r.pad
         self.shape = count, width
         if r.streams is None:
             self._upload()
@@ -123,16 +126,20 @@ class Slot:
         # Each graph owns its allocations. Only the read-only weights and the
         # three streams are shared. The next slot may upload during this graph.
         upload, compute, download = r.streams
-        with torch.cuda.stream(upload):
+        previous = torch.cuda.current_stream()
+        try:
+            torch.cuda.set_stream(upload)
             self._upload()
-            self.uploaded.record()
-        with torch.cuda.stream(compute):
+            self.uploaded.record(upload)
+            torch.cuda.set_stream(compute)
             compute.wait_event(self.uploaded)
             predictions = self._compute()
-            self.computed.record()
-        with torch.cuda.stream(download):
+            self.computed.record(compute)
+            torch.cuda.set_stream(download)
             download.wait_event(self.computed)
             self._download(*predictions)
+        finally:
+            torch.cuda.set_stream(previous)
 
     def _upload(self):
         cuda = self.runner.device.type == "cuda"
@@ -176,9 +183,10 @@ class Slot:
                     self.runner.timings[name] += (
                         self.events[2 * i].elapsed_time(self.events[2 * i + 1]) / 1000
                     )
-        return self.host.numpy()[:count, : width + 5].copy(), self.echo.numpy()[
-            :count, :width
-        ].view("<u2").copy()
+        return (
+            self.results[:count, : width + 5].copy(),
+            self.projected_ids[:count, :width].copy(),
+        )
 
 
 class Inference:
@@ -235,6 +243,8 @@ class Inference:
         mapping = layout.symmetry_tables()[1][0]
         self.valid_id = np.any(mapping != mapping[self.pad], axis=1)
         self.valid_id[self.pad] = True
+        self.seen = np.empty((batch_size, self.pad + 1), dtype=np.bool_)
+        self.row_indices = np.arange(batch_size)[:, None]
         self.mapping = torch.as_tensor(mapping, device=self.device)
         self._slot(batch_size)
 
@@ -303,13 +313,16 @@ class Inference:
             and ids.max() <= self.pad
         ):
             raise ValueError("Invalid evaluation tensor")
-        ordered = np.sort(ids, axis=1)
+        # Mark (row, action) pairs. Duplicate legal IDs collapse into a
+        # single mark. Repeated padding never contributes to either count.
+        seen = self.seen[:count]
+        seen.fill(False)
+        seen[self.row_indices[:count], ids] = True
+        seen[:, self.pad] = False
         if (
-            not self.valid_id[ids].all()
+            np.count_nonzero(seen) != np.count_nonzero(ids != self.pad)
+            or not self.valid_id[ids].all()
             or (ids[:, 0] == self.pad).any()
-            or (
-                (ordered[:, :-1] == ordered[:, 1:]) & (ordered[:, 1:] != self.pad)
-            ).any()
             or ((ids[:, :-1] == self.pad) & (ids[:, 1:] != self.pad)).any()
         ):
             raise ValueError("Invalid action projection or padding")
