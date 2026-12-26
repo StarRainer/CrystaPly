@@ -115,7 +115,14 @@ KEEP_OFF = b"const BOTZONE_KEEP_RUNNING: bool = false;"
 KEEP_ON = b"const BOTZONE_KEEP_RUNNING: bool = true;"
 ENV_MODE = b'std::env::var("CRYSTAPLY_KEEP_RUNNING").as_deref() == Ok("1")'
 
-ENV_REUSE = b'std::env::var("CRYSTAPLY_REUSE_TREE").as_deref() == Ok("1")'
+REUSE_PREFIX = b"self.keep_running && "
+ENV_REUSE = (
+    REUSE_PREFIX + b'std::env::var("CRYSTAPLY_REUSE_TREE").as_deref() == Ok("1")'
+)
+
+
+def reuse_binding(reuse):
+    return REUSE_PREFIX + (b"true" if reuse else b"false")
 
 
 def configure_protocol(source, persistent):
@@ -127,7 +134,8 @@ def configure_protocol(source, persistent):
     return source.replace(KEEP_OFF, KEEP_ON) if persistent else source
 
 
-DATA_MARKER = b"const BOTZONE_DATA: Option<&str> = None;"
+DATA_PREFIX = b"const BOTZONE_DATA: Option<&str> = "
+DATA_MARKER = DATA_PREFIX + b"None;"
 STORAGE_LIMIT = 256 * 1024 * 1024
 PARAMS = ("CRYSTAPLY_PUCT_EXPLORATION", "CRYSTAPLY_PUCT_FPU", "CRYSTAPLY_TIME_MS")
 
@@ -140,11 +148,18 @@ def storage_path(version, game):
     return f"data/{game.lower()}/{version}"
 
 
-def unique_settings(pairs):
+def unique_keys(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("Duplicate runtime setting")
+        raise ValueError("Duplicate JSON key")
     return result
+
+
+def encode_config(model, exploration, fpu, millis):
+    if millis <= 0 or not all(math.isfinite(v) and v >= 0 for v in (exploration, fpu)):
+        raise ValueError("Invalid search settings")
+    body = struct.pack("<4sffQ", b"CPS1", exploration, fpu, millis)
+    return body + struct.pack("<I", zlib.crc32(body, zlib.crc32(model)))
 
 
 def search_config(path, model):
@@ -153,7 +168,7 @@ def search_config(path, model):
         raise ValueError("Runtime file exceeds 16 KiB")
     try:
         cfg = json.loads(
-            path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_settings
+            path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_keys
         )
         if not isinstance(cfg, dict) or set(cfg) - set(PARAMS) - {"CRYSTAPLY_NN_MODEL"}:
             raise ValueError
@@ -163,18 +178,19 @@ def search_config(path, model):
         ms = str(cfg[PARAMS[2]])
         if not re.fullmatch("[1-9][0-9]{0,19}", ms):
             raise ValueError
-        if not all(math.isfinite(v) and v >= 0 for v in (exploration, fpu)):
-            raise ValueError
-        body = struct.pack("<4sffQ", b"CPS1", exploration, fpu, int(ms))
+        return encode_config(model, exploration, fpu, int(ms))
     except (KeyError, ValueError, TypeError, OverflowError, struct.error):
         raise ValueError(
             "Expected two finite nonnegative PUCT parameters and positive integer milliseconds"
         ) from None
-    return body + struct.pack("<I", zlib.crc32(body, zlib.crc32(model)))
 
 
 def validate_model(model, game):
     inspect_model(model, game.lower())
+
+
+def storage_binding(folder):
+    return DATA_PREFIX + f'Some("{folder}");'.encode()
 
 
 def storage_assets(args, source):
@@ -192,8 +208,7 @@ def storage_assets(args, source):
     validate_model(model, args.game)
     cfg = search_config(args.runtime, model)
     assets = {folder + "/model.bin": model, folder + "/search.cfg": cfg}
-    binding = f'const BOTZONE_DATA: Option<&str> = Some("{folder}");'.encode()
-    return source.replace(DATA_MARKER, binding), assets
+    return source.replace(DATA_MARKER, storage_binding(folder)), assets
 
 
 def write_assets(root, assets):
@@ -291,7 +306,7 @@ def build(args):
         raise ValueError("Tree reuse requires persistent PUCT play")
     if source.count(ENV_REUSE) != 1:
         raise ValueError("Missing or ambiguous tree reuse binding")
-    source = source.replace(ENV_REUSE, b"true" if reuse else b"false")
+    source = source.replace(ENV_REUSE, reuse_binding(reuse))
     source = configure_protocol(source, persistent)
     if len(source) > LIMIT:
         raise ValueError("Bundled source exceeds 4 MiB")

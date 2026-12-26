@@ -43,6 +43,8 @@ python -m botzone.package --game Ataxx --persistent --out build/ataxx
 
 第一条生成亚马逊棋的单次运行版，第二条生成同化棋的长时运行版。脚本会编译 `submission.rs`，实际运行并验证走法，通过后才写入 `build.json`。每次请选择新的输出目录。[打包指南](docs/botzone.md#build-a-submission)介绍了如何选择运行模式、单独存放模型和配置，以及交给发版工具的步骤。
 
+运行 `python -m botzone.verify build/ataxx` 可以[离线校验已有的包](docs/botzone.md#verify-a-submission)，并列出提交到 Botzone 所需的文件和设置。请将 `build/ataxx` 换成实际的打包目录。
+
 ## 接下来可以做什么
 
 - [运行一组本地换边对局并校验回放](docs/arena.md)，让两个棋手在同一开局下各执一次黑棋。

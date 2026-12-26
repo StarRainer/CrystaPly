@@ -54,6 +54,8 @@ jobs:
           for game in Amazons Ataxx; do
             python -S -m botzone.package --game "$game" --single-run --out "target/$game-single"
             python -S -m botzone.package --game "$game" --persistent --out "target/$game-keep"
+            python -S -m botzone.verify "target/$game-single"
+            python -S -m botzone.verify "target/$game-keep"
           done
       - name: Replay single-request and persistent games with both colors
         if: runner.os == 'Linux'
@@ -171,8 +173,12 @@ jobs:
               --model target/context/best.bin --runtime target/runtime.json --data-version ci
             python -S -m botzone.package --game Ataxx --"$mode" --out "target/neural-ataxx-$mode" \
               --model target/next/best.bin --runtime target/runtime.json --data-version ci
+            python -S -m botzone.verify "target/neural-amazons-$mode"
+            python -S -m botzone.verify "target/neural-ataxx-$mode"
           done
           python -S -m botzone.package --game Amazons --persistent --reuse-tree --out target/reuse-amazons \
             --model target/context/best.bin --runtime target/runtime.json --data-version ci
           python -S -m botzone.package --game Ataxx --persistent --reuse-tree --out target/reuse-ataxx \
             --model target/next/best.bin --runtime target/runtime.json --data-version ci
+          python -S -m botzone.verify target/reuse-amazons
+          python -S -m botzone.verify target/reuse-ataxx

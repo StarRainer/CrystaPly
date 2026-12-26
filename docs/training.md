@@ -471,19 +471,68 @@ bundle and runtime file private. The binary configuration is readable.
 
 ## Optional deployment
 
-Use a version of the separately installed Botzone Skill whose
-`deploy.py prepare --help` lists `--bundle`. The example assumes the Skill is
-installed in `.agents/skills/botzone/`. A fresh clone can skip this step.
-These commands prepare a private release directory and verify local files.
+Use [the offline verifier](botzone.md#verify-a-submission) to list the
+single Rust source and any storage files for the build above.
 
 ```sh
-python .agents/skills/botzone/scripts/deploy.py prepare --bundle build/demo-01 --name CrystaPly --visibility private --out submissions/demo-01
-python .agents/skills/botzone/scripts/deploy.py verify submissions/demo-01
+python -m botzone.verify build/demo-01
 ```
 
-The Skill reads `build.json`, verifies the files and creates `manifest.json`.
-Keep both directories. For a storage build, `ready_to_submit` remains false
-until uploaded files have been downloaded into a separate directory and
-verified with `verify submissions/demo-01 --download-dir <directory>`.
+If the Botzone Skill is installed in `.agents/skills/botzone/`, its
+`storage.py` manages account files and `bot.py` submits the single source.
+Only the platform commands need a login. Keep the local bundle and all
+receipts private.
+
+### Match storage receipts
+
+For each item in `storage`, pass `local` and `remote` to `storage.py upload`.
+The player reads `data/amazons/demo-01/model.bin` while Botzone storage uses
+`amazons/demo-01/model.bin`. The verifier supplies both paths. For the example
+build above, preview both transfers with these commands.
+
+```sh
+python .agents/skills/botzone/scripts/storage.py upload build/demo-01/data/amazons/demo-01/model.bin amazons/demo-01/model.bin
+python .agents/skills/botzone/scripts/storage.py upload build/demo-01/data/amazons/demo-01/search.cfg amazons/demo-01/search.cfg
+```
+
 All Bots on the account share [user storage](https://www.botzone.org.cn/userfiles).
-Keep old directories for previous versions and never publish the local bundle.
+Use a fresh version directory and keep old files for previous versions.
+Check the account, paths and byte counts. After approval, append
+`--apply ACCOUNT_ID` to each upload and save each JSON response as a separate
+UTF-8 file. In PowerShell, pipe the output to
+`Set-Content -Encoding utf8 artifacts/model.json` for the model and use
+`artifacts/search.json` for the configuration. Create the parent directory
+first. For existing files, `storage.py verify LOCAL REMOTE` produces a
+read-only receipt. A preview alone cannot prove that the upload took place.
+
+Replace `ACCOUNT_ID` with the expected 24-character account ID. The following
+offline command accepts the two receipts in either order.
+
+```sh
+python -m botzone.verify build/demo-01 --account ACCOUNT_ID --receipt artifacts/model.json --receipt artifacts/search.json
+```
+
+The verifier compares each receipt's `author_id`, `remote`, `bytes` and
+`sha256` with the expected account and checked bundle. It requires
+`verified=true` and rejects previews even when the same file already exists.
+An upload receipt must include `dry_run=false`. A read-only `verify` receipt
+can omit `dry_run`. Saved receipts describe past checks.
+Repeat the remote verification if the files may have changed.
+
+### Submit the source
+
+For a new Bot, use `game`, a chosen name, `language`, `protocol` and `source`
+from the verifier output in that order. Append `--persistent` only for a
+persistent build. This command previews a closed-source Bot.
+
+```sh
+python .agents/skills/botzone/scripts/bot.py create Amazons Demo rs simple build/demo-01/submission.rs --persistent
+```
+
+For an existing Bot, preview `bot.py publish BOT_ID SOURCE` and check that
+the current language, protocol, process mode and visibility match your intent.
+Submit only after approval. Compare the returned source digest with `sha256`
+and read back the version and settings with `bot.py info BOT_ID`. If a
+submission is uncertain, use the original command with `--reconcile` in
+place of `--apply ACCOUNT_ID`. Stop on a mismatch. Ladder entry is a
+separate operation.
