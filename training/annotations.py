@@ -40,17 +40,21 @@ class Decision:
         return self.game, self.index, self.phase
 
 
-def decisions(path, game, *, compact=False, dataset_id=None):
+def decisions(path, game, *, compact=False, dataset_id=None, ordered=False):
     """Keep opening moves in replay order but label only searched decisions."""
     if game == "ataxx":
         for gid, ply, played, planes, target in ataxx.turns(
-            path, compact=compact, dataset_id=dataset_id
+            path, compact=compact, dataset_id=dataset_id, ordered=ordered
         ):
             yield Decision(gid, ply, 0, played, target, planes[2].bit_count())
     elif game == "amazons":
         for gid, us, them, walls, shooter, target in records.samples(
             path, compact=compact, dataset_id=dataset_id
         ):
+            if ordered:
+                full = target.unpack() if compact else target
+                if full.actions != tuple(sorted(full.actions)):
+                    raise ValueError("Unexpected Amazons action order")
             phase = int(shooter < 64)
             index = 2 * walls.bit_count() + phase
             yield Decision(

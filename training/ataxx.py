@@ -40,7 +40,7 @@ def _entries(data):
     return zip(*ENTRY.iter_unpack(data), strict=True)
 
 
-def turns(path, *, compact=False, dataset_id=None):
+def turns(path, *, compact=False, dataset_id=None, ordered=False):
     """Replay every decision, including unlabeled moves needed for circular bans."""
     raw = read_shard(path, dataset_id)
     if raw[:8] != b"CPAX02\0\0":
@@ -82,6 +82,8 @@ def turns(path, *, compact=False, dataset_id=None):
                     raise ValueError("Incomplete Ataxx game")
                 ids, visits = _entries(raw[offset:end])
                 offset = end
+                if ordered and ids != tuple(moves):
+                    raise ValueError("Unexpected Ataxx action order")
                 if set(ids) != moves.keys() or not visits[ids.index(played)]:
                     raise ValueError("Invalid legal mask or unvisited Ataxx action")
                 outcome = (2 - black if white else black) / 2

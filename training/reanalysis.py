@@ -18,6 +18,7 @@ from .batching import (
     REMOTE,
     add_options,
     batch_report,
+    check_external,
     limits,
     remote,
     scheduler_options,
@@ -278,6 +279,7 @@ def run(args):
 
     if backend in REMOTE:
         payload, report = remote(args, model_id, command, batches[0])
+        check_external(report, len(expected), args)
         reports = [report]
     else:
         from contextlib import ExitStack

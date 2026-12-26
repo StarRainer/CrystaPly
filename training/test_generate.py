@@ -105,6 +105,40 @@ class Generation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "UCT"):
                     generate.inspect_games(path, original | {"search": "uct"})
 
+    def test_sampling_cannot_reorder_the_original_search_actions(self):
+        from training.targets import SEARCH
+        from training import records, ataxx
+
+        for game in ("amazons", "ataxx"):
+            args = self.options(game)
+            args.start = 0  # no random moves for this seed
+            info = generate.generate(args)
+            path = args.directory / "selfplay.bin"
+            data = bytearray(path.read_bytes())
+            header = (
+                records.HEADER.size
+                if game == "amazons"
+                else ataxx.GAME.size + ataxx.TURN.size
+            )
+            offset = 8 + header + SEARCH.size
+            left = data[offset : offset + 6]
+            data[offset : offset + 6] = data[offset + 6 : offset + 12]
+            data[offset + 6 : offset + 12] = left
+            path.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "action order"):
+                generate.inspect_games(
+                    path, info | dict(dataset_id=generate.digest(path))
+                )
+
+    def test_complete_windows_require_external_root_evaluations(self):
+        args = self.options(backend="cuda")
+        report = {
+            "wire": {"roots": 0},
+            "scheduler": {"evaluations": 0, "batch_sizes": {}},
+        }
+        with self.assertRaisesRegex(ValueError, "root evaluations"):
+            generate.check_external(report, 3, args)
+
     def test_old_worker_cannot_claim_batched_search(self):
         args = self.options(backend="batch-cpu")
         for raw in (

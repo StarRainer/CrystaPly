@@ -12,6 +12,7 @@ from .batching import (
     REMOTE,
     add_options,
     batch_report,
+    check_external,
     limits,
     remote,
     scheduler_options,
@@ -88,7 +89,9 @@ def inspect_games(path, info):
     next_id = info["generation_seed"]
     current = last = None
     searched = training = proved = simulations = early = 0
-    for row in decisions(path, info["game"], dataset_id=info["dataset_id"]):
+    for row in decisions(
+        path, info["game"], dataset_id=info["dataset_id"], ordered=True
+    ):
         if current != row.game:
             if row.game != next_id:
                 raise ValueError("Unexpected or missing game ID")
@@ -199,6 +202,8 @@ def generate(args):
         finished = time.perf_counter()
         info["dataset_id"] = digest(shard)
         info["stats"] = inspect_games(shard, info)
+        if args.backend in REMOTE:
+            check_external(info["report"], info["stats"]["decisions"], args)
         info["generation_seconds"] = finished - started
         info["validation_seconds"] = time.perf_counter() - finished
         record = stage / "manifest.json"

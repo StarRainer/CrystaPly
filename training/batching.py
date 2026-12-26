@@ -105,6 +105,14 @@ def batch_report(raw, args, workers):
     return report
 
 
+def check_external(report, decisions, args):
+    """Count observed root requests independently of the worker summary."""
+    if report.get("wire", {}).get("roots") != decisions:
+        raise ValueError("Missing or extra external root evaluations")
+    if decisions:
+        batch_report(json.dumps(report["scheduler"]), args, 1)
+
+
 def scheduler_options(args):
     if args.backend == "cpu":
         return None
