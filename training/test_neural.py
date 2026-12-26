@@ -14,10 +14,34 @@ if HAS_ARRAYS:
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
 class RecordTests(unittest.TestCase):
-    def test_search_metadata_preserves_the_move_shot_perspective(self):
+    def test_versions_produce_identical_training_arrays_after_proof_correction(self):
         us, them = 15, 15 << 60
         walls = (2**64 - 1) ^ (us | them | (1 << 8))
-        raw = (
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "old.bin"
+            current = Path(tmp) / "new.bin"
+            legacy.write_bytes(
+                b"CPAZ01\0\0"
+                + records.HEADER.pack(17, us, them, walls, 64, 1, 2, 1)
+                + records.ENTRY.pack(0, 8, 1)
+                + records.ENTRY.pack(1, 8, 0)
+                + records.HEADER.pack(17, 270, them, walls, 8, 1, 1, 0)
+                + records.ENTRY.pack(64, 0, 6)
+            )
+            current.write_bytes(self.search_game())
+            with (
+                np.load(records.make_cache(legacy)) as before,
+                np.load(records.make_cache(current)) as after,
+            ):
+                for field in before.files:
+                    np.testing.assert_array_equal(before[field], after[field], strict=True)
+
+    @staticmethod
+    def search_game():
+        # The only free square is 8. Move there, then shoot back to square 0.
+        us, them = 15, 15 << 60
+        walls = (2**64 - 1) ^ (us | them | (1 << 8))
+        return (
             b"CPAZ02\0\0"
             + records.HEADER_V2.pack(17, us, them, walls, 64, 1, 8, 2)
             + SEARCH.pack(1, 12, Proof.WIN, 8)
@@ -27,6 +51,11 @@ class RecordTests(unittest.TestCase):
             + SEARCH.pack(0, 6, Proof.UNKNOWN, 4096)
             + records.ENTRY.pack(64, 0, 6)
         )
+
+    def test_search_metadata_preserves_the_move_shot_perspective(self):
+        us, them = 15, 15 << 60
+        walls = (2**64 - 1) ^ (us | them | (1 << 8))
+        raw = self.search_game()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "games.bin"
             path.write_bytes(raw)

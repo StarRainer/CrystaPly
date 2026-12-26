@@ -22,14 +22,16 @@ def game(number, result=2, *, search=False):
         actions = rules.legal(rules.features(us, them), None, False)
         played = rules.index(src, dst)
         data.extend(ax.TURN.pack(played, len(actions)))
+        other = None
         if search:
             won = src is None
             data.extend(
                 SEARCH.pack(float(won), 8, Proof.WIN if won else Proof.UNKNOWN, played)
             )
-            other = next(a for a in actions if a != played)
+            if won:
+                other = next(a for a in actions if a != played)
         for index in actions:
-            count = 3 if search and index == other else int(index == played)
+            count = 3 if index == other else int(index == played)
             data.extend(ax.ENTRY.pack(index, count))
         us, them = them, us | (1 << dst)
         if src is not None:
@@ -124,10 +126,15 @@ class AtaxxTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "games.bin"
-            path.write_bytes(b"CPAX01\0\0" + game(0) + game(1))
-            data = Shards([path], torch.device("cpu"), game="ataxx")
+            current = Path(tmp) / "current.bin"
+            path.write_bytes(b"CPAX01\0\0" + game(0))
+            current.write_bytes(b"CPAX02\0\0" + game(1, search=True))
+            data = Shards([path, current], torch.device("cpu"), game="ataxx")
             self.assertEqual(data.valid.tolist(), list(range(5)))
             self.assertEqual(data.train.tolist(), list(range(5, 10)))
+            torch.testing.assert_close(
+                data.batch(data.valid, 0), data.batch(data.train, 0)
+            )
             x, ids, pad, target, *_ = data.batch(data.train, 3)
             self.assertEqual(x.shape, (5, 8, 7, 7))
             self.assertEqual(target.sum(1).tolist(), [1] * 5)
