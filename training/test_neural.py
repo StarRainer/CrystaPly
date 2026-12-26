@@ -9,10 +9,42 @@ HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
 if HAS_ARRAYS:
     import numpy as np
     from training import records
+    from training.targets import SEARCH, Proof
 
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
 class RecordTests(unittest.TestCase):
+    def test_search_metadata_preserves_the_move_shot_perspective(self):
+        us, them = 15, 15 << 60
+        walls = (2**64 - 1) ^ (us | them | (1 << 8))
+        raw = (
+            b"CPAZ02\0\0"
+            + records.HEADER_V2.pack(17, us, them, walls, 64, 1, 8, 2)
+            + SEARCH.pack(1, 12, Proof.WIN, 8)
+            + records.ENTRY.pack(0, 8, 1)
+            + records.ENTRY.pack(1, 8, 5)
+            + records.HEADER_V2.pack(17, 270, them, walls, 8, 1, 4096, 1)
+            + SEARCH.pack(0, 6, Proof.UNKNOWN, 4096)
+            + records.ENTRY.pack(64, 0, 6)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "games.bin"
+            path.write_bytes(raw)
+            move, shot = [row[-1] for row in records.samples(path)]
+            self.assertEqual((move.outcome, shot.outcome), (1, 1))
+            self.assertEqual((move.budget, shot.budget), (12, 6))
+            self.assertEqual(move.visits, (1, 5))
+            self.assertEqual(move.policy_counts, (1, 0))
+            self.assertEqual(shot.played_action, 4096)
+            self.assertEqual(shot.proof, Proof.UNKNOWN)
+            with np.load(records.make_cache(path)) as data:
+                self.assertEqual(data["weights"][0, :2].tolist(), [1, 0])
+                self.assertEqual(data["estimates"].tolist(), [1, 0])
+            for cut in (9, 8 + records.HEADER_V2.size + 1, len(raw) - 1):
+                path.write_bytes(raw[:cut])
+                with self.assertRaises(ValueError):
+                    list(records.samples(path))
+
     def test_arrival_maps_distinguish_ties_from_separate_rooms(self):
         # First row is a corridor from a1 to g1. Both queens reach the
         # center directly, but kings reach their own halves first.
@@ -89,6 +121,10 @@ class RecordTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=".") as tmp:
             path = Path(tmp) / "game.bin"
             path.write_bytes(raw)
+            old = next(records.samples(path))[-1]
+            self.assertEqual(old.root_value, 0)
+            self.assertIsNone(old.played_action)
+            self.assertIsNone(old.visits)
             with np.load(records.make_cache(path)) as data:
                 self.assertEqual(data["games"].tolist(), [17, 17])
                 self.assertEqual(data["outcome"].tolist(), [1, 1])

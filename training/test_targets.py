@@ -1,0 +1,43 @@
+"""Search evidence and labels must remain distinct across shard versions."""
+
+import unittest
+
+from training.targets import Proof, Target
+
+
+class TargetTests(unittest.TestCase):
+    def test_only_a_proven_win_or_draw_overrides_the_policy(self):
+        for proof, value, policy in [
+            (Proof.WIN, 1, (0, 1)),
+            (Proof.DRAW, 0, (0, 1)),
+            (Proof.LOSS, -1, (7, 1)),
+            (Proof.UNKNOWN, 0, (7, 1)),
+        ]:
+            with self.subTest(proof=proof):
+                target = Target.from_search(
+                    (4, 5), (7, 1), 0.5, 5, (value, 12, proof, 5)
+                )
+                self.assertEqual(target.proof, proof)
+                self.assertEqual(target.policy_counts, policy)
+                self.assertEqual(target.visits, (7, 1))
+                self.assertEqual(target.outcome, 0.5)
+
+    def test_recommendation_does_not_override_a_sampled_action(self):
+        # A limited search may prefer an unvisited action to a known loss.
+        target = Target.from_search((4, 5), (1, 0), 0, 4, (-0.5, 1, 2, 5))
+        self.assertEqual(target.best_action, 5)
+        self.assertEqual(target.played_action, 4)
+        self.assertEqual(target.policy_counts, (1, 0))
+
+    def test_reject_inconsistent_search_metadata(self):
+        for metadata in [
+            (float("nan"), 8, 2, 5),
+            (1.1, 8, 2, 5),
+            (0, 8, 1, 5),  # win with a zero root value
+            (0, 7, 2, 5),  # more visits than requested
+            (0, 8, 3, 5),  # unknown proof code
+            (0, 8, 2, 6),  # illegal recommendation
+            (1, 8, 1, 4),  # forced action was not played
+        ]:
+            with self.subTest(metadata=metadata), self.assertRaises(ValueError):
+                Target.from_search((4, 5), (7, 1), 1, 5, metadata)

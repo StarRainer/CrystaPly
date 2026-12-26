@@ -1,0 +1,62 @@
+"""Search evidence and default labels, always from the root player's perspective."""
+
+from dataclasses import dataclass
+from enum import IntEnum
+import struct
+
+# Shared with training/targets.rs. Action IDs use the game's policy encoding.
+SEARCH = struct.Struct("<fIbH")
+
+
+class Proof(IntEnum):
+    LOSS = -1
+    DRAW = 0
+    WIN = 1
+    UNKNOWN = 2
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    """A decision and its terminal label. Missing v1 evidence stays None.
+
+    policy_counts are the weights before normalization. Only visits represent
+    the original search, since v1 could overwrite counts with a proof.
+    """
+
+    actions: tuple[int, ...]
+    policy_counts: tuple[int, ...]
+    outcome: float
+    played_action: int | None
+    root_value: float | None
+    visits: tuple[int, ...] | None = None
+    budget: int | None = None
+    proof: Proof | None = None
+    best_action: int | None = None
+
+    @classmethod
+    def from_search(cls, actions, visits, outcome, played, metadata):
+        """Rebuild the original supervision without changing the search record."""
+        value, budget, code, best = metadata
+        proof = Proof(code)
+        if not -1 <= value <= 1 or (proof != Proof.UNKNOWN and value != proof):
+            raise ValueError("Invalid root value or inconsistent proof")
+        if not 0 < sum(visits) <= budget:
+            raise ValueError("Invalid simulation count or budget")
+        if (
+            best not in actions
+            or played not in actions
+            or not visits[actions.index(played)]
+        ):
+            raise ValueError("Invalid search recommendation or played action")
+        if proof in (Proof.WIN, Proof.DRAW):
+            if played != best:
+                raise ValueError("Played action disagrees with the proven choice")
+            policy = tuple(int(action == best) for action in actions)
+        else:
+            policy = visits
+        return cls(actions, policy, outcome, played, value, visits, budget, proof, best)
+
+
+def policy_weights(counts):
+    """Normalize padded rows after applying proof corrections."""
+    return (counts / counts.sum(axis=1, keepdims=True)).astype("float16")

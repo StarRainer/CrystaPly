@@ -6,7 +6,10 @@ from pathlib import Path
 
 import numpy as np
 
+from .targets import SEARCH, Proof, Target, policy_weights
+
 HEADER = struct.Struct("<QQQQBBHf")
+HEADER_V2 = struct.Struct("<QQQQBBHH")
 ENTRY = struct.Struct("<BBI")
 SIDE = 8
 MAX_ACTIONS = 108
@@ -31,26 +34,39 @@ def ray_masks():
     return tuple(masks)
 
 
-def records(path):
+def samples(path):
+    """Yield game, current board planes, shooter and the full training target."""
     raw = memoryview(Path(path).read_bytes())
-    if raw[:8] != b"CPAZ01\0\0":
+    v2 = raw[:8] == b"CPAZ02\0\0"
+    if not v2 and raw[:8] != b"CPAZ01\0\0":
         raise ValueError("Unknown shard format")
     pos = 8
     rays = ray_masks()
     while pos < len(raw):
-        if pos + HEADER.size > len(raw):
-            raise ValueError("Truncated record header")
-        game, us, them, walls, shooter, outcome, count, estimate = HEADER.unpack_from(
-            raw, pos
-        )
-        pos += HEADER.size
+        if v2:
+            if pos + HEADER_V2.size + SEARCH.size > len(raw):
+                raise ValueError("Truncated search header")
+            game, us, them, walls, shooter, outcome, played, count = (
+                HEADER_V2.unpack_from(raw, pos)
+            )
+            pos += HEADER_V2.size
+            metadata = SEARCH.unpack_from(raw, pos)
+            pos += SEARCH.size
+        else:
+            if pos + HEADER.size > len(raw):
+                raise ValueError("Truncated record header")
+            game, us, them, walls, shooter, outcome, count, estimate = (
+                HEADER.unpack_from(raw, pos)
+            )
+            pos += HEADER.size
+            if not -1.001 <= estimate <= 1.001:
+                raise ValueError("Invalid root estimate")
         end = pos + ENTRY.size * count
         if (
             not 1 <= count <= MAX_ACTIONS
             or end > len(raw)
             or shooter > 64
             or outcome > 1
-            or not -1.001 <= estimate <= 1.001
         ):
             raise ValueError("Invalid record header")
         if (
@@ -75,8 +91,32 @@ def records(path):
             counts.append(visits)
         if not sum(counts) or len(set(ids)) != len(ids):
             raise ValueError("Missing visits or duplicate moves")
-        yield game, us, them, walls, shooter, outcome, estimate, ids, counts
+        if v2:
+            target = Target.from_search(
+                tuple(ids), tuple(counts), outcome, played, metadata
+            )
+            if target.proof == Proof.DRAW:
+                raise ValueError("Amazons cannot end in a draw")
+        else:
+            target = Target(tuple(ids), tuple(counts), outcome, None, estimate)
+        yield game, us, them, walls, shooter, target
         pos = end
+
+
+def records(path):
+    """Keep the v1 training interface for either shard version."""
+    for game, us, them, walls, shooter, target in samples(path):
+        yield (
+            game,
+            us,
+            them,
+            walls,
+            shooter,
+            target.outcome,
+            target.root_value,
+            list(target.actions),
+            list(target.policy_counts),
+        )
 
 
 def reach(bits, free):
@@ -133,7 +173,7 @@ def make_cache(path):
     )
     ids = np.frombuffer(ids, dtype="<u2").reshape(-1, MAX_ACTIONS)
     counts = np.frombuffer(counts, dtype="<u4").reshape(-1, MAX_ACTIONS)
-    weights = (counts / counts.sum(axis=1, keepdims=True)).astype(np.float16)
+    weights = policy_weights(counts)
     with cache.with_suffix(".tmp").open("wb") as f:
         np.savez(
             f,
