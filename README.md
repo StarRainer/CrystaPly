@@ -58,6 +58,10 @@ The builder compiles `submission.rs` and runs the player before writing
 guide](docs/botzone.md#build-a-submission) for process modes, private model
 files and optional handoff to a deployment tool.
 
+To [verify an existing build](docs/botzone.md#verify-a-submission) and list
+the files and settings for Botzone, run `python -m botzone.verify build/ataxx`
+or replace `build/ataxx` with the directory you built.
+
 ## Next steps
 
 - [Play a local match and check the replay](docs/arena.md). Try a pair of games with colors swapped.

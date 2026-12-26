@@ -46,6 +46,38 @@ establish compatibility with the local protocol. They do not measure strength
 or upload files. See [optional deployment](training.md#optional-deployment)
 for the handoff.
 
+## Verify a submission
+
+Run the verifier on an existing build directory before passing it to a
+deployment tool. Pick the directory you built in the previous step.
+
+```sh
+python -m botzone.verify build/ataxx
+```
+
+The [verifier](../botzone/verify.py) reads `build.json` and checks the source
+size, SHA-256, game, process mode, tree reuse and storage path. For a neural
+build it also checks both files' sizes and digests, the model format and the
+configuration checksum bound to that model. Older builds without a tree reuse
+setting work as long as the source also predates that setting.
+
+On success, stdout contains one JSON object. Use `source` for the absolute
+path to the Rust file, `sha256` for its digest, and `game`, `language`,
+`protocol` and `persistent` for the Bot settings. Each `storage` item pairs
+a local path with a remote name relative to the account's storage root.
+Check `storage_status` before continuing.
+
+| Status | Meaning |
+| --- | --- |
+| `not_required` | This build needs no account files. |
+| `not_checked` | Local files passed. [Check storage receipts](training.md#match-storage-receipts) before submission. |
+| `receipts_matched` | Saved receipts match the expected account and both files. |
+
+A mismatch exits with a nonzero status and writes an error to stderr.
+The command works offline without a Skill or Rust installation. It checks
+consistency with the local manifest. It cannot authenticate the bundle,
+recheck remote files or submit a Bot.
+
 ## Example
 
 The first line is the player's round number `n`. The next `2n − 1` lines
