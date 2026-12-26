@@ -86,6 +86,30 @@ checkout revision and digests of the generator, model and shard. Generation
 replays every game before publishing the directory. An interrupted run leaves
 the destination available for a fresh attempt. Existing runs are never replaced.
 
+For native CPU PUCT self-play, add `--reuse-tree` to follow the actual
+sampled action after each decision. This is opt-in and works with multiple
+workers. Amazons requires a neural model and can inherit both the move and
+shot subtrees. Ataxx also supports its built-in evaluator and compares the
+full repetition history. Each game starts with a fresh session. UCT and
+batched backends reject the switch. The Botzone player has its own
+[process and tree settings](botzone.md#persistent-play).
+
+A sampled child with `h` visits has already completed `h - 1` child
+simulations. Only the remaining work counts against the next decision's
+fixed total. A missing, incomplete or oversized subtree triggers a fresh
+search. This also covers a smaller shooting budget or a return to the base
+budget after `--deepen`. Search proofs can still stop early.
+
+For an A/B check, generate two separate directories with identical seeds,
+model, generator and sampling options, enabling reuse in just one. Compare
+`dataset_id` to require byte-identical shards before comparing generation
+times. The native PUCT manifest reports `hits` (including expanded roots
+with zero child visits), `over_budget`, `inherited` child visits, newly
+performed `simulations` and actual `evaluations` under `report`.
+The complete training distributions include both old and new visits.
+Their total, `stats.simulations`, must equal `report.inherited` plus
+`report.simulations`. The generator checks this before publishing.
+
 Neural generation supports the same batching switches as reanalysis below.
 Use one worker for a batched generator. For example, append
 `--model checkpoints/demo/best.bin --backend batch-cpu --batch-size 8

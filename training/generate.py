@@ -10,7 +10,7 @@ import time
 
 from .batching import (
     REMOTE,
-    add_options,
+    add_options as add_batch_options,
     check_external,
     check_scheduler,
     limits,
@@ -20,6 +20,15 @@ from .batching import (
 from .publish import publish
 
 MAGIC = {"ataxx": b"CPAX02\0\0", "amazons": b"CPAZ02\0\0"}
+
+
+def add_options(parser):
+    add_batch_options(parser)
+    parser.add_argument(
+        "--reuse-tree",
+        action="store_true",
+        help="inherit the sampled subtree in native CPU PUCT self-play",
+    )
 
 
 def digest(path):
@@ -80,6 +89,37 @@ def game_windows(args):
     )
 
 
+def check_native(
+    report, reuse, decisions, simulations, opportunities, overshoots, available
+):
+    """Bound inherited work using consecutive sampled edges in the actual shard."""
+    fields = (
+        "decisions",
+        "hits",
+        "over_budget",
+        "inherited",
+        "simulations",
+        "evaluations",
+    )
+    if not isinstance(report, dict) or any(
+        type(report.get(key)) is not int or report[key] < 0 for key in fields
+    ):
+        raise ValueError("Missing native search accounting")
+    fresh = decisions - report["hits"]
+    if (
+        report.get("reuse_tree") is not reuse
+        or report["decisions"] != decisions
+        or report["hits"] > opportunities
+        or report["over_budget"] > overshoots
+        or report["inherited"] > available
+        or (not report["hits"] and report["inherited"])
+        or (not reuse and (report["hits"] or report["over_budget"]))
+        or report["simulations"] + report["inherited"] != simulations
+        or not fresh <= report["evaluations"] <= fresh + report["simulations"]
+    ):
+        raise ValueError("Inconsistent native search accounting")
+
+
 def inspect_games(path, info):
     """Replay every move and verify the complete ordered range before publishing."""
     from .annotations import decisions
@@ -89,6 +129,8 @@ def inspect_games(path, info):
     next_id = info["generation_seed"]
     current = last = None
     searched = training = proved = simulations = early = 0
+    reuse = info.get("reuse_tree", False)
+    opportunities = overshoots = available = 0
     for row in decisions(
         path, info["game"], dataset_id=info["dataset_id"], ordered=True
     ):
@@ -97,10 +139,20 @@ def inspect_games(path, info):
                 raise ValueError("Unexpected or missing game ID")
             if last:
                 last.check_terminal(require_win_proof=info["search"] == "puct")
+            last = None
             schedule = Schedule(row, info)
             current = row.game
             next_id += 1
         schedule.check(row)
+        if reuse and last is not None and row.target is not None:
+            # The first visit expands the child. Only later visits can
+            # contribute to the next target's action distribution.
+            inherited = last.visits[last.actions.index(last.played_action)] - 1
+            if inherited > row.target.budget:
+                overshoots += 1
+            else:
+                opportunities += 1
+                available += inherited
         last = row.target
         if row.target is None:
             continue
@@ -117,6 +169,16 @@ def inspect_games(path, info):
         raise ValueError("Missing final game")
     if info["search"] == "puct" and early:
         raise ValueError("Unproven self-play decision stopped before its budget")
+    if reuse or (info.get("backend") == "cpu" and info.get("report")):
+        check_native(
+            info.get("report"),
+            reuse,
+            searched,
+            simulations,
+            opportunities,
+            overshoots,
+            available,
+        )
     return dict(
         decisions=searched,
         training=training,
@@ -138,8 +200,13 @@ def run_generator(args, cmd, info):
         cmd.extend(["--batch-cpu", *limits(args, 1)])
         result = subprocess.run(cmd, check=True, stderr=subprocess.PIPE)
         return {"scheduler": json.loads(result.stderr)}
-    subprocess.run(cmd, check=True)
-    return {}
+    if info["reuse_tree"]:
+        cmd.append("--reuse-tree")
+    result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE)
+    if not result.stdout and not info["reuse_tree"]:
+        # UCT and older native generators have no search report.
+        return {}
+    return json.loads(result.stdout)
 
 
 def generate(args):
@@ -165,9 +232,12 @@ def generate(args):
         games=args.games,
         visits=args.visits,
         workers=args.workers,
+        reuse_tree=args.reuse_tree,
         deepen=args.deepen,
         sharpen=args.sharpen,
     )
+    if args.reuse_tree and (args.backend != "cpu" or info["search"] != "puct"):
+        raise ValueError("Tree reuse requires native CPU PUCT self-play")
     if args.backend != "cpu":
         limits(args, 1)
         if not model or args.workers != 1:
