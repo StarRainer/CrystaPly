@@ -4,9 +4,11 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
+import hashlib
 import json
 from pathlib import Path
 import random
+import struct
 import subprocess
 import time
 
@@ -110,8 +112,25 @@ def compare(expected, results, factor, verify):
     )
 
 
+def workload_digest(expected, factor):
+    """Identify the same work across different scheduling and output orders."""
+    digest = hashlib.sha256()
+    for gid, index, phase in sorted(expected):
+        budget = expected[gid, index, phase].budget * factor
+        digest.update(struct.pack("<QHBI", gid, index, phase, budget))
+    return digest.hexdigest()
+
+
 def run(args):
-    start = time.monotonic()
+    start = previous = time.perf_counter()
+    stages = {}
+
+    def mark(stage):
+        nonlocal previous
+        now = time.perf_counter()
+        stages[stage] = now - previous
+        previous = now
+
     path = args.directory / "selfplay.bin"
     if args.factor < 1 or not 1 <= args.workers <= 256:
         raise ValueError("Expected a positive factor and 1 to 256 workers")
@@ -123,6 +142,7 @@ def run(args):
         raise FileExistsError(args.output)
     worker = args.worker.resolve(strict=True)
     worker_id = digest(worker)
+    mark("inputs")
     selected = select(
         decisions(path, args.game),
         args.samples,
@@ -130,7 +150,10 @@ def run(args):
         args.seed,
         args.per_game,
     )
+    mark("sample")
     expected, batches = requests(path, args.game, selected, args.factor, args.workers)
+    workload_id = workload_digest(expected, args.factor)
+    mark("prepare")
 
     def compute(batch):
         return subprocess.run(
@@ -139,8 +162,10 @@ def run(args):
 
     with ThreadPoolExecutor(max_workers=len(batches)) as pool:
         payload = b"".join(pool.map(compute, batches))
+    mark("search")
     results = decode(payload, args.game)
     stats = compare(expected, results, args.factor, args.verify)
+    mark("compare")
     if (
         model_id != digest(args.model)
         or worker_id != digest(worker)
@@ -153,6 +178,8 @@ def run(args):
         model_id=model_id,
         search="puct",
         worker_id=worker_id,
+        workload_id=workload_id,
+        workers=args.workers,
         engine_commit=revision(),
         factor=args.factor,
         seed=args.seed,
@@ -162,13 +189,23 @@ def run(args):
         verified=args.verify,
         **stats,
     )
+    mark("provenance")
     # Check proofs along the original trajectory before publishing any results.
     for _ in aligned(path, args.game, info, results):
         pass
+    mark("align")
     save(args.output, info, payload)
-    print(
-        json.dumps(dict(rows=len(results), seconds=time.monotonic() - start, **stats))
+    mark("save")
+    seconds = previous - start
+    report = dict(
+        rows=len(results),
+        seconds=seconds,
+        decisions_per_second=len(results) / seconds,
+        stages=stages,
+        **info,
     )
+    print(json.dumps(report))
+    return report
 
 
 if __name__ == "__main__":

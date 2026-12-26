@@ -166,6 +166,13 @@ Windows executable paths need the `.exe` suffix.
   For a new teacher, omit `--verify`. The report includes actual simulations,
   changed recommendations, proofs and search time summed across workers.
   A changed choice can be equally good or worse. Test strength with side swaps.
+  Use the JSON `stages` for wall time by phase and `workload_id` to match
+  sampled keys and budgets across worker counts. Time the full command
+  externally to include Python startup. Keep the inputs and model fixed.
+  Run `python -m training.compare_search baseline.bin candidate.bin --exact`
+  on two outputs to check ordered actions, visits, values, proofs and choices.
+  Omit `--exact` to measure changes in the visit distributions and proofs.
+  Mismatched input, model, budgets, masks or contradictory proofs fail either way.
 - Repeat `--reanalysis` for disjoint input shards, with at most one file
   per shard. The trainer checks the checksum, shard digest, game ID, absolute
   decision index, phase, legal actions, budgets and proof compatibility.

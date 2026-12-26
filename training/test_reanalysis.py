@@ -18,6 +18,7 @@ if HAS_ARRAYS:
         test_ataxx,
         test_neural,
     )
+    from training.compare_search import compare_search
     from training.generate import generate
     from training.targets import SEARCH, Proof
 
@@ -73,6 +74,38 @@ class ReanalysisTests(unittest.TestCase):
         for raw in (reply(proof=-1), reply(actions=(72, 9))):
             with self.assertRaises(ValueError):
                 reanalysis.compare(expected, ann.decode(raw, "amazons"), 2, False)
+
+    def test_matched_search_comparison(self):
+        meta = dict(
+            game="amazons", factor=2, dataset_id="shard", model_id="net", count=1
+        )
+        ann.save(self.output, meta, reply())
+        identical = compare_search(self.output, self.output)
+        self.assertEqual(identical["different"], 0)
+        other = self.output.with_name("other.bin")
+        ann.save(other, meta, reply(actions=(8, 72)))
+        report = compare_search(self.output, other)
+        self.assertEqual(report["mean_tv"], 0.5)
+        self.assertEqual(report["choice_fraction"], 1)
+        win, loss = [self.path.with_name(name) for name in ("win", "loss")]
+        ann.save(win, meta, reply(proof=1))
+        ann.save(loss, meta, reply(proof=-1))
+        self.assertEqual(compare_search(other, win)["gained"], 1)
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            compare_search(win, loss)
+        different = self.output.with_name("different.bin")
+        ann.save(different, dict(meta, model_id="new"), reply())
+        with self.assertRaisesRegex(ValueError, "model_id"):
+            compare_search(self.output, different)
+
+    def test_workload_binds_budget_and_phase_but_ignores_order(self):
+        rows = {d.key: d.target for d in ann.decisions(self.path, "amazons")}
+        identify = reanalysis.workload_digest
+        self.assertEqual(identify(rows, 1), identify(dict(reversed(rows.items())), 1))
+        self.assertNotEqual(identify(rows, 1), identify(rows, 2))
+        changed = rows.copy()
+        changed[17, 111, 0] = changed.pop((17, 111, 1))
+        self.assertNotEqual(identify(rows, 1), identify(changed, 1))
 
     def test_invalid_worker_replies(self):
         for raw in (
