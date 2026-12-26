@@ -208,6 +208,16 @@ def workload_digest(expected, factor):
 
 
 def run(args):
+    if not getattr(args, "trace_only", False):
+        return _run(args)
+    if args.backend not in REMOTE or args.output.suffix != ".bin":
+        raise ValueError("Trace capture requires external inference and a .bin output")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as directory:
+        return _run(args, trace=Path(directory) / "leaves.bin")
+
+
+def _run(args, trace=None):
     start = previous = time.perf_counter()
     stages = {}
 
@@ -278,7 +288,7 @@ def run(args):
         return json.loads(result.stderr) if result.stderr else {}
 
     if backend in REMOTE:
-        payload, report = remote(args, model_id, command, batches[0])
+        payload, report = remote(args, model_id, command, batches[0], trace=trace)
         check_external(report, len(expected), args)
         reports = [report]
     else:
@@ -339,10 +349,17 @@ def run(args):
     for _ in match_replay(replay, args.factor, results, expected):
         pass
     mark("align")
-    save(args.output, info, payload, verify_inputs=verify_inputs)
+    if trace is None:
+        save(args.output, info, payload, verify_inputs=verify_inputs)
+    else:
+        from .leaf_trace import seal
+
+        verify_inputs()
+        seal(trace, args.output, info)
     mark("save")
     seconds = previous - start
     report = dict(
+        trace_only=trace is not None,
         rows=len(results),
         seconds=seconds,
         decisions_per_second=len(results) / seconds,
@@ -376,6 +393,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--verify", action="store_true", help="require exact one-times reproduction"
+    )
+    parser.add_argument(
+        "--trace-only",
+        action="store_true",
+        help="save only a private leaf replay instead of training annotations",
     )
     add_options(parser)
     run(parser.parse_args())

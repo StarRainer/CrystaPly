@@ -70,6 +70,36 @@ class ExportTests(unittest.TestCase):
                         np.testing.assert_allclose(got, wanted[s], atol=2e-6)
                     self.assertEqual(runner.report()["padding"], 3)
 
+    def test_two_slots_reverse_completion_and_reuse(self):
+        from training.leaf_trace import load_trace
+        from training.test_leaf_trace import write_sample
+        from training.wire import Batch, Layout
+
+        for game in ("ataxx", "amazons"):
+            path = self.path.with_name(game)
+            model = write_sample(path, game)
+            _, requests = load_trace(path, model)
+            layout = Layout.inspect(model, game)
+            batches = [
+                Batch.parse(item.frame, layout, i, 2)
+                for i, item in enumerate(requests, 1)
+            ]
+            runner = Inference(model, game, "torch-cpu", 2)
+            runner.prewarm([1, 2], 2)
+            runner.submit(batches[0], 0)
+            with self.assertRaisesRegex(ValueError, "Unavailable"):
+                runner.submit(batches[1], 0)
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                runner.prewarm([1], 1)
+            runner.submit(batches[1], 1)
+            requests[1].check(runner.finish(1))
+            with self.assertRaisesRegex(ValueError, "pending"):
+                runner.finish(1)
+            requests[0].check(runner.finish(0))
+            requests[2].check(runner.evaluate(batches[2]))
+            self.assertEqual(runner.report()["rows"], 4)
+            self.assertEqual(runner.report()["padding"], 2)
+
     def test_reject_invalid_jump_duplicate_and_misplaced_padding(self):
         export(Net(16, 1, 8, game="ataxx"), self.path)
         runner = Inference(self.path.read_bytes(), "ataxx", "torch-cpu", 1)
@@ -79,6 +109,25 @@ class ExportTests(unittest.TestCase):
                     np.zeros((1, 8), dtype=np.uint64),
                     np.array([actions], dtype=np.uint16),
                 )
+
+    def test_projection_marks_are_row_local_and_reset_on_reuse(self):
+        from training.test_wire import weights
+
+        for game in ("ataxx", "amazons"):
+            runner = Inference(weights(game), game, "torch-cpu", 3)
+            high = int(np.flatnonzero(runner.valid_id[:-1])[-1])
+            ids = np.array(
+                [[1, high, 7, 2], [high, 1, runner.pad, runner.pad], [1, 7, 2, high]],
+                dtype=np.uint16,
+            )
+            masks = np.zeros((3, 8), dtype=np.uint64)
+            for i in range(3):
+                bad = ids.copy()
+                bad[i, 1] = bad[i, 0]
+                with self.assertRaisesRegex(ValueError, "projection"):
+                    runner.predict(masks, bad)
+                _, actual = runner.predict(masks[: i + 1], ids[: i + 1])
+                np.testing.assert_array_equal(actual, ids[: i + 1])
 
     def test_reject_malformed_weights_and_masks(self):
         export(Net(16, 1, 8), self.path)

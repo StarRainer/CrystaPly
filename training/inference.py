@@ -69,10 +69,17 @@ class Slot:
             (n, runner.columns + 5), dtype=torch.int32, pin_memory=cuda
         )
         self.echo = torch.empty((n, runner.columns), dtype=torch.int16, pin_memory=cuda)
+        # These arrays share pinned storage for the entire lifetime of the slot.
+        self.planes = self.plane_host.numpy()
+        self.actions = self.id_host.numpy()
+        self.results = self.host.numpy()
+        self.projected_ids = self.echo.numpy().view("<u2")
         self.masks = self.plane_host.to(runner.device, copy=True)
         self.ids = self.id_host.to(runner.device, copy=True)
         if cuda:
-            self.events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+            self.events = [torch.cuda.Event(enable_timing=True) for _ in range(6)]
+            self.uploaded = torch.cuda.Event()
+            self.computed = torch.cuda.Event()
             self.done = torch.cuda.Event()
         if runner.graph:
             stream = torch.cuda.Stream()
@@ -100,53 +107,90 @@ class Slot:
             (token, values, scores.view(torch.int32)), dim=1
         ), self.ids.short()
 
-    def run(self, masks, ids, tokens):
+    def submit(self, masks, ids, tokens):
         r = self.runner
         count, width = ids.shape
         # Copy only real rows from the wire. Clear every unused cell before
         # replaying a graph that previously held a larger request.
-        self.plane_host.numpy()[:count, : r.inputs] = masks.view(np.int64)
-        self.plane_host.numpy()[:count, r.inputs :] = (
-            tokens if tokens is not None else 0
-        )
-        self.plane_host.numpy()[count:] = 0
-        host_ids = self.id_host.numpy()
-        host_ids.fill(r.pad)
-        host_ids[:count, :width] = ids
-        cuda = r.device.type == "cuda"
-        profile = cuda and r.profile
-        if profile:
+        self.planes[:count, : r.inputs] = masks.view(np.int64)
+        self.planes[:count, r.inputs :] = tokens if tokens is not None else 0
+        self.planes[count:] = 0
+        self.actions[:count, :width] = ids
+        self.actions[:count, width:] = r.pad
+        self.actions[count:] = r.pad
+        self.shape = count, width
+        if r.streams is None:
+            self._upload()
+            self._download(*self._compute())
+            return
+        # Each graph owns its allocations. Only the read-only weights and the
+        # three streams are shared. The next slot may upload during this graph.
+        upload, compute, download = r.streams
+        previous = torch.cuda.current_stream()
+        try:
+            torch.cuda.set_stream(upload)
+            self._upload()
+            self.uploaded.record(upload)
+            torch.cuda.set_stream(compute)
+            compute.wait_event(self.uploaded)
+            predictions = self._compute()
+            self.computed.record(compute)
+            torch.cuda.set_stream(download)
+            download.wait_event(self.computed)
+            self._download(*predictions)
+        finally:
+            torch.cuda.set_stream(previous)
+
+    def _upload(self):
+        cuda = self.runner.device.type == "cuda"
+        if cuda and self.runner.profile:
             self.events[0].record()
         self.masks.copy_(self.plane_host, non_blocking=cuda)
         self.ids.copy_(self.id_host, non_blocking=cuda)
-        if profile:
+        if cuda and self.runner.profile:
             self.events[1].record()
-        if self.graph is None:
-            output, projected = self.forward()
-        else:
-            self.graph.replay()
-            output, projected = self.output, self.projected
+
+    def _compute(self):
+        profile = self.runner.profile and self.runner.device.type == "cuda"
         if profile:
             self.events[2].record()
+        if self.graph is None:
+            result = self.forward()
+        else:
+            self.graph.replay()
+            result = self.output, self.projected
+        if profile:
+            self.events[3].record()
+        return result
+
+    def _download(self, output, projected):
+        cuda = self.runner.device.type == "cuda"
+        if cuda and self.runner.profile:
+            self.events[4].record()
         self.host.copy_(output, non_blocking=cuda)
         self.echo.copy_(projected, non_blocking=cuda)
         if cuda:
-            if profile:
-                self.events[3].record()
+            if self.runner.profile:
+                self.events[5].record()
             self.done.record()
+
+    def finish(self):
+        count, width = self.shape
+        if self.runner.device.type == "cuda":
             self.done.synchronize()
-            if profile:
+            if self.runner.profile:
                 for i, name in enumerate(("upload", "forward", "download")):
-                    r.timings[name] += (
-                        self.events[i].elapsed_time(self.events[i + 1]) / 1000
+                    self.runner.timings[name] += (
+                        self.events[2 * i].elapsed_time(self.events[2 * i + 1]) / 1000
                     )
-        return self.host.numpy()[:count, : width + 5].copy(), self.echo.numpy()[
-            :count, :width
-        ].view("<u2").copy()
+        return (
+            self.results[:count, : width + 5].copy(),
+            self.projected_ids[:count, :width].copy(),
+        )
 
 
 class Inference:
-    """One job, one model and one context. Calls are serialized by the protocol."""
+    """One job and model. A single host thread owns all lanes."""
 
     @torch.inference_mode()
     def __init__(
@@ -173,13 +217,10 @@ class Inference:
         self.batch_size = batch_size
         self.fixed = fixed
         self.slots = {}
-        self.sizes = {}
-        self.timings = dict(
-            upload=0.0, forward=0.0, download=0.0, setup=0.0, evaluate=0.0
-        )
-        self.order = hashlib.sha256()
-        self.actual = 0
-        self.padded = 0
+        self.depth = 1
+        self.pending = {}
+        self.streams = None
+        self.reset_metrics()
         self.side = 7 if game == "ataxx" else 8
         layout = ataxx if game == "ataxx" else records
         self.columns = layout.MAX_ACTIONS
@@ -202,19 +243,66 @@ class Inference:
         mapping = layout.symmetry_tables()[1][0]
         self.valid_id = np.any(mapping != mapping[self.pad], axis=1)
         self.valid_id[self.pad] = True
+        self.seen = np.empty((batch_size, self.pad + 1), dtype=np.bool_)
+        self.row_indices = np.arange(batch_size)[:, None]
         self.mapping = torch.as_tensor(mapping, device=self.device)
         self._slot(batch_size)
 
-    def _slot(self, n):
-        if n not in self.slots:
+    def reset_metrics(self):
+        if self.pending:
+            raise ValueError("Drain all lanes before resetting metrics")
+        self.sizes = {}
+        self.timings = dict(
+            upload=0.0, forward=0.0, download=0.0, setup=0.0, evaluate=0.0
+        )
+        self.order = hashlib.sha256()
+        self.actual = 0
+        self.padded = 0
+
+    def _slot(self, n, lane=0):
+        key = n, lane
+        if key not in self.slots:
+            if self.pending or self.streams is not None:
+                raise ValueError("Cannot capture a new shape while pipelining")
             started = time.perf_counter()
-            self.slots[n] = Slot(self, n)
+            self.slots[key] = Slot(self, n)
             self.timings["setup"] += time.perf_counter() - started
-        return self.slots[n]
+        return self.slots[key]
+
+    def shape(self, count):
+        if not 1 <= count <= self.batch_size:
+            raise ValueError("Invalid row count")
+        if self.fixed:
+            return self.batch_size
+        return min(self.batch_size, max(32, 1 << (count - 1).bit_length()))
 
     @torch.inference_mode()
+    def prewarm(self, counts, depth):
+        """Allocate all graph addresses before enqueuing any replay."""
+        if depth not in (1, 2) or self.pending or self.streams is not None:
+            raise ValueError("Invalid pipeline configuration")
+        cuda = self.device.type == "cuda"
+        if depth == 2 and cuda and not self.graph:
+            raise ValueError("Two CUDA lanes require graph replay")
+        for n in sorted({self.shape(count) for count in counts}):
+            for lane in range(depth):
+                self._slot(n, lane)
+        if cuda:
+            torch.cuda.synchronize()
+            if depth == 2:
+                self.streams = tuple(torch.cuda.Stream() for _ in range(3))
+        self.depth = depth
+
     def predict(self, masks, ids, *, tokens=None):
         """Inputs are uint64 bit planes and padded, ordered uint16 action IDs."""
+        self._submit(masks, ids, tokens, 0, None)
+        raw, projected = self._finish(0)
+        return (raw[:, 4:].view(np.float32) if tokens is None else raw), projected
+
+    @torch.inference_mode()
+    def _submit(self, masks, ids, tokens, lane, batch):
+        if not 0 <= lane < self.depth or lane in self.pending:
+            raise ValueError("Unavailable inference lane")
         count, width = ids.shape
         if not (
             1 <= count <= self.batch_size
@@ -225,27 +313,34 @@ class Inference:
             and ids.max() <= self.pad
         ):
             raise ValueError("Invalid evaluation tensor")
-        ordered = np.sort(ids, axis=1)
+        # Mark (row, action) pairs. Duplicate legal IDs collapse into a
+        # single mark. Repeated padding never contributes to either count.
+        seen = self.seen[:count]
+        seen.fill(False)
+        seen[self.row_indices[:count], ids] = True
+        seen[:, self.pad] = False
         if (
-            not self.valid_id[ids].all()
+            np.count_nonzero(seen) != np.count_nonzero(ids != self.pad)
+            or not self.valid_id[ids].all()
             or (ids[:, 0] == self.pad).any()
-            or (
-                (ordered[:, :-1] == ordered[:, 1:]) & (ordered[:, 1:] != self.pad)
-            ).any()
             or ((ids[:, :-1] == self.pad) & (ids[:, 1:] != self.pad)).any()
         ):
             raise ValueError("Invalid action projection or padding")
-        # Tail sizes use at most four extra shapes, so graph memory is bounded.
-        n = (
-            self.batch_size
-            if self.fixed
-            else min(self.batch_size, max(32, 1 << (count - 1).bit_length()))
-        )
+        n = self.shape(count)
+        slot = self._slot(n, lane)
+        if batch is not None:
+            self.order.update(batch.tokens)
+            self.order.update(batch.ids)
+            self.order.update(batch.boards)
         if tokens is not None:
             self.order.update(struct.pack("<III", n, self.inputs, self.columns))
-        slot = self._slot(n)
-        started = time.perf_counter()
-        raw, projected = slot.run(masks, ids, tokens)
+        self.pending[lane] = slot, batch, time.perf_counter()
+        slot.submit(masks, ids, tokens)
+
+    def _finish(self, lane):
+        slot, _, started = self.pending[lane]
+        raw, projected = slot.finish()
+        n, count = slot.n, len(raw)
         output = raw[:, 4:].view(np.float32)
         if not np.isfinite(output).all() or np.any(np.abs(output[:, 0]) > 1):
             raise ValueError("Non-finite or out-of-range prediction")
@@ -253,9 +348,10 @@ class Inference:
         self.actual += count
         self.padded += n - count
         self.timings["evaluate"] += time.perf_counter() - started
-        return (output if tokens is None else raw), projected
+        del self.pending[lane]
+        return raw, projected
 
-    def evaluate(self, batch):
+    def submit(self, batch, lane):
         """Validate row boundaries and return the IDs used for projection."""
         from .wire import BATCH, ROW
 
@@ -278,12 +374,19 @@ class Inference:
             or np.any((np.arange(k) >= counts[:, None]) != (ids == self.pad))
         ):
             raise ValueError("Invalid search identities or action padding")
-        self.order.update(batch.tokens)
-        self.order.update(batch.ids)
-        self.order.update(batch.boards)
         tags = np.frombuffer(batch.tokens, dtype="<i8", offset=BATCH.size).reshape(n, 2)
-        results, projected = self.predict(boards, ids, tokens=tags)
+        self._submit(boards, ids, tags, lane, batch)
+
+    def finish(self, lane):
+        if lane not in self.pending:
+            raise ValueError("No pending batch for this lane")
+        _, batch, _ = self.pending[lane]
+        results, projected = self._finish(lane)
         return batch.reply(projected.tobytes(), results.tobytes())
+
+    def evaluate(self, batch):
+        self.submit(batch, 0)
+        return self.finish(0)
 
     def report(self):
         gpu = self.device.type == "cuda"

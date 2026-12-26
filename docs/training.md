@@ -281,6 +281,51 @@ Windows executable paths need the `.exe` suffix.
   Unselected rows, validation games, cached arrays and value labels stay
   unchanged. Run teacher distillation separately.
 
+### Measure offline inference on a fixed leaf trace
+
+Use `--trace-only` on an external reanalysis run to record the actual request
+order, sizes, legal actions, bit planes, window boundaries and arrival times.
+Use a fresh `.bin` path under `artifacts/`. The file contains private positions,
+identifiers and reply digests. Keep it local. It contains no weights and cannot
+be used as training annotations. Capture runs all search checks before publishing
+the trace. Use `--check-inference` for a native reference on Ataxx. Amazons
+always checks every prediction against Rust. A trace is limited to 768 MiB and
+100,000 batches. Reduce the sample count if necessary.
+
+```sh
+python -m training.reanalysis amazons datasets/run-1 --worker target/release/examples/reanalyze --model checkpoints/demo/best.bin --samples 40 --seed 7 --factor 1 --backend torch-cpu --trace-only --output artifacts/leaves.bin
+python -m training.leaf_bench artifacts/leaves.bin --model checkpoints/demo/best.bin --mode service --depth 1
+python -m training.leaf_bench artifacts/leaves.bin --model checkpoints/demo/best.bin --mode service --depth 2
+```
+
+Use `--backend cuda-graph` **at capture** for a GPU comparison. Both runs
+reuse the recorded backend, model and shapes. Two lanes have separate buffers
+and graph instances with shared read-only weights. Eager CUDA supports one
+lane. CPU replay exercises the same bookkeeping with synchronous computation.
+Each pass must reproduce the exact reply bytes for every batch. Use the same
+software and device for capture and replay. A changed numerical result stops
+the benchmark. Replay never reruns search or the native reference.
+
+| Mode | Timed work after setup and warmup |
+| --- | --- |
+| `slot` | Predecoded views, input staging, transfers, forward, output copies, reply packing and digest verification. A complete checked pass precedes timing. |
+| `service` | In-memory frames through request parsing, identity and action validation, inference, reply construction and verification. |
+| `pipe` | A second Python process sends the same frames and verifies replies over binary pipes. Both ends drain at window boundaries. |
+
+The pipe driver uses the CPB2 evaluation payloads and an offline replay
+schedule. It preloads another copy of the trace. It measures transport without
+Rust tree operations or search startup. The live CPB2 client still alternates
+one request and one reply. Replay can enqueue adjacent recorded batches with
+dependent leaves, so it measures a service capacity bound.
+
+Compare `median_rows_per_second` on the **same trace ID**. Rows exclude padding.
+Use `--repeat` for timed passes and `--profile` separately for CUDA event
+durations. The three device stages can overlap. Their sums and per-batch
+latencies are distinct from wall time. `--paced` in service mode follows
+offsets measured at receipt during capture, including the old synchronous
+waits and recording overhead. It cannot predict when a new search would issue
+requests. Use unpaced measurements for saturated supply.
+
 ## Distill a larger network
 
 Pass a frozen PyTorch checkpoint to `training.fit` with `--teacher PATH`.

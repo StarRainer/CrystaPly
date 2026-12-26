@@ -45,7 +45,8 @@ jobs:
         run: |
           cargo build --release --locked --example reanalyze --example ataxx_reanalyze \
             --example distill --example ataxx_selfplay
-          python -S -m unittest -v training.test_wire training.test_generate arena.test_duel
+          python -S -m unittest -v training.test_wire training.test_generate arena.test_duel \
+            training.test_leaf_trace training.test_leaf_bench
       - name: Build and exercise both Botzone players offline
         shell: bash
         run: |
@@ -148,6 +149,10 @@ jobs:
             python -m training.reanalysis "${options[@]}" --factor 1 --backend torch-cpu \
               --batch-size 16 --check-inference --output "$dir/external.bin"
             python -m training.compare_search "$dir/check.bin" "$dir/external.bin"
+            python -m training.reanalysis "${options[@]}" --factor 1 --backend torch-cpu \
+              --batch-size 16 --check-inference --trace-only --output "$dir/leaves.bin"
+            python -m training.leaf_bench "$dir/leaves.bin" --model "$model/best.bin" \
+              --mode pipe --depth 2 --repeat 1
             python -m training.reanalysis "${options[@]}" --factor 4 --workers 2 --output "$dir/deeper.bin"
             python -m training.fit --game "$game" "$dir/selfplay.bin" --device cpu --epochs 1 \
               --resume "$model/best.pt" --reanalysis "$dir/deeper.bin" --policy-mix 0.5 --output "$dir/run"
