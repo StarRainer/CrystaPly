@@ -87,6 +87,10 @@ impl Match {
 impl Task<Board> for Match {
     type Played = Action;
 
+    fn root_policy(&self) -> crystaply_engine::RootPolicy {
+        self.sampling.policy(self.id, self.ply)
+    }
+
     fn next(&mut self) -> Option<(Board, u32)> {
         self.board.legal_actions().next()?;
         let visits = budget(self.sampling, self.ply, self.visits, &mut self.rng);
@@ -98,7 +102,9 @@ impl Task<Board> for Match {
     fn accept(&mut self, target: SearchTarget<Action>, _: std::time::Duration) -> Action {
         // The sampling schedule still runs for a forced winning move.
         let turn = self.ply / 2;
-        let action = if target.proof == Some(Outcome::Win) {
+        let action = if self.sampling.gumbel.is_some() {
+            target.best_action
+        } else if target.proof == Some(Outcome::Win) {
             self.sampling
                 .select(turn, &[(target.best_action, 1)], &mut self.rng)
         } else {
@@ -130,6 +136,7 @@ fn uct_game(id: u64, visits: u32, sampling: Sampling) -> Vec<u8> {
         let best_action = root.actions.iter().max_by_key(|entry| entry.1).unwrap().0;
         game.accept(
             SearchTarget {
+                policy: None,
                 root,
                 best_action,
                 proof: None,
@@ -144,9 +151,13 @@ fn uct_game(id: u64, visits: u32, sampling: Sampling) -> Vec<u8> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = selfplay::Options::parse(
-        "distill FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
+        "distill FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--gumbel CANDIDATES | --root-noise WEIGHT TOTAL] [--forced-playouts K] [--temperature TURN EARLY LATE | --sharpen AFTER ONE_IN]",
     )?;
-    let magic = b"CPAZ02\0\0";
+    let magic = if options.sampling.extended() {
+        b"CPAZ03\0\0"
+    } else {
+        b"CPAZ02\0\0"
+    };
     if let Some(bytes) = &options.model {
         let model = load_model(bytes)?;
         if options.batched() {
@@ -154,6 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 magic,
                 layout::layout(bytes),
                 |b, a| model.evaluate(b, a),
+                |rows| model.evaluate_batch(rows),
                 Match::new,
             );
         }
@@ -200,6 +212,7 @@ mod tests {
         let schedule = Sampling {
             deepen: Some((1, 1, 3)),
             sharpen: Some((1, 8)),
+            ..Sampling::default()
         };
         let counts = [0, 1, 2, 3].map(|ply| budget(schedule, ply, 5, &mut rng));
         assert_eq!(counts, [15, 6, 5, 2]);

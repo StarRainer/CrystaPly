@@ -10,7 +10,8 @@ use batch::{
     Local, Scheduler, Task,
     wire::{self, Layout},
 };
-use crystaply_engine::{PolicySession, Puct, Reuse, TreePosition};
+use crystaply_engine::neural::PolicyRow;
+use crystaply_engine::{PolicySession, Puct, Reuse, RootNoise, RootPolicy, TreePosition};
 use evaluation_cache::EvaluationCache;
 use std::fs::File;
 use std::hash::Hash;
@@ -46,6 +47,10 @@ pub struct Sampling {
     pub deepen: Option<(usize, u32, u32)>,
     // From this turn onward, sample one in N actions and otherwise take the mode.
     pub sharpen: Option<(usize, u32)>,
+    pub temperature: Option<(usize, f64, f64)>,
+    pub root_noise: Option<(f32, f64)>,
+    pub gumbel: Option<usize>,
+    pub forced_playouts: Option<f32>,
 }
 
 fn one_in(n: u32, rng: &mut u64) -> bool {
@@ -72,7 +77,32 @@ impl Sampling {
                     }
                     sampling.deepen = Some((before, n, factor));
                 }
-                "--sharpen" if sampling.sharpen.is_none() => {
+                "--gumbel" if sampling.gumbel.is_none() => {
+                    let count = args.next().ok_or(usage)?.parse()?;
+                    RootPolicy::gumbel(count, 0)?;
+                    sampling.gumbel = Some(count);
+                }
+                "--forced-playouts" if sampling.forced_playouts.is_none() => {
+                    let k = args.next().ok_or(usage)?.parse()?;
+                    RootPolicy::puct(None, Some(k))?;
+                    sampling.forced_playouts = Some(k);
+                }
+                "--root-noise" if sampling.root_noise.is_none() => {
+                    let weight = args.next().ok_or(usage)?.parse()?;
+                    let total = args.next().ok_or(usage)?.parse()?;
+                    RootNoise::new(weight, total, 0)?;
+                    sampling.root_noise = Some((weight, total));
+                }
+                "--temperature" if sampling.temperature.is_none() && sampling.sharpen.is_none() => {
+                    let at = args.next().ok_or(usage)?.parse()?;
+                    let early: f64 = args.next().ok_or(usage)?.parse()?;
+                    let late: f64 = args.next().ok_or(usage)?.parse()?;
+                    if [early, late].iter().any(|&t| !t.is_finite() || t < 0.0) {
+                        return Err("temperatures must be finite and nonnegative".into());
+                    }
+                    sampling.temperature = Some((at, early, late));
+                }
+                "--sharpen" if sampling.sharpen.is_none() && sampling.temperature.is_none() => {
                     let after = args.next().ok_or(usage)?.parse()?;
                     let n = args.next().ok_or(usage)?.parse()?;
                     if n == 0 {
@@ -84,7 +114,32 @@ impl Sampling {
                 _ => return Err(usage.into()),
             }
         }
+        if sampling.gumbel.is_some()
+            && (sampling.root_noise.is_some()
+                || sampling.forced_playouts.is_some()
+                || sampling.sharpen.is_some()
+                || sampling.temperature.is_some())
+        {
+            return Err("Gumbel selects its own candidates and final action".into());
+        }
         Ok((model, sampling))
+    }
+
+    pub fn extended(self) -> bool {
+        self.gumbel.is_some() || self.forced_playouts.is_some()
+    }
+
+    pub fn policy(self, game: u64, decision: usize) -> RootPolicy {
+        // Separate streams per absolute decision, including both phases of a turn.
+        let seed = game.wrapping_mul(0xd6e8feb86659fd93)
+            ^ (decision as u64).wrapping_mul(0xa0761d6478bd642f);
+        if let Some(count) = self.gumbel {
+            return RootPolicy::gumbel(count, seed).expect("validated candidate count");
+        }
+        let noise = self.root_noise.map(|(weight, total)| {
+            RootNoise::new(weight, total, seed).expect("validated root noise")
+        });
+        RootPolicy::puct(noise, self.forced_playouts).expect("validated PUCT settings")
     }
 
     pub fn budget(self, turn: usize, base: u32, rng: &mut u64) -> u32 {
@@ -95,12 +150,57 @@ impl Sampling {
     }
 
     pub fn select<A: Copy>(self, turn: usize, actions: &[(A, u32)], rng: &mut u64) -> A {
+        if let Some((at, early, late)) = self.temperature {
+            let tau = if turn < at { early } else { late };
+            if tau == 1.0 {
+                return choose(actions, rng);
+            }
+            // Draw once even for greedy play so changing temperature alone
+            // does not shift the next budget draw.
+            let draw = (next(rng) >> 11) as f64 / (1u64 << 53) as f64;
+            let &(best, max) = actions.iter().max_by_key(|a| a.1).unwrap();
+            if tau == 0.0 {
+                return best;
+            }
+            let weight = |count: u32| (f64::from(count) / f64::from(max)).powf(tau.recip());
+            let mut sample = draw * actions.iter().map(|a| weight(a.1)).sum::<f64>();
+            for &(action, count) in actions {
+                sample -= weight(count);
+                if sample < 0.0 {
+                    return action;
+                }
+            }
+            return best;
+        }
         match self.sharpen {
             Some((after, n)) if turn >= after && !one_in(n, rng) => {
                 actions.iter().max_by_key(|entry| entry.1).unwrap().0
             }
             _ => choose(actions, rng),
         }
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn temperature_uses_visit_powers_without_touching_the_targets() {
+        let policy = Sampling {
+            temperature: Some((4, 0.5, 0.0)),
+            ..Sampling::default()
+        };
+        let mut rng = 13;
+        let actions = [(0, 0), (1, 1), (2, 2)];
+        let mut count = [0; 3];
+        for _ in 0..10000 {
+            count[policy.select(3, &actions, &mut rng)] += 1;
+            assert_eq!(policy.select(4, &actions, &mut rng), 2);
+        }
+        assert_eq!(count[0], 0);
+        assert!((7800..8200).contains(&count[2]));
+        assert_eq!(actions, [(0, 0), (1, 1), (2, 2)]);
     }
 }
 
@@ -214,37 +314,24 @@ pub fn play_puct<P: TreePosition + Eq + Hash>(
     stats: &mut SearchStats,
 ) -> Vec<u8> {
     let mut cache = EvaluationCache::new(capacity);
-    let mut cached =
-        |b: &P, actions: &mut [(P::Action, f32)]| cache.evaluate(b, actions, &evaluate);
-    if reuse {
-        let mut session = PolicySession::new(Puct::default(), targets::checked(cached));
-        let mut played = None;
-        while let Some((board, budget)) = game.next() {
-            let turn = session
-                .search_decision(board, played, budget)
-                .expect("expected a nonterminal decision");
-            stats.decisions += 1;
-            stats.hits += u64::from(turn.reuse == Reuse::Hit);
-            stats.over_budget += u64::from(turn.reuse == Reuse::OverBudget);
-            // The first visit expands the root without visiting a child.
-            stats.inherited += u64::from(turn.inherited.saturating_sub(1));
-            stats.simulations += u64::from(turn.simulations);
-            let target = SearchTarget::from_policy(turn.result, budget);
-            played = Some(game.accept(target, Duration::ZERO));
-        }
-    } else {
-        while let Some((board, budget)) = game.next() {
-            let target = SearchTarget::search(board, budget, &mut cached);
-            stats.decisions += 1;
-            stats.simulations += target
-                .root
-                .actions
-                .iter()
-                .map(|pair| u64::from(pair.1))
-                .sum::<u64>();
-            game.accept(target, Duration::ZERO);
-        }
+    let cached = |b: &P, actions: &mut [(P::Action, f32)]| cache.evaluate(b, actions, &evaluate);
+    let mut session = PolicySession::new(Puct::default(), targets::checked(cached));
+    let mut played = None;
+    while let Some((board, budget)) = game.next() {
+        let turn = session
+            .search_decision_with_policy(board, played, budget, game.root_policy())
+            .expect("expected a nonterminal decision");
+        stats.decisions += 1;
+        stats.hits += u64::from(turn.reuse == Reuse::Hit);
+        stats.over_budget += u64::from(turn.reuse == Reuse::OverBudget);
+        // The first visit expands the root without visiting a child.
+        stats.inherited += u64::from(turn.inherited.saturating_sub(1));
+        stats.simulations += u64::from(turn.simulations);
+        let target = SearchTarget::from_policy(turn.result, budget);
+        let action = game.accept(target, Duration::ZERO);
+        played = reuse.then_some(action);
     }
+    drop(session);
     stats.evaluations += cache.calls;
     stats.cache_hits += cache.hits;
     game.finish()
@@ -299,6 +386,12 @@ impl Options {
             return Err("reuse requires native CPU self-play".into());
         }
         let (file, sampling) = Sampling::parse(rest.into_iter(), visits, usage)?;
+        if (sampling.root_noise.is_some() || sampling.extended()) && file.is_none() {
+            return Err("root exploration requires a neural model".into());
+        }
+        if sampling.gumbel.is_some() && reuse_tree {
+            return Err("Gumbel needs a fresh root".into());
+        }
         if !backend.is_empty() && (workers != 1 || file.is_none()) {
             return Err("batch generation requires a model and one worker".into());
         }
@@ -360,6 +453,7 @@ impl Options {
         magic: &[u8; 8],
         layout: Layout<P>,
         evaluate: impl Fn(&P, &mut [(P::Action, f32)]) -> f32,
+        evaluate_batch: impl Fn(&mut [PolicyRow<'_, P>]),
         create: impl Fn(u64, u32, Sampling) -> T,
     ) -> batch::Result<()> {
         let model = self.model.as_ref().ok_or("missing batch teacher")?;
@@ -370,10 +464,11 @@ impl Options {
         let mut cursor = self.start;
         // Include all retained episode buffers at their maximum encoded size,
         // vector growth and the largest possible pre-conversion history.
+        let stride = if self.sampling.extended() { 10 } else { 6 };
         let per_game = if layout.side == 7 {
-            401 * (15 + 6 * layout.max_actions) + 11
+            401 * (15 + stride * layout.max_actions) + 11
         } else {
-            112 * (49 + 6 * layout.max_actions)
+            112 * (49 + stride * layout.max_actions)
         };
         let retained = 3 * per_game + 32 * 1024;
         let mut play = |start: u64, n: usize, pool: &mut Scheduler| {
@@ -416,7 +511,7 @@ impl Options {
                 for start in (self.start..end).step_by(limit) {
                     let count = limit.min((end - start) as usize);
                     let mut episodes = play(start, count, &mut pool)?;
-                    pool.run(&mut episodes, &mut Local(&evaluate), count * retained)?;
+                    pool.run(&mut episodes, &mut Local(&evaluate_batch), count * retained)?;
                     for game in episodes {
                         out.write_all(&game.finish())?;
                     }

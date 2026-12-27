@@ -13,8 +13,11 @@ use selfplay::{
 };
 #[path = "support/layout.rs"]
 mod layout;
+#[path = "support/record.rs"]
+mod record;
 
 struct Match {
+    id: u64,
     board: Board,
     data: Vec<u8>,
     rng: u64,
@@ -36,6 +39,7 @@ impl Match {
             board = board.advance(played);
         }
         Self {
+            id,
             board,
             data,
             rng,
@@ -47,6 +51,10 @@ impl Match {
 
 impl Task<Board> for Match {
     type Played = Action;
+
+    fn root_policy(&self) -> crystaply_engine::RootPolicy {
+        self.sampling.policy(self.id, usize::from(self.board.ply()))
+    }
 
     fn next(&mut self) -> Option<(Board, u32)> {
         if self.board.outcome().is_some() {
@@ -60,7 +68,7 @@ impl Task<Board> for Match {
 
     fn accept(&mut self, target: SearchTarget<Action>, _: std::time::Duration) -> Action {
         // Proven Ataxx moves consume no sampling randomness.
-        let played = if target.proof.is_some() {
+        let played = if self.sampling.gumbel.is_some() || target.proof.is_some() {
             target.best_action
         } else {
             self.sampling.select(
@@ -69,14 +77,7 @@ impl Task<Board> for Match {
                 &mut self.rng,
             )
         };
-        self.data
-            .extend_from_slice(&(played.policy_index() as u16).to_le_bytes());
-        target.write_header(&mut self.data, |a| a.policy_index() as u16);
-        for (act, count) in target.root.actions {
-            self.data
-                .extend_from_slice(&(act.policy_index() as u16).to_le_bytes());
-            self.data.extend_from_slice(&count.to_le_bytes());
-        }
+        record::searched(&mut self.data, played, &target);
         self.board = self.board.advance(played);
         played
     }
@@ -98,18 +99,23 @@ impl Episode<Board> for Match {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = selfplay::Options::parse(
-        "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--sharpen AFTER ONE_IN]",
+        "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--gumbel CANDIDATES | --root-noise WEIGHT TOTAL] [--forced-playouts K] [--temperature TURN EARLY LATE | --sharpen AFTER ONE_IN]",
     )?;
     let evaluator = match &options.model {
         Some(bytes) => Evaluator::load(bytes)?,
         None => Evaluator::default(),
     };
-    let magic = b"CPAX02\0\0";
+    let magic = if options.sampling.extended() {
+        b"CPAX03\0\0"
+    } else {
+        b"CPAX02\0\0"
+    };
     if options.batched() {
         return options.generate_batches(
             magic,
             layout::layout(options.model.as_deref().unwrap()),
             |b, a| evaluator.evaluate(b, a),
+            |rows| evaluator.evaluate_batch(rows),
             Match::new,
         );
     }

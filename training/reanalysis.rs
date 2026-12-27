@@ -5,7 +5,8 @@ mod batch;
 mod targets;
 use batch::{Local, Scheduler, Task};
 pub use batch::{Result, wire::Layout};
-use crystaply_engine::TreePosition;
+use crystaply_engine::neural::PolicyRow;
+use crystaply_engine::{Puct, TreePosition, policy_search};
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 use targets::SearchTarget;
@@ -139,6 +140,7 @@ pub fn serve<P: TreePosition>(
     layout: Layout<P>,
     bytes: &[u8],
     evaluate: impl Fn(&P, &mut [(P::Action, f32)]) -> f32,
+    evaluate_batch: impl Fn(&mut [PolicyRow<'_, P>]),
 ) -> Result<()> {
     let mut args = std::env::args().skip(2);
     let index = layout.index;
@@ -178,18 +180,25 @@ pub fn serve<P: TreePosition>(
             break;
         }
         if let Some(pool) = &mut scheduler {
-            pool.run(&mut window.jobs, &mut Local(&evaluate), window.retained)?;
+            pool.run(
+                &mut window.jobs,
+                &mut Local(&evaluate_batch),
+                window.retained,
+            )?;
         } else {
             for job in &mut window.jobs {
                 let (board, visits) = job.next().unwrap();
                 let start = Instant::now();
-                let target = SearchTarget::search(board, visits, |position, actions| {
+                let eval = targets::checked(|position: &P, actions: &mut [(P::Action, f32)]| {
                     let before = Instant::now();
                     let value = evaluate(position, actions);
                     stats.evaluation += before.elapsed();
                     stats.evaluations += 1;
                     value
                 });
+                let result = policy_search(board, Duration::MAX, visits, Puct::default(), eval)
+                    .expect("expected a nonterminal replay position");
+                let target = SearchTarget::from_policy(result, visits);
                 stats.full += usize::from(target.capacity_limited);
                 job.accept(target, start.elapsed());
             }

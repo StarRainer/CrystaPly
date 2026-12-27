@@ -1,6 +1,7 @@
 //! Bounded reuse between full turns or adjacent self-play decisions.
 use super::{
-    Duration, Instant, NODE_BYTES, Node, PolicyResult, PolicySearch, PolicyTree, Puct, TreePosition,
+    Duration, Instant, NODE_BYTES, Node, PolicyResult, PolicySearch, PolicyTree, Puct, RootPolicy,
+    TreePosition,
 };
 
 /// Fixed-work experiments can count either new simulations or all root edges.
@@ -210,6 +211,7 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
             Transition::Turns(played),
             budget,
             visits,
+            RootPolicy::default(),
             Instant::now(),
         )
     }
@@ -224,11 +226,23 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
         played: Option<P::Action>,
         visits: u32,
     ) -> Option<TurnSearch<P::Action>> {
+        self.search_decision_with_policy(board, played, visits, RootPolicy::default())
+    }
+
+    /// Noise affects new simulations only. Sequential halving needs a fresh root.
+    pub fn search_decision_with_policy(
+        &mut self,
+        board: P,
+        played: Option<P::Action>,
+        visits: u32,
+        policy: RootPolicy,
+    ) -> Option<TurnSearch<P::Action>> {
         self.search_from(
             board,
-            Transition::Decision(played),
+            Transition::Decision(played.filter(|_| policy.gumbel.is_none())),
             Duration::MAX,
             Simulations::Total(visits),
+            policy,
             Instant::now(),
         )
     }
@@ -239,6 +253,7 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
         transition: Transition<'_, P::Action>,
         budget: Duration,
         visits: Simulations,
+        policy: RootPolicy,
         started: Instant,
     ) -> Option<TurnSearch<P::Action>> {
         let mut peak = 0;
@@ -261,6 +276,7 @@ impl<P: TreePosition + Eq, E: FnMut(&P, &mut [(P::Action, f32)]) -> f32> PolicyS
                 (PolicySearch::new(board, n, self.cfg)?, reason, 0)
             }
         };
+        search = search.with_root_policy(policy);
         let migration = started.elapsed();
         let mut evaluations = 0;
         if started.elapsed() < budget {
@@ -331,6 +347,7 @@ mod tests {
                 Transition::Turns(&[1, 1]),
                 Duration::from_millis(1),
                 New(2),
+                RootPolicy::default(),
                 Instant::now() - Duration::from_secs(1),
             )
             .unwrap();

@@ -1,7 +1,6 @@
 //! One search decision, viewed by the player at the root. The game owns
 //! action encoding, sampling and the final result of the played game.
-use crystaply_engine::{Outcome, PolicyResult, Puct, TreePosition, Visits, policy_search};
-use std::time::Duration;
+use crystaply_engine::{Outcome, PolicyResult, TreePosition, Visits};
 
 /// Validate a synchronous teacher before softmax or backup can mask a bad value.
 pub fn checked<P: TreePosition>(
@@ -19,6 +18,7 @@ pub fn checked<P: TreePosition>(
 
 pub struct SearchTarget<A> {
     pub root: Visits<A>,
+    pub policy: Option<Vec<u32>>,
     pub best_action: A,
     pub proof: Option<Outcome>,
     /// Requested simulations. A proof can stop search before this limit.
@@ -27,17 +27,6 @@ pub struct SearchTarget<A> {
 }
 
 impl<A: Copy> SearchTarget<A> {
-    /// The self-play teacher and the offline worker use identical fixed-visit search.
-    pub fn search<P: TreePosition<Action = A>>(
-        board: P,
-        budget: u32,
-        eval: impl FnMut(&P, &mut [(A, f32)]) -> f32,
-    ) -> Self {
-        let result = policy_search(board, Duration::MAX, budget, Puct::default(), checked(eval))
-            .expect("expected a nonterminal replay position");
-        Self::from_policy(result, budget)
-    }
-
     pub fn from_policy(result: PolicyResult<A>, budget: u32) -> Self {
         let proof = match (result.solved, result.proven_draw) {
             (1, false) => Some(Outcome::Win),
@@ -48,6 +37,7 @@ impl<A: Copy> SearchTarget<A> {
         };
         Self {
             root: result.root,
+            policy: result.policy,
             capacity_limited: result.capacity_limited,
             best_action: result.path[0],
             proof,
@@ -66,6 +56,14 @@ impl<A: Copy> SearchTarget<A> {
         // Signed win/draw/loss scores leave 2 available for unresolved roots.
         bytes.push(self.proof.map_or(2, |score| score as i8) as u8);
         bytes.extend_from_slice(&action_id(self.best_action).to_le_bytes());
+        // Extended self-play records carry one independent target per legal
+        // action. Reanalysis and default self-play retain the original header.
+        if let Some(policy) = &self.policy {
+            assert_eq!(policy.len(), self.root.actions.len());
+            for weight in policy {
+                bytes.extend_from_slice(&weight.to_le_bytes());
+            }
+        }
     }
 }
 
@@ -82,6 +80,7 @@ mod tests {
             (0, false, None),
         ] {
             let result = PolicyResult {
+                policy: None,
                 root: Visits {
                     actions: vec![(10, 6), (20, 1)],
                     value: f32::from(solved),
