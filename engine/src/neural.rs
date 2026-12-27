@@ -1,8 +1,16 @@
 //! Single-position and batched inference for residual networks with an HWIO export.
 //! The game defines the input masks, file signature and policy projection.
+use std::cell::Cell;
 use std::convert::TryInto;
 
 type Grid<const C: usize> = [[f32; C]; 100];
+const BATCH: usize = 16;
+
+thread_local! {
+    // Take ownership during evaluation so even a nested callback can borrow
+    // its own workspace. The frozen model stays independent of the worker.
+    static WORKSPACE: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
+}
 
 /// One independent leaf in a native inference batch. Preserve the board
 /// and action order when filling the value and logits.
@@ -16,8 +24,13 @@ pub struct PolicyRow<'a, P: super::Game> {
 // Four 6x6 tiles cover the padded 8x8 field, each yielding 4x4 outputs.
 #[cfg(target_arch = "x86_64")]
 mod tiles {
-    use super::Grid;
+    use super::{BATCH, Grid};
     use std::arch::x86_64::*;
+
+    type Tiles<const C: usize> = [[f32; C]; 4];
+    type Transform<const C: usize> = [Tiles<C>; 36];
+    // One transform per board and one saved coordinate across the batch.
+    pub const SCRATCH_ROWS: usize = BATCH * (36 + 1) * 4;
 
     // Interpolation nodes 0, ±A, ±B and infinity. Keeping both nonzero
     // magnitudes near one limits cancellation in the inverse transform.
@@ -92,17 +105,8 @@ mod tiles {
         ]
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn convolve<const M: usize, const N: usize>(
-        src: &Grid<M>,
-        dst: &mut Grid<N>,
-        weights: &[[f32; 16]],
-        bias: &[f32; N],
-        residual: bool,
-    ) {
-        assert!(matches!(N, 32 | 48 | 128) && M == N && weights.len() == 36 * (N / 16) * M);
-        let mut xform = [[[0.; M]; 4]; 36];
-        let mut prod = [[[0.; N]; 4]; 36];
+    #[inline(always)]
+    fn transform<const M: usize>(src: &Grid<M>, xform: &mut Transform<M>) {
         for (tile, offset) in [0, 4, 40, 44].iter().copied().enumerate() {
             let mut tmp = [[[0.; M]; 6]; 6];
             for y in 0..6 {
@@ -123,34 +127,49 @@ mod tiles {
                 }
             }
         }
-        for t in 0..36 {
-            for block in 0..N / 16 {
-                let mut acc = [[_mm256_setzero_ps(); 2]; 4];
-                let begin = (t * (N / 16) + block) * M;
-                for (i, w) in weights[begin..begin + M].iter().enumerate() {
-                    // SAFETY: loads fit two consecutive vectors in a 16-lane row.
-                    let (lo, hi) = unsafe {
-                        (
-                            _mm256_loadu_ps(w.as_ptr()),
-                            _mm256_loadu_ps(w.as_ptr().add(8)),
-                        )
-                    };
-                    for j in 0..4 {
-                        let a = _mm256_set1_ps(xform[t][j][i]);
-                        acc[j][0] = _mm256_fmadd_ps(a, lo, acc[j][0]);
-                        acc[j][1] = _mm256_fmadd_ps(a, hi, acc[j][1]);
-                    }
-                }
-                for (slot, v) in prod[t].iter_mut().zip(acc.iter()) {
-                    // SAFETY: the blocks partition each pixel into 16-lane groups.
-                    unsafe {
-                        let p = slot.as_mut_ptr().add(block * 16);
-                        _mm256_storeu_ps(p, v[0]);
-                        _mm256_storeu_ps(p.add(8), v[1]);
-                    }
-                }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn multiply<const M: usize, const N: usize>(
+        src: &Tiles<M>,
+        dst: &mut Tiles<N>,
+        block: usize,
+        weights: &[[f32; 16]],
+    ) {
+        let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+        for (i, w) in weights.iter().enumerate() {
+            // SAFETY: loads fit two consecutive vectors in a 16-lane row.
+            let (lo, hi) = unsafe {
+                (
+                    _mm256_loadu_ps(w.as_ptr()),
+                    _mm256_loadu_ps(w.as_ptr().add(8)),
+                )
+            };
+            for j in 0..4 {
+                let a = _mm256_set1_ps(src[j][i]);
+                acc[j][0] = _mm256_fmadd_ps(a, lo, acc[j][0]);
+                acc[j][1] = _mm256_fmadd_ps(a, hi, acc[j][1]);
             }
         }
+        assert!(block < N / 16);
+        for (slot, v) in dst.iter_mut().zip(acc.iter()) {
+            // SAFETY: the blocks partition each pixel into 16-lane groups.
+            unsafe {
+                let p = slot.as_mut_ptr().add(block * 16);
+                _mm256_storeu_ps(p, v[0]);
+                _mm256_storeu_ps(p.add(8), v[1]);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn inverse<const N: usize>(
+        prod: &Transform<N>,
+        dst: &mut Grid<N>,
+        bias: &[f32; N],
+        residual: bool,
+    ) {
         for (tile, offset) in [11, 15, 51, 55].iter().copied().enumerate() {
             let mut tmp = [[[0.; N]; 6]; 4];
             for x in 0..6 {
@@ -171,6 +190,63 @@ mod tiles {
                     }
                 }
             }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn convolve<const M: usize, const N: usize>(
+        src: &Grid<M>,
+        dst: &mut Grid<N>,
+        weights: &[[f32; 16]],
+        bias: &[f32; N],
+        residual: bool,
+    ) {
+        assert!(matches!(N, 32 | 48 | 128) && M == N && weights.len() == 36 * (N / 16) * M);
+        let mut xform = [[[0.; M]; 4]; 36];
+        let mut prod = [[[0.; N]; 4]; 36];
+        transform(src, &mut xform);
+        for t in 0..36 {
+            for block in 0..N / 16 {
+                let begin = (t * (N / 16) + block) * M;
+                multiply(&xform[t], &mut prod[t], block, &weights[begin..begin + M]);
+            }
+        }
+        inverse(&prod, dst, bias, residual);
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn convolve_batch<const C: usize>(
+        src: &[Grid<C>],
+        dst: &mut [Grid<C>],
+        weights: &[[f32; 16]],
+        bias: &[f32; C],
+        residual: bool,
+        scratch: &mut [[f32; C]],
+    ) {
+        assert!(C == 128 && src.len() == BATCH && dst.len() == BATCH);
+        assert_eq!(scratch.len(), SCRATCH_ROWS);
+        let (saved, work) = scratch.as_chunks_mut::<4>().0.split_at_mut(BATCH);
+        let (transforms, remainder) = work.as_chunks_mut::<36>();
+        debug_assert!(remainder.is_empty() && transforms.len() == BATCH);
+        for (grid, data) in src.iter().zip(transforms.iter_mut()) {
+            transform(grid, data);
+        }
+        for t in 0..36 {
+            // Each 8 KiB weight block serves all boards in succession. Save
+            // the inputs before overwriting this coordinate with its products.
+            for (input, data) in saved.iter_mut().zip(transforms.iter()) {
+                *input = data[t];
+            }
+            for block in 0..C / 16 {
+                let begin = (t * (C / 16) + block) * C;
+                let rows = &weights[begin..begin + C];
+                for (input, data) in saved.iter().zip(transforms.iter_mut()) {
+                    multiply(input, &mut data[t], block, rows);
+                }
+            }
+        }
+        for (data, grid) in transforms.iter().zip(dst) {
+            inverse(data, grid, bias, residual);
         }
     }
 }
@@ -243,6 +319,25 @@ impl<const N: usize> Layer<N> {
             }
         }
         self.portable(src, dst, residual);
+    }
+
+    fn apply_batch(
+        &self,
+        src: &[Grid<N>],
+        dst: &mut [Grid<N>],
+        residual: bool,
+        _scratch: &mut [[f32; N]],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if N == 128 && src.len() == BATCH && !self.transformed.is_empty() {
+            // SAFETY: pack creates transformed weights only on AVX2+FMA CPUs.
+            return unsafe {
+                tiles::convolve_batch(src, dst, &self.transformed, &self.bias, residual, _scratch)
+            };
+        }
+        for (input, output) in src.iter().zip(dst) {
+            self.apply(input, output, residual);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -540,7 +635,12 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
     }
 
     fn run_one<const SIDE: usize, const I: usize>(&self, masks: [u64; I], state: &mut Grid<C>) {
-        self.run_layers::<SIDE, I>(&[masks], std::slice::from_mut(state), &mut [[[0.; C]; 100]]);
+        self.run_layers::<SIDE, I>(
+            &[masks],
+            std::slice::from_mut(state),
+            &mut [[[0.; C]; 100]],
+            &mut [],
+        );
     }
 
     /// Use the same filters on independent leaves before fetching the next
@@ -552,11 +652,10 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
         projection: impl Fn(&[u64; I], usize) -> Projection,
         logit: impl Fn(&[[f32; OUT]], P::Action) -> f32,
     ) {
-        // Two scratch grids per position, at most 1.56 MiB for 128 channels.
-        let count = rows.len().min(16);
+        let count = rows.len().min(BATCH);
         let mut scores = [[0.; OUT]; 64];
         let scores = &mut scores[..SIDE * SIDE];
-        if C < 128 || count < 2 {
+        if C != 128 || count < 2 {
             for row in rows {
                 let masks = features(row.board);
                 row.value = self.predict::<SIDE, I>(masks, scores, |i| projection(&masks, i));
@@ -566,20 +665,46 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
             }
             return;
         }
-        let mut states = vec![[[0.; C]; 100]; count];
-        let mut buffers = vec![[[0.; C]; 100]; count];
-        let mut inputs = Vec::with_capacity(count);
+        // The first write to each grid overwrites its entire interior. The
+        // outer border stays zero, even when the next call uses fewer boards.
+        let grid_rows = 2 * count * 100;
+        #[cfg(not(target_arch = "x86_64"))]
+        let size = grid_rows;
+        #[cfg(target_arch = "x86_64")]
+        let size = if count == BATCH
+            && self
+                .blocks
+                .first()
+                .is_some_and(|(layer, _)| !layer.transformed.is_empty())
+        {
+            grid_rows + tiles::SCRATCH_ROWS
+        } else {
+            grid_rows
+        };
+        let mut workspace = WORKSPACE.take();
+        if workspace.len() < size * C {
+            workspace = vec![0.; size * C];
+        }
+        let (grids, scratch) = workspace[..size * C]
+            .as_chunks_mut::<C>()
+            .0
+            .split_at_mut(grid_rows);
+        let (states, buffers) = grids.as_chunks_mut::<100>().0.split_at_mut(count);
+        let mut inputs = [[0; I]; BATCH];
         for chunk in rows.chunks_mut(count) {
-            inputs.clear();
-            inputs.extend(chunk.iter().map(|row| features(row.board)));
-            self.run_layers::<SIDE, I>(&inputs, &mut states, &mut buffers);
-            for ((row, masks), state) in chunk.iter_mut().zip(&inputs).zip(&states) {
+            let inputs = &mut inputs[..chunk.len()];
+            for (input, row) in inputs.iter_mut().zip(chunk.iter()) {
+                *input = features(row.board);
+            }
+            self.run_layers::<SIDE, I>(inputs, states, buffers, scratch);
+            for ((row, masks), state) in chunk.iter_mut().zip(inputs).zip(states.iter()) {
                 row.value = self.project::<SIDE>(state, scores, |i| projection(masks, i));
                 for (action, score) in &mut row.actions {
                     *score = logit(scores, *action);
                 }
             }
         }
+        WORKSPACE.set(workspace);
     }
 
     fn run_layers<const SIDE: usize, const I: usize>(
@@ -587,6 +712,7 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
         inputs: &[[u64; I]],
         states: &mut [Grid<C>],
         buffers: &mut [Grid<C>],
+        scratch: &mut [[f32; C]],
     ) {
         assert!(matches!(SIDE, 7 | 8));
         assert_eq!(self.inputs(), I);
@@ -601,15 +727,15 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
             clear_padding::<SIDE, C>(state);
         }
         for (i, (first, second)) in self.blocks.iter().enumerate() {
-            for (state, buffer) in states.iter().zip(buffers.iter_mut()) {
-                first.apply(state, buffer, false);
+            first.apply_batch(states, buffers, false, scratch);
+            for buffer in buffers.iter_mut() {
                 clear_padding::<SIDE, C>(buffer);
                 if let Some(layer) = self.context.get(i) {
                     layer.apply::<SIDE>(buffer);
                 }
             }
-            for (state, buffer) in states.iter_mut().zip(buffers.iter()) {
-                second.apply(buffer, state, true);
+            second.apply_batch(buffers, states, true, scratch);
+            for state in states.iter_mut() {
                 clear_padding::<SIDE, C>(state);
             }
         }
