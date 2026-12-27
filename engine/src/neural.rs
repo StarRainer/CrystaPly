@@ -31,9 +31,10 @@ mod tiles {
     type Tiles<const C: usize> = [[f32; C]; 4];
     type Transform<const C: usize> = [Tiles<C>; 36];
     type TileBuffer<const C: usize> = [[[f32; C]; 6]; 6];
-    // Both transforms and one tile buffer. Keep the scratch separate from
-    // the batch grids, whose outer borders must stay zero across calls.
-    const SINGLE_ROWS: usize = 2 * 36 * 4 + 36;
+    // Each transform coordinate holds four channel vectors. The 6x6 tile
+    // buffer occupies nine such slots before or after the transform.
+    const TILE_SLOTS: usize = 6 * 6 / 4;
+    const NARROW_SLOTS: usize = 36 + TILE_SLOTS;
     thread_local! {
         static SINGLE: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
     }
@@ -138,8 +139,8 @@ mod tiles {
 
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    fn multiply<const M: usize, const N: usize>(
-        src: &Tiles<M>,
+    fn multiply<const N: usize>(
+        src: &Tiles<N>,
         dst: &mut Tiles<N>,
         block: usize,
         weights: &[[f32; 16]],
@@ -200,49 +201,56 @@ mod tiles {
         }
     }
 
+    fn tile_buffer<const N: usize>(slots: &mut [Tiles<N>]) -> &mut TileBuffer<N> {
+        let rows = slots.as_flattened_mut().as_chunks_mut::<6>().0;
+        rows.first_chunk_mut().unwrap()
+    }
+
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn convolve<const M: usize, const N: usize>(
-        src: &Grid<M>,
+    pub unsafe fn convolve<const N: usize>(
+        src: &Grid<N>,
         dst: &mut Grid<N>,
         weights: &[[f32; 16]],
         bias: &[f32; N],
         residual: bool,
     ) {
-        assert!(matches!(N, 32 | 48 | 128) && M == N && weights.len() == 36 * (N / 16) * M);
-        // Every stage overwrites its full output before the next one reads it.
-        let mut wide = Vec::new();
-        let mut local;
-        let rows = if N == 128 {
-            wide = SINGLE.take();
-            if wide.is_empty() {
-                wide = vec![0.; SINGLE_ROWS * N];
-            }
-            wide.as_chunks_mut::<N>().0
+        assert!(matches!(N, 32 | 48 | 128) && weights.len() == 36 * (N / 16) * N);
+        let mut stack;
+        let mut scratch = Vec::new();
+        let work = if N == 128 {
+            // Keep the wide products and inputs in separate 36-slot stack regions.
+            stack = [[[0.; N]; 4]; 2 * 36];
+            stack.as_mut_slice()
         } else {
-            local = [[0.; N]; SINGLE_ROWS];
-            local.as_mut_slice()
+            let size = NARROW_SLOTS * 4 * N;
+            scratch = SINGLE.take();
+            if scratch.len() < size {
+                drop(scratch);
+                scratch = vec![0.; size];
+            }
+            // A 32-channel layer may inherit a 48-channel buffer.
+            let rows = scratch[..size].as_chunks_mut::<N>().0;
+            rows.as_chunks_mut::<4>().0
         };
-        let (tmp, work) = rows.split_at_mut(36);
-        let tmp = tmp.as_chunks_mut::<6>().0.first_chunk_mut::<6>().unwrap();
-        let [xform, prod] = work.as_chunks_mut::<4>().0.as_chunks_mut::<36>().0 else {
-            unreachable!()
-        };
-        let src = src
-            .as_flattened()
-            .as_chunks::<N>()
-            .0
-            .first_chunk::<100>()
-            .unwrap();
-        transform(src, xform, tmp);
+        // The last 36 slots hold inputs and the first 36 hold products.
+        // Where they overlap, product t replaces an already consumed input.
+        // Each transform borrows its tile buffer from the unused end.
+        let (tmp, inputs) = work.split_last_chunk_mut::<36>().unwrap();
+        let input_start = tmp.len();
+        transform(src, inputs, tile_buffer(tmp));
         for t in 0..36 {
+            let (products, inputs) = work.split_at_mut(t + input_start);
+            let input = &inputs[0];
+            let product = &mut products[t];
             for block in 0..N / 16 {
-                let begin = (t * (N / 16) + block) * M;
-                multiply(&xform[t], &mut prod[t], block, &weights[begin..begin + M]);
+                let begin = (t * (N / 16) + block) * N;
+                multiply(input, product, block, &weights[begin..begin + N]);
             }
         }
-        inverse(prod, dst, bias, residual, tmp);
-        if N == 128 {
-            SINGLE.set(wide);
+        let (products, tmp) = work.split_first_chunk_mut::<36>().unwrap();
+        inverse(products, dst, bias, residual, tile_buffer(tmp));
+        if N != 128 {
+            SINGLE.set(scratch);
         }
     }
 
@@ -283,32 +291,66 @@ mod tiles {
         }
     }
 
+    #[cfg(test)]
+    fn check_single_scratch<const N: usize>() {
+        // A distinct bottom-right tap per channel exposes swapped lanes.
+        // Multiples of 16 give integer weights at the interpolation nodes.
+        let mut weights = vec![[0.; N]; 9 * N];
+        let taps = std::array::from_fn(|c| 16. * (c + 1) as f32);
+        weights[8 * N] = taps;
+        let layer = super::Layer {
+            transformed: pack(&weights),
+            weights: Vec::new(),
+            bias: [1.; N],
+        };
+        let mut input = [[0.; N]; 100];
+        for (i, row) in input.iter_mut().enumerate() {
+            row[0] = (i % 7) as f32;
+        }
+        let mut output = [[0.; N]; 100];
+        // A wide convolution must leave the entire narrow buffer untouched.
+        let size = if N == 128 { 0 } else { NARROW_SLOTS * 4 * N };
+        for residual in [false, true] {
+            let mut scratch = SINGLE.take();
+            let len = scratch.len();
+            let ptr = scratch.as_ptr();
+            scratch.fill(f32::NAN);
+            SINGLE.set(scratch);
+            layer.apply(&input, &mut output, residual);
+            let reused = SINGLE.take();
+            assert_eq!(reused.len(), len.max(size));
+            if len >= size {
+                assert_eq!(ptr, reused.as_ptr());
+            }
+            let (active, spare) = reused.split_at(size);
+            assert!(active.iter().all(|x| x.is_finite()));
+            assert!(spare.iter().all(|x| x.is_nan()));
+            SINGLE.set(reused);
+            for (i, row) in output.iter().enumerate() {
+                let border = matches!(i / 10, 0 | 9) || matches!(i % 10, 0 | 9);
+                let expected = if border {
+                    [0.; N]
+                } else {
+                    let factor = if residual { 2. } else { 1. };
+                    taps.map(|w| factor * (1. + w * input[i + 11][0]))
+                };
+                assert_eq!(*row, expected);
+            }
+        }
+    }
+
     #[test]
-    fn wide_convolutions_overwrite_reused_scratch() {
+    fn single_convolutions_reuse_scratch_across_widths() {
         if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
             return;
         }
-        let layer = super::Layer {
-            transformed: vec![[1. / 128.; 16]; 36 * 128 * 128 / 16],
-            weights: Vec::new(),
-            bias: [1.; 128],
-        };
-        let input = [[0.; 128]; 100];
-        let mut output = [[0.; 128]; 100];
-        layer.apply(&input, &mut output, false);
-        let mut scratch = SINGLE.take();
-        assert_eq!(scratch.len(), SINGLE_ROWS * 128);
-        let ptr = scratch.as_ptr();
-        scratch.fill(f32::NAN);
-        SINGLE.set(scratch);
-        layer.apply(&input, &mut output, true);
-        let reused = SINGLE.take();
-        assert_eq!(ptr, reused.as_ptr());
-        assert!(reused.iter().all(|x| x.is_finite()));
-        for (i, row) in output.iter().enumerate() {
-            let border = matches!(i / 10, 0 | 9) || matches!(i % 10, 0 | 9);
-            assert_eq!(*row, [if border { 0. } else { 2. }; 128]);
-        }
+        SINGLE.set(Vec::new());
+        check_single_scratch::<32>();
+        check_single_scratch::<48>();
+        check_single_scratch::<128>();
+        check_single_scratch::<32>();
+        let scratch = SINGLE.take();
+        assert_eq!(scratch.len(), 45 * 4 * 48);
     }
 }
 
@@ -369,6 +411,7 @@ impl<const N: usize> Layer<N> {
             // SAFETY: feature detection guards the direct and transformed kernels.
             unsafe {
                 if M == N && !self.transformed.is_empty() {
+                    let src = src.as_flattened().as_chunks::<N>().0.first_chunk().unwrap();
                     return tiles::convolve(src, dst, &self.transformed, &self.bias, residual);
                 }
                 if N == 24 {
