@@ -1,5 +1,5 @@
 use crystaply_amazons::{Action, Board, Player, Square};
-use crystaply_engine::{Game, Position, TreePosition};
+use crystaply_engine::{Game, TreePosition};
 
 #[test]
 fn snapshots_restore_both_sides_and_pending_shots() {
@@ -45,8 +45,6 @@ fn opening_has_60_queen_moves_and_1232_complete_turns() {
     assert_eq!(board.turns().count(), turns);
     for turn in board.turns() {
         assert_eq!(board.play(turn).unwrap().to_move(), Player::White);
-        assert_eq!(board.play(turn), Some(board.play_generated(turn)));
-        assert!(board.legal(turn));
     }
     assert_eq!(
         board

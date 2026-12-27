@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 1080 252" width="1080" height="252" role="img" aria-labelledby="title description">
+  <title id="title">CrystaPly</title>
+  <desc id="description">A faceted crystal floats above a seven by seven Ataxx board. Branches connect a piece to three candidate moves.</desc>
+  <defs>
+    <linearGradient id="ink" x2="1" y2=".45">
+      <stop stop-color="#091529"/>
+      <stop offset="1" stop-color="#112e46"/>
+    </linearGradient>
+    <linearGradient id="glint" x2="1" y2="1">
+      <stop stop-color="#dcfff8"/>
+      <stop offset="1" stop-color="#47e8d4"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#22ead3" stop-opacity=".36"/>
+      <stop offset="1" stop-color="#22ead3" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="13" cy="13" r="1.1" fill="#7db0e2" opacity=".22"/>
+    </pattern>
+    <pattern id="squares" width="2" height="2" patternUnits="userSpaceOnUse">
+      <path fill="#1b415e" d="M0 0h2v2H0z"/>
+      <path fill="#285776" d="M0 0h1v1H0zM1 1h1v1H1z"/>
+    </pattern>
+    <g id="piece">
+      <path fill="currentColor" d="M-16 0a16 8 0 0 1 32 0v5a16 8 0 0 1-32 0z"/>
+      <ellipse rx="16" ry="8" stroke="#fff" stroke-opacity=".6" stroke-width="1.5"/>
+      <ellipse rx="10" ry="4.8" fill="none" stroke="currentColor" opacity=".55"/>
+    </g>
+    <g id="choice" fill="#113953" stroke="#5af5de" stroke-width="2.5">
+      <ellipse rx="11" ry="5.5"/>
+    </g>
+    <path id="star" d="M0-10Q1-1 8 0Q1 1 0 10Q-1 1-8 0Q-1-1 0-10" fill="#c3fff8"/>
+  </defs>
+  <rect width="1080" height="252" rx="20" fill="url(#ink)"/>
+  <rect x="493" y="12" width="575" height="228" rx="12" fill="url(#dots)"/>
+  <path d="M62 49h43m8 0h11" stroke="#54ebd4" stroke-width="5" stroke-linecap="round"/>
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <text x="55" y="149" font-size="104" font-weight="700" letter-spacing="-5" fill="#f4faff">Crysta<tspan fill="url(#glint)">Ply</tspan></text>
+    <text x="62" y="207" font-size="24" font-weight="600" letter-spacing="4.4" fill="#b8d2eb">NEURAL BOARD GAME ENGINE</text>
+  </g>
+  <g transform="translate(828 121.5)">
+    <path d="M-203 0H203v10L0 111.5-203 10z" fill="#071427" stroke="#326180" stroke-width="2"/>
+    <rect width="7" height="7" fill="url(#squares)" transform="matrix(29 14.5 -29 14.5 0 -101.5)"/>
+    <path d="M0-101.5 203 0 0 101.5-203 0z" fill="none" stroke="#5688a8" stroke-width="2"/>
+    <ellipse rx="128" ry="68" fill="url(#light)"/>
+    <path d="m-174 0 58-29m-58 29h58m-58 0 58 29" stroke="#5af5de" stroke-width="2.5" fill="none"/>
+    <use xlink:href="#choice" x="-116" y="-29"/>
+    <use xlink:href="#choice" x="-116"/>
+    <use xlink:href="#choice" x="-116" y="29"/>
+    <g fill="#61f3df" color="#128e91">
+      <use xlink:href="#piece" x="-174" y="-5"/>
+      <use xlink:href="#piece" x="174" y="-5"/>
+    </g>
+    <g fill="#ffca86" color="#bc6943">
+      <use xlink:href="#piece" y="-92"/>
+      <use xlink:href="#piece" y="82"/>
+    </g>
+    <ellipse cy="36" rx="40" ry="12" fill="#061d32" opacity=".6"/>
+    <ellipse cy="36" rx="27" ry="6" fill="#3de7d2" opacity=".5"/>
+    <g transform="translate(0 -23) scale(.87)">
+      <path d="M0-60 48-8 0 55-48-8z" fill="#19acbd"/>
+      <path d="M0-60-48-8-14-16z" fill="#e6fffb"/>
+      <path d="M0-60-14-16 24-5z" fill="#6dffea"/>
+      <path d="M0-60 24-5 48-8z" fill="#24dcd9"/>
+      <path d="M-48-8-14-16 0 55z" fill="#41d6dc"/>
+      <path d="M0 55 24-5 48-8z" fill="#2774b9"/>
+      <path d="M0-60 48-8 0 55-48-8zM-48-8-14-16 24-5 48-8M0-60-14-16 0 55 24-5 0-60"
+            fill="none" stroke="#bdfff9" stroke-width="1.5" stroke-linejoin="round"/>
+    </g>
+    <use xlink:href="#star" x="-53" y="-65"/>
+    <use xlink:href="#star" x="71" y="-27"/>
+    <use xlink:href="#star" transform="translate(51 -78) scale(.6)"/>
+  </g>
+</svg>

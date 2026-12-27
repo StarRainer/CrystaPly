@@ -244,6 +244,7 @@ class ReanalysisTests(unittest.TestCase):
         )
         info = dict(
             game=args.game,
+            search="puct",
             format=2,
             dataset_id=ann.digest(self.path),
             model_id=ann.digest(model),
@@ -288,15 +289,9 @@ class ReanalysisTests(unittest.TestCase):
         self.assertEqual(len(check(other)), 1)
 
     def test_unresolved_shot_cannot_hide_a_visited_terminal_win(self):
-        raw = bytearray(self.path.read_bytes())
-        SEARCH.pack_into(raw, 8 + records.HEADER.size, 0, 12, Proof.UNKNOWN, 8)
-        SEARCH.pack_into(
-            raw, len(raw) - records.ENTRY.size - SEARCH.size, 0, 6, Proof.UNKNOWN, 4096
-        )
-        self.path.write_bytes(raw)
         info = dict(game="amazons", factor=2, dataset_id=ann.digest(self.path))
         row = ann.Annotation((4096,), (1,), 0, 12, Proof.UNKNOWN, 4096, 1, (1,))
-        with self.assertRaisesRegex(ValueError, "terminal win"):
+        with self.assertRaisesRegex(ValueError, "visited terminal win"):
             list(ann.aligned(self.path, "amazons", info, {(17, 111, 1): row}))
 
     def test_binding_and_integrity(self):

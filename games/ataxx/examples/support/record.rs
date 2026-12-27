@@ -1,5 +1,10 @@
 //! Encode a searched Ataxx turn in the same order for self-play and matches.
-use crystaply_ataxx::Action;
+use crystaply_ataxx::{Action, MAX_PLIES};
+
+/// Bound the move records only. The self-play game header is separate.
+pub(super) fn max_moves_bytes(max_actions: usize, bytes_per_action: usize) -> usize {
+    usize::from(MAX_PLIES) * (15 + bytes_per_action * max_actions)
+}
 
 pub fn searched(data: &mut Vec<u8>, played: Action, target: &super::SearchTarget<Action>) {
     data.extend_from_slice(&(played.policy_index() as u16).to_le_bytes());

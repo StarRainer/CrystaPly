@@ -46,10 +46,10 @@ impl GameLog<'_> {
             self.setup.limit.unwrap_or(Duration::MAX),
             self.setup.visits,
             Puct::default(),
-            targets::checked(|b, actions| {
+            |b, actions| {
                 calls += 1;
                 model.evaluate(b, actions)
-            }),
+            },
         )
         .expect("nonterminal native turn");
         self.record(
@@ -250,9 +250,17 @@ fn main() -> Result<()> {
     binding.extend_from_slice(&native);
     binding.extend_from_slice(&candidate);
     let mut first = 0;
+    let layout = layout::layout(&native);
+    // Board history and move log, plus vector growth for captured evidence.
+    let per_game = 64 * 1024
+        + if setup.capture {
+            2 * record::max_moves_bytes(layout.max_actions, 6)
+        } else {
+            0
+        };
     batch::wire::serve(
         &binding,
-        layout::layout(&native),
+        layout,
         &|b, actions| model.evaluate(b, actions),
         args,
         |data, pool, channel| {
@@ -263,14 +271,6 @@ fn main() -> Result<()> {
                 }
                 games.extend(pair(text, setup)?);
             }
-            // Reserve space for each board's history and at most 401 move records.
-            // Allow for vector growth with 401 turns and up to 408 actions each.
-            let per_game = 65536
-                + if setup.capture {
-                    2 * 401 * (15 + 6 * 408)
-                } else {
-                    0
-                };
             let retained = games.len() * per_game;
             pool.run(&mut games, channel, retained)?;
             let mut out = String::new();
@@ -287,8 +287,11 @@ mod tests {
 
     #[test]
     fn illegal_recommendation_loses_for_the_moving_side() {
+        let mut weights = b"CPAXNET1".to_vec();
+        weights.extend_from_slice(&16u32.to_le_bytes());
+        weights.resize(16 + 4 * (73 * 16 + 17 * 18), 0);
         let setup = Match {
-            native: &Evaluator::default(),
+            native: &Evaluator::load(&weights).unwrap(),
             visits: 1,
             limit: None,
             capture: true,

@@ -15,7 +15,7 @@ from pathlib import Path
 from botzone.smoke import MARKER, _expect_rejection, smoke_session
 from games.amazons import verify as amazons
 from games.ataxx import verify as ataxx
-from training.model_format import inspect_model
+from training.model_format import validate_weights
 
 GAMES = {"Amazons": ("main.rs", amazons), "Ataxx": ("ataxx.rs", ataxx)}
 
@@ -186,7 +186,7 @@ def search_config(path, model):
 
 
 def validate_model(model, game):
-    inspect_model(model, game.lower())
+    validate_weights(model, game.lower())
 
 
 def storage_binding(folder):
@@ -258,8 +258,7 @@ def compile_source(data, assets, persistent, rules):
             check=True,
         )
         sample = f"1\n{rules.FIRST}\n"
-        if assets:
-            check_dependencies([str(binary)], folder, sample, assets)
+        check_dependencies([str(binary)], folder, sample, assets)
         if persistent:
             smoke_session([str(binary)], folder, assets=assets, rules=rules)
             return "compiled+persistent"
@@ -282,18 +281,14 @@ def compile_source(data, assets, persistent, rules):
 def build(args):
     if args.out.exists():
         raise ValueError("Choose a new output directory")
-    source, files = bundle(ROOT, args.game)
-    assets = {}
-    if any(x is not None for x in (args.model, args.runtime, args.data_version)):
-        if args.persistent is None:
-            raise ValueError(
-                "Select --persistent or --single-run for a storage-backed player"
-            )
-        source, assets = storage_assets(args, source)
-    persistent = bool(args.persistent)
+    persistent = args.persistent
+    if type(persistent) is not bool:
+        raise ValueError("Select --persistent or --single-run")
     reuse = getattr(args, "reuse_tree", False)
-    if reuse and (not persistent or (args.game == "Amazons" and not assets)):
+    if reuse and not persistent:
         raise ValueError("Tree reuse requires persistent PUCT play")
+    source, files = bundle(ROOT, args.game)
+    source, assets = storage_assets(args, source)
     if source.count(ENV_REUSE) != 1:
         raise ValueError("Missing or ambiguous tree reuse binding")
     source = source.replace(ENV_REUSE, reuse_binding(reuse))
@@ -331,7 +326,6 @@ def main():
     cli = argparse.ArgumentParser(
         prog="python -m botzone.package",
         description=__doc__,
-        epilog="Supply --model, --runtime, --data-version and a mode together for neural play.",
     )
     cli.add_argument(
         "--game",
@@ -342,33 +336,37 @@ def main():
     cli.add_argument(
         "--out", required=True, type=Path, help="New local build directory"
     )
-    cli.add_argument("--model", type=Path, help="Exported inference weights")
-    cli.add_argument("--runtime", type=Path, help="Private search settings JSON")
-    cli.add_argument("--data-version", help="New version under data/<game>")
+    cli.add_argument(
+        "--model", required=True, type=Path, help="Exported inference weights"
+    )
+    cli.add_argument(
+        "--runtime", required=True, type=Path, help="Private search settings JSON"
+    )
+    cli.add_argument(
+        "--data-version", required=True, help="New version under data/<game>"
+    )
     cli.add_argument(
         "--reuse-tree",
         action="store_true",
         help="Experimentally retain matched subtrees between persistent PUCT turns",
     )
-    mode = cli.add_mutually_exclusive_group()
+    mode = cli.add_mutually_exclusive_group(required=True)
     mode.add_argument(
         "--persistent",
         action="store_true",
-        default=None,
         help="Keep one process alive between turns",
     )
     mode.add_argument(
         "--single-run",
         dest="persistent",
         action="store_false",
-        help="Exit after each move (default without storage)",
+        help="Exit after each move",
     )
     args = cli.parse_args()
     # Prevent local training settings and credentials from reaching subprocesses.
     for key in list(os.environ):
         if key.startswith(("BOTZONE_", "CRYSTAPLY_")):
             del os.environ[key]
-    os.environ["CRYSTAPLY_TIME_MS"] = "0"
     try:
         report = build(args)
     except (OSError, ValueError, subprocess.SubprocessError) as error:

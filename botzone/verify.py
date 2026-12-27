@@ -38,8 +38,6 @@ def check_file(record, data, name):
 
 def check_resources(root, game, storage):
     """Only open canonical paths derived from a validated storage version."""
-    if storage == []:
-        return None, []
     if not isinstance(storage, list) or len(storage) != 2:
         raise ValueError("Expected exactly one model and one search configuration")
     if not all(isinstance(r, dict) and isinstance(r.get("path"), str) for r in storage):
@@ -79,10 +77,37 @@ def check_resources(root, game, storage):
     return folder, assets
 
 
+def verified_receipt(row):
+    """Accept completed uploads and remote checks, including legacy receipts."""
+    action = row.get("action")
+    if action not in ("upload", "verify") or row.get("verified") is not True:
+        return False
+    # Only legacy read-only checks omitted dry_run. Upload previews can be
+    # verified when the remote file already has the requested content.
+    legacy = "account_id" not in row
+    if row.get("dry_run") is not False and not (
+        legacy and action == "verify" and "dry_run" not in row
+    ):
+        return False
+    if not legacy or "verification" in row:
+        if row.get("verification") != "remote_sha256":
+            return False
+    uploaded, reused = row.get("uploaded"), row.get("reused")
+    if action == "verify":
+        # A reconciliation verifies the file without proving who uploaded it.
+        return uploaded is None and reused is None
+    if legacy and "uploaded" not in row:
+        # Older upload receipts only reported reuse.
+        return "reused" not in row or type(reused) is bool
+    return (uploaded is True and reused is False) or (
+        uploaded is False and reused is True
+    )
+
+
 def match_receipts(assets, account, receipts):
     """Compare saved Botzone storage.py results without contacting the site."""
     if account is None and not receipts:
-        return "not_checked" if assets else "not_required"
+        return "not_checked"
     if (
         not assets
         or not re.fullmatch("[a-f0-9]{24}", account or "")
@@ -96,17 +121,10 @@ def match_receipts(assets, account, receipts):
         if not isinstance(remote, str) or remote not in pending:
             raise ValueError(f"Unknown or duplicate remote file in {path}")
         expected = pending.pop(remote)
-        if row.get("author_id") != account:
+        owners = [row[key] for key in ("account_id", "author_id") if key in row]
+        if not owners or any(owner != account for owner in owners):
             raise ValueError(f"Wrong storage account in {path}")
-        # An upload preview can say verified=true for an already present file.
-        # The read-only verify command has no dry_run field.
-        action = row.get("action")
-        if (
-            action not in ("upload", "verify")
-            or row.get("dry_run", False) is not False
-            or (action == "upload" and "dry_run" not in row)
-            or row.get("verified") is not True
-        ):
+        if not verified_receipt(row):
             raise ValueError(
                 f"Expected a verified upload or verification receipt: {path}"
             )
@@ -145,7 +163,7 @@ def verify(directory, account=None, receipts=()):
     check_file(report, source, source_path.name)
     source.decode("utf-8")
     folder, assets = check_resources(root, game, report.get("storage"))
-    binding = package.storage_binding(folder) if folder else package.DATA_MARKER
+    binding = package.storage_binding(folder)
     keep = package.KEEP_ON if persistent else package.KEEP_OFF
     if (
         source.count(package.DATA_PREFIX) != 1
@@ -153,7 +171,7 @@ def verify(directory, account=None, receipts=()):
         or source.count(keep) != 1
         or package.ENV_MODE in source
         or f"pub mod crystaply_{game.lower()} {{".encode() not in source
-        or (reuse and (not persistent or (game == "Amazons" and not folder)))
+        or (reuse and not persistent)
         or source.count(package.REUSE_PREFIX) != int("reuse_tree" in report)
         or ("reuse_tree" in report and package.reuse_binding(reuse) not in source)
     ):

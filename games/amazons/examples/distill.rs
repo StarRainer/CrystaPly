@@ -1,6 +1,6 @@
 //! Stream complete self-play games and search distributions into a local shard.
 use crystaply_amazons::{Action, Board, Square, neural::load_model};
-use crystaply_engine::{Game, Outcome, TreePosition, Uct, tree_policy};
+use crystaply_engine::{Game, Outcome, TreePosition};
 
 #[path = "../../../training/selfplay.rs"]
 mod selfplay;
@@ -54,7 +54,6 @@ struct Match {
     positions: Vec<(usize, <Board as Game>::Player)>,
     ply: usize,
     rng: u64,
-    teacher_seed: u64,
     visits: u32,
     sampling: Sampling,
 }
@@ -77,7 +76,6 @@ impl Match {
             positions: Vec::new(),
             ply,
             rng,
-            teacher_seed: 0,
             visits,
             sampling,
         }
@@ -94,8 +92,8 @@ impl Task<Board> for Match {
     fn next(&mut self) -> Option<(Board, u32)> {
         self.board.legal_actions().next()?;
         let visits = budget(self.sampling, self.ply, self.visits, &mut self.rng);
-        // The original UCT and neural generators consume this seed alike.
-        self.teacher_seed = next(&mut self.rng);
+        // Keep the per-decision draw so existing neural shards replay exactly.
+        next(&mut self.rng);
         Some((self.board, visits))
     }
 
@@ -120,6 +118,11 @@ impl Task<Board> for Match {
 }
 
 impl Episode<Board> for Match {
+    fn max_record_bytes(max_actions: usize, bytes_per_action: usize) -> usize {
+        // Each of the 56 possible arrows follows a separate queen decision.
+        2 * 56 * (49 + bytes_per_action * max_actions)
+    }
+
     fn finish(mut self) -> Vec<u8> {
         assert!(self.board.legal_actions().next().is_none());
         for (at, side) in self.positions {
@@ -129,60 +132,26 @@ impl Episode<Board> for Match {
     }
 }
 
-fn uct_game(id: u64, visits: u32, sampling: Sampling) -> Vec<u8> {
-    let mut game = Match::new(id, visits, sampling);
-    while let Some((board, budget)) = game.next() {
-        let root = tree_policy(board, budget, Uct::default(), game.teacher_seed).unwrap();
-        let best_action = root.actions.iter().max_by_key(|entry| entry.1).unwrap().0;
-        game.accept(
-            SearchTarget {
-                policy: None,
-                root,
-                best_action,
-                proof: None,
-                capacity_limited: false,
-                budget,
-            },
-            std::time::Duration::ZERO,
-        );
-    }
-    game.finish()
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = selfplay::Options::parse(
-        "distill FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--gumbel CANDIDATES | --root-noise WEIGHT TOTAL] [--forced-playouts K] [--temperature TURN EARLY LATE | --sharpen AFTER ONE_IN]",
+        "distill FILE START_ID GAMES VISITS WORKERS MODEL [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--gumbel CANDIDATES | --root-noise WEIGHT TOTAL] [--forced-playouts K] [--temperature TURN EARLY LATE | --sharpen AFTER ONE_IN]",
     )?;
+    let model = load_model(&options.model)?;
     let magic = if options.sampling.extended() {
         b"CPAZ03\0\0"
     } else {
         b"CPAZ02\0\0"
     };
-    if let Some(bytes) = &options.model {
-        let model = load_model(bytes)?;
-        if options.batched() {
-            return options.generate_batches(
-                magic,
-                layout::layout(bytes),
-                |b, a| model.evaluate(b, a),
-                |rows| model.evaluate_batch(rows),
-                Match::new,
-            );
-        }
-        return options.generate_puct(magic, |b, a| model.evaluate(b, a), Match::new);
+    if options.batched() {
+        return options.generate_batches(
+            magic,
+            layout::layout(&options.model),
+            |b, a| model.evaluate(b, a),
+            |rows| model.evaluate_batch(rows),
+            Match::new,
+        );
     }
-    if options.reuse_tree || options.eval_cache != 0 {
-        return Err("Amazons reuse requires a PUCT model".into());
-    }
-    selfplay::generate(
-        options.path,
-        magic,
-        options.start,
-        options.games,
-        options.workers,
-        |id| uct_game(id, options.visits, options.sampling),
-    )?;
-    Ok(())
+    options.generate_puct(magic, |b, a| model.evaluate(b, a), Match::new)
 }
 
 #[cfg(test)]
@@ -191,7 +160,19 @@ mod tests {
     use selfplay::choose;
 
     #[test]
+    fn record_bounds_match_python_generation_windows() {
+        let max_actions = layout::layout(b"CPAZNET1").max_actions;
+        assert_eq!(Match::max_record_bytes(max_actions, 6), 78_064);
+        assert_eq!(Match::max_record_bytes(max_actions, 10), 126_448);
+    }
+
+    #[test]
     fn default_schedule_keeps_budget_and_rng_stream() {
+        let mut game = Match::new(0, 9, Sampling::default());
+        let mut expected = game.rng;
+        assert_eq!(game.next().unwrap().1, 9);
+        assert_eq!(game.rng, next(&mut expected));
+
         let mut rng = 13;
         for (ply, n) in [9, 4, 9, 4].into_iter().enumerate() {
             assert_eq!(budget(Sampling::default(), ply, 9, &mut rng), n);

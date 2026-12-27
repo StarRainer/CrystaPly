@@ -3,16 +3,14 @@
 mod protocol;
 mod settings;
 
-use settings::{PlayerConfig, Settings};
+use settings::PlayerConfig;
 
 use crystaply_amazons::{
     Action, Board, Turn,
     neural::{Predictor, load_model},
 };
-use crystaply_engine::{
-    Limits, PolicySession, Simulations, TreePosition, Uct, policy_search, search, tree_search,
-};
-use std::io::{self, BufRead, Write};
+use crystaply_engine::{PolicySession, Puct, Simulations, policy_search};
+use std::io;
 use std::time::{Duration, Instant};
 
 fn apply_line(board: Board, line: &str, first: bool) -> Result<Board, &'static str> {
@@ -23,92 +21,15 @@ fn apply_line(board: Board, line: &str, first: bool) -> Result<Board, &'static s
     board.play(line.parse()?).ok_or("illegal turn in history")
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
-    Policy,
-    Value,
-    Both,
-}
-
-fn neural_mode() -> Result<Mode, &'static str> {
-    if settings::BOTZONE_DATA.is_some() {
-        return Ok(Mode::Both);
-    }
-    match std::env::var("CRYSTAPLY_NN_MODE").as_deref() {
-        Ok("policy") => Ok(Mode::Policy),
-        Ok("value") => Ok(Mode::Value),
-        Ok("both") | Err(std::env::VarError::NotPresent) => Ok(Mode::Both),
-        _ => Err("invalid neural search mode"),
-    }
-}
-
-fn evaluator(
-    model: &dyn Predictor,
-    mode: Mode,
-) -> impl FnMut(&Board, &mut [(Action, f32)]) -> f32 + '_ {
-    move |position, actions| {
-        let output = model.predict(position);
-        if !matches!(mode, Mode::Value) {
-            for (action, logit) in actions {
-                *logit = output.logit(*action);
-            }
-        }
-        if !matches!(mode, Mode::Policy) {
-            output.value
-        } else {
-            position.value()
-        }
-    }
-}
-
-fn neural(
+fn choose(
     board: Board,
+    budget: Duration,
+    search: Puct,
     model: &dyn Predictor,
-    started: Instant,
-    settings: Settings,
-    mode: Mode,
 ) -> Result<Turn, &'static str> {
-    let Settings { budget, search } = settings;
-    let result = policy_search(
-        board,
-        budget.saturating_sub(started.elapsed()),
-        u32::MAX,
-        search,
-        evaluator(model, mode),
-    )
-    .ok_or("no legal turn")?;
+    let result = policy_search(board, budget, u32::MAX, search, |b, a| model.evaluate(b, a))
+        .ok_or("no legal turn")?;
     Turn::try_from(result.path.as_slice())
-}
-
-fn reply(board: Board, budget: Duration, use_tree: bool) -> Option<Turn> {
-    if use_tree {
-        let path = tree_search(board, budget, u32::MAX, Uct::default());
-        Turn::try_from(path.as_slice()).ok()
-    } else {
-        let limits = Limits {
-            time: Some(budget),
-            depth: 56,
-            nodes: None,
-        };
-        Some(search(&board, limits)?.best)
-    }
-}
-
-fn play(
-    input: impl BufRead,
-    output: impl Write,
-    started: Instant,
-    keep_running: bool,
-    mut choose: impl FnMut(Board, Instant) -> Result<Turn, &'static str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    protocol::play(
-        input,
-        output,
-        started,
-        keep_running,
-        apply_line,
-        |b, t, _| choose(b, t),
-    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -116,36 +37,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = PlayerConfig::load()?;
     let reuse = config.reuse_tree();
     let PlayerConfig {
-        model,
+        model: bytes,
         settings,
         keep_running,
     } = config;
-    let Some(bytes) = model else {
-        let use_tree = match std::env::var("CRYSTAPLY_SEARCH").as_deref() {
-            Ok("uct") => true,
-            Ok("alpha-beta") | Err(std::env::VarError::NotPresent) => false,
-            _ => return Err("CRYSTAPLY_SEARCH must be alpha-beta or uct".into()),
-        };
-        return play(
-            io::stdin().lock(),
-            io::stdout().lock(),
-            started,
-            keep_running,
-            |board, clock| {
-                reply(
-                    board,
-                    settings.budget.saturating_sub(clock.elapsed()),
-                    use_tree,
-                )
-                .ok_or("no legal turn")
-            },
-        );
-    };
-    let mode = neural_mode()?;
     let model = load_model(&bytes)?;
     drop(bytes);
-    let mut session =
-        reuse.then(|| PolicySession::new(settings.search, evaluator(model.as_ref(), mode)));
+    let mut session = reuse.then(|| {
+        PolicySession::new(settings.search, |b: &Board, a: &mut [(Action, f32)]| {
+            model.evaluate(b, a)
+        })
+    });
     protocol::play(
         io::stdin().lock(),
         io::stdout().lock(),
@@ -153,18 +55,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep_running,
         apply_line,
         |board, clock, history: Option<[Turn; 2]>| {
+            let budget = settings.budget.saturating_sub(clock.elapsed());
             let Some(session) = &mut session else {
-                return neural(board, model.as_ref(), clock, settings, mode);
+                return choose(board, budget, settings.search, model.as_ref());
             };
             let actions = history.map(|turns| turns.map(Turn::actions));
             let path = actions.as_ref().map_or(&[][..], |a| a.as_flattened());
             let turn = session
-                .search(
-                    board,
-                    path,
-                    settings.budget.saturating_sub(clock.elapsed()),
-                    Simulations::New(u32::MAX),
-                )
+                .search(board, path, budget, Simulations::New(u32::MAX))
                 .ok_or("no legal turn")?;
             Turn::try_from(turn.result.path.as_slice())
         },
@@ -213,12 +111,13 @@ mod tests {
             let mut positions = positions.into_iter();
             let old = Instant::now() - Duration::from_secs(1);
             let mut first_request = true;
-            play(
+            protocol::play(
                 requests.as_bytes(),
                 &mut output,
                 old,
                 true,
-                |board, started| {
+                apply_line,
+                |board, started, _| {
                     assert_eq!(positions.next(), Some(board));
                     assert_eq!(started == old, first_request);
                     first_request = false;
@@ -237,12 +136,13 @@ mod tests {
             let input = format!("1\n-1 -1 -1 -1 -1 -1\n{bad}\n");
             for keep in [false, true] {
                 let mut output = Vec::new();
-                let result = play(
+                let result = protocol::play(
                     input.as_bytes(),
                     &mut output,
                     Instant::now(),
                     keep,
-                    |board, _| Ok(board.turns().next().unwrap()),
+                    apply_line,
+                    |board, _, _| Ok(board.turns().next().unwrap()),
                 );
                 assert_eq!(result.is_err(), keep);
                 let text = String::from_utf8(output).unwrap();
@@ -252,23 +152,23 @@ mod tests {
         }
     }
 
+    fn predictor() -> Box<dyn Predictor> {
+        let mut bytes = b"CPAZNET1".to_vec();
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.resize(16 + 4 * (73 * 16 + 17 * 60), 0);
+        load_model(&bytes).unwrap()
+    }
+
     #[test]
     fn neural_turns_are_legal_even_at_the_deadline() {
-        let mut bytes = b"CPAZNET1".to_vec();
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.resize(16 + 4 * (73 * 16 + 17 * 60), 0);
-        let model = load_model(&bytes).unwrap();
+        let model = predictor();
         for ms in [0, 10] {
-            let turn = neural(
+            let turn = choose(
                 Board::default(),
+                Duration::from_millis(ms),
+                Puct::default(),
                 model.as_ref(),
-                Instant::now(),
-                Settings {
-                    budget: Duration::from_millis(ms),
-                    search: Default::default(),
-                },
-                Mode::Both,
             )
             .unwrap();
             assert_eq!(
@@ -281,20 +181,14 @@ mod tests {
 
     #[test]
     fn replies_can_be_replayed_by_either_player() {
-        for use_tree in [false, true] {
-            let opening = "1\n-1 -1 -1 -1 -1 -1\n";
-            let black = reply(
-                position(opening).unwrap(),
-                Duration::from_millis(10),
-                use_tree,
-            )
-            .unwrap();
-            let board = position(&format!("1\n{black}")).unwrap();
-            assert_eq!(board.to_move(), Player::White);
-            let white = reply(board, Duration::from_millis(10), use_tree).unwrap();
-            let next = position(&format!("2\n-1 -1 -1 -1 -1 -1\n{black}\n{white}")).unwrap();
-            assert_eq!(next.to_move(), Player::Black);
-        }
+        let model = predictor();
+        let reply = |board| choose(board, Duration::ZERO, Puct::default(), model.as_ref()).unwrap();
+        let black = reply(position("1\n-1 -1 -1 -1 -1 -1\n").unwrap());
+        let board = position(&format!("1\n{black}")).unwrap();
+        assert_eq!(board.to_move(), Player::White);
+        let white = reply(board);
+        let next = position(&format!("2\n-1 -1 -1 -1 -1 -1\n{black}\n{white}")).unwrap();
+        assert_eq!(next.to_move(), Player::Black);
     }
 
     #[test]

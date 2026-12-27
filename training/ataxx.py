@@ -6,8 +6,8 @@ from pathlib import Path
 
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
-from .generate import EXTENDED, MAGIC, cache_identity, read_shard
 from .publish import cache_writer
+from .shards import EXTENDED, MAGIC, cache_identity, read_shard
 from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights, read_policy
 
 GAME = struct.Struct("<QHB")
@@ -110,7 +110,7 @@ def turns(path, *, compact=False, dataset_id=None, ordered=False):
                 if previous is not None:
                     target.check_after(previous, same_player=False)
                 if ply + 1 == plies:
-                    target.check_terminal(require_win_proof=True)
+                    target.check_terminal()
                 previous = target
                 if compact:
                     target = PackedTarget(

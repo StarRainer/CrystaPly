@@ -16,7 +16,6 @@
 //! ```
 
 mod board;
-mod evaluation;
 mod movegen;
 pub mod neural;
 mod turn;

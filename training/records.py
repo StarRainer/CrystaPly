@@ -4,8 +4,8 @@ import struct
 from functools import cache
 from pathlib import Path
 
-from .generate import EXTENDED, MAGIC, cache_identity, read_shard
 from .publish import cache_writer
+from .shards import EXTENDED, MAGIC, cache_identity, read_shard
 from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights, read_policy
 
 HEADER = struct.Struct("<QQQQBBHH")
@@ -57,14 +57,13 @@ def legal_ids(us, occupied, shooter):
     return actions
 
 
-def _check_terminal(expected, last_target, has_proof):
+def _check_terminal(expected, last_target):
     if expected is None:
         return
     us, them, walls, shooter, outcome = expected
     if shooter != 64 or outcome != 0 or legal_ids(us, us | them | walls, shooter):
         raise ValueError("Incomplete Amazons game or incorrect result")
-    # One teacher plays the whole game. Any proof rules out plain UCT.
-    last_target.check_terminal(require_win_proof=has_proof)
+    last_target.check_terminal()
 
 
 def _decisions(raw):
@@ -135,22 +134,18 @@ def samples(path, *, compact=False, dataset_id=None):
 
     previous_game = expected = None
     last_target = None
-    has_proof = False
     seen = set()
     for game, us, them, walls, shooter, target, start, end in _decisions(raw):
         if game != previous_game:
-            _check_terminal(expected, last_target, has_proof)
+            _check_terminal(expected, last_target)
             if shooter != 64 or game in seen or game >= 2**63:
                 raise ValueError("Invalid start of an Amazons game")
             seen.add(game)
             previous_game = game
-            # Only v2 can come from UCT, which supplies no terminal proofs.
-            has_proof = extended
         elif expected != (us, them, walls, shooter, target.outcome):
             raise ValueError("Amazons position or outcome disagrees with prior action")
         else:
             target.check_after(last_target, same_player=shooter != 64)
-        has_proof |= target.proof != Proof.UNKNOWN
         src, dst = divmod(target.played_action, 64)
         if shooter == 64:
             moved = us ^ (1 << src) ^ (1 << dst)
@@ -169,7 +164,7 @@ def samples(path, *, compact=False, dataset_id=None):
                 extended,
             )
         yield game, us, them, walls, shooter, target
-    _check_terminal(expected, last_target, has_proof)
+    _check_terminal(expected, last_target)
 
 
 def records(path):

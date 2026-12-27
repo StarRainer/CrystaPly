@@ -1,55 +1,86 @@
-# CrystaPly
+# ![CrystaPly](docs/crystaply.svg)
+
+[![CI · main](https://github.com/StarRainer/CrystaPly/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/StarRainer/CrystaPly/actions/workflows/ci.yml)
+[![Rust 1.94.1](https://img.shields.io/badge/Rust-1.94.1-ab5537?logo=rust)](rust-toolchain.toml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-246491?logo=python&logoColor=white)](pyproject.toml)
+[![MIT License](https://img.shields.io/badge/License-MIT-147868)](LICENSE)
 
 [English](README.md) · [架构设计](docs/architecture.md) · [参与贡献](CONTRIBUTING.md)
 
-CrystaPly 是一套面向多种棋类的 Rust 引擎，支持 Botzone 的 [8×8 亚马逊棋](https://wiki.botzone.org.cn/index.php?title=Amazons)和 [7×7 同化棋](docs/ataxx.md)。两个棋种共用树搜索、神经网络训练和简单交互流程。亚马逊棋默认使用 Alpha-Beta 和领地评估，同化棋默认使用 PUCT 和子数评估。两者都可以加载各自的神经网络。
+CrystaPly 是一个通过自对弈训练棋手的命令行工具，支持 **[8×8 亚马逊棋](https://wiki.botzone.org.cn/index.php?title=Amazons)** 和 **[7×7 同化棋](docs/ataxx.md)**。用 CPU 就能在本地试跑，只有参加线上比赛才需要 Botzone 账号。
 
-## 走出第一手
+**它如何学会下棋？** 神经网络为合法动作打分，并预测当前行棋方的得分。Rust 用 PUCT 树搜索比较候选动作，记录各动作的访问次数和最终赛果。PyTorch 用这些棋谱训练新模型，再导出给 Rust，开始下一轮自对弈。两种棋共用搜索和训练代码。
 
-用 [rustup](https://rustup.rs/) 安装 Rust 后，在仓库根目录选择下面一条命令运行。项目固定使用 Rust 1.94.1。这个例子只需要 Rust，在本机 CPU 上运行，无需 Python 或 Botzone 账号。
+| 我想做什么 | 从这里开始 |
+| --- | --- |
+| 看程序走出第一手 | [准备模型](#准备模型)，发送一次首手请求 |
+| 让两个程序对战 | [跑一组换色对局并检查回放](docs/arena.md#run-a-quick-amazons-pair) |
+| 训练自己的模型 | [亚马逊棋](docs/training.md#build-a-small-training-run) 或 [同化棋](docs/ataxx.md#train-and-play) |
+| 将训练好的棋手提交到 Botzone | [离线打包并校验](docs/botzone.md#build-a-submission) |
+
+## 准备模型
+
+用 [rustup](https://rustup.rs/) 安装 Rust，项目固定使用 Rust 1.94.1。以下命令都在仓库根目录运行。**已有对应棋种的 `best.bin` 时**，可以跳过 Python 安装和初始化，直接把首手示例中的模型路径换成自己的文件。
+
+仓库不附带训练好的权重。首次使用时，请安装 Python 3.11 或更高版本，按所用终端选择下面一组命令。
 
 **PowerShell**
 
 ```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install ".[neural]"
+```
+
+**Bash**
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install ".[neural]"
+```
+
+只运行所选棋种对应的那一行。随机初始化的网络可以用来试走和生成第一批自对弈棋谱。权重文件可以重复使用，再次初始化时请换一个输出路径。
+
+```sh
+python -m training.initialize amazons checkpoints/start/amazons.bin --seed 7
+python -m training.initialize ataxx checkpoints/start/ataxx.bin --seed 7
+```
+
+## 走出第一手
+
+### 亚马逊棋
+
+**PowerShell**
+
+```powershell
+$env:CRYSTAPLY_NN_MODEL = 'checkpoints/start/amazons.bin'
 @('1', '-1 -1 -1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone
 ```
 
 **Bash**
 
 ```sh
-printf '1\n-1 -1 -1 -1 -1 -1\n' | cargo run --quiet --release --locked -p crystaply-botzone
+printf '1\n-1 -1 -1 -1 -1 -1\n' | CRYSTAPLY_NN_MODEL=checkpoints/start/amazons.bin \
+  cargo run --quiet --release --locked -p crystaply-botzone
 ```
 
-第一行的 `1` 表示第 1 回合。第二行的六个 `-1` 告诉黑方，对手还没走过棋。输出如 `2 0 0 0 1 0`，表示将棋子从 (2, 0) 移到 (0, 0)，再向 (1, 0) 射箭。搜索结果可能不同。默认程序走完一手后就会退出。
+第一行的 `1` 表示第 1 回合，第二行的六个 `-1` 告诉黑方对手还没走过棋。回复如 `2 0 0 0 1 0`，表示将棋子从 (2, 0) 移到 (0, 0)，再向 (1, 0) 射箭。
 
-## 同化棋
-
-默认程序仍然下亚马逊棋。运行同化棋时指定 `crystaply-ataxx-bot`，每步使用四个坐标。下面是黑方首手的 PowerShell 示例。
+### 同化棋
 
 ```powershell
+$env:CRYSTAPLY_NN_MODEL = 'checkpoints/start/ataxx.bin'
 @('1', '-1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone --bin crystaply-ataxx-bot
 ```
 
-输入和输出的四个数依次是起点和终点的横纵坐标。详见[同化棋的循环规则、策略编码和验证方法](docs/ataxx.md)。按[自对弈训练指南](docs/ataxx.md#train-and-play)生成模型后，将 `CRYSTAPLY_NN_MODEL` 设为同化棋 `best.bin` 的路径即可加载。
+回复如 `0 0 1 1`，表示把 (0, 0) 的棋子复制到 (1, 1)。[同化棋指南](docs/ataxx.md)里有 Bash 命令和规则说明。两个程序默认走完一手就退出，具体走法可能不同。
 
-## 打包 Botzone 提交文件
+## 从首手到参赛
 
-装好 Python 3.11 或更新版本和项目指定的 Rust 工具链后，在仓库根目录任选一条命令。打包全程离线，无需账号、Skill 或第三方 Python 库。
-
-```sh
-python -m botzone.package --game Amazons --single-run --out build/amazons
-python -m botzone.package --game Ataxx --persistent --out build/ataxx
-```
-
-第一条生成亚马逊棋的单次运行版，第二条生成同化棋的长时运行版。脚本会编译 `submission.rs`，实际运行并验证走法，通过后才写入 `build.json`。每次请选择新的输出目录。[打包指南](docs/botzone.md#build-a-submission)介绍了如何选择运行模式、单独存放模型和配置，以及交给发版工具的步骤。
-
-运行 `python -m botzone.verify build/ataxx` 可以[离线校验已有的包](docs/botzone.md#verify-a-submission)，并列出提交到 Botzone 所需的文件和设置。请将 `build/ataxx` 换成实际的打包目录。
-
-## 接下来可以做什么
-
-- [运行一组本地换边对局并校验回放](docs/arena.md)，让两个棋手在同一开局下各执一次黑棋。
-- [配置棋手](docs/botzone.md)，选择搜索算法、每步用时和长时运行模式。
-- [训练一个小模型](docs/training.md)，或阅读[如何接入新棋种](docs/architecture.md#extending-the-workspace)。
+1. [运行本地换色对局](docs/arena.md#run-a-quick-amazons-pair)。沿用上面生成的亚马逊棋权重，查看双方是否都能正常完赛。
+2. [生成棋谱并训练](docs/training.md#build-a-small-training-run)。`selfplay.bin` 保存棋谱，`best.pt` 是 PyTorch 模型，`best.bin` 供 Rust 加载。先核对两端预测，再测棋力。
+3. [离线打包并校验](docs/botzone.md#build-a-submission)。准备训练好的 `best.bin`、[运行配置](docs/training.md#botzone-user-storage)和新的存储版本号。请将模型和配置保存在私有目录。
 
 运行 `cargo test --workspace --locked` 可检查 Rust 代码。测试覆盖亚马逊棋开局的 1,232 种合法走法、双方各走一手的 1,331,198 种序列，以及同化棋前四手的 155,888 种序列。检查游戏配置时需另装 Python 3.11 或更高版本，运行 `python -m training configs/amazons.toml` 即可，无需第三方库。
 

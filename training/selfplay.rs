@@ -58,12 +58,12 @@ fn one_in(n: u32, rng: &mut u64) -> bool {
 }
 
 impl Sampling {
-    /// Parse a single optional model path and the shared scheduling switches.
+    /// Parse the required model path and the shared scheduling switches.
     pub fn parse(
         mut args: impl Iterator<Item = String>,
         visits: u32,
         usage: &'static str,
-    ) -> Result<(Option<String>, Self), Box<dyn std::error::Error>> {
+    ) -> Result<(String, Self), Box<dyn std::error::Error>> {
         let mut model = None;
         let mut sampling = Sampling::default();
         while let Some(arg) = args.next() {
@@ -122,7 +122,7 @@ impl Sampling {
         {
             return Err("Gumbel selects its own candidates and final action".into());
         }
-        Ok((model, sampling))
+        Ok((model.ok_or("missing neural model")?, sampling))
     }
 
     pub fn extended(self) -> bool {
@@ -213,8 +213,8 @@ pub fn valid_game_range(start: u64, games: usize) -> bool {
 }
 
 /// Write each game contiguously. IDs are independent of worker scheduling.
-pub fn generate(
-    path: String,
+fn generate(
+    path: &str,
     magic: &[u8; 8],
     start: u64,
     games: usize,
@@ -263,6 +263,8 @@ pub fn generate(
 }
 
 pub trait Episode<P: TreePosition>: Task<P, Played = P::Action> {
+    /// Maximum encoded size of one game, excluding the shard header.
+    fn max_record_bytes(max_actions: usize, bytes_per_action: usize) -> usize;
     fn finish(self) -> Vec<u8>;
 }
 
@@ -315,7 +317,7 @@ pub fn play_puct<P: TreePosition + Eq + Hash>(
 ) -> Vec<u8> {
     let mut cache = EvaluationCache::new(capacity);
     let cached = |b: &P, actions: &mut [(P::Action, f32)]| cache.evaluate(b, actions, &evaluate);
-    let mut session = PolicySession::new(Puct::default(), targets::checked(cached));
+    let mut session = PolicySession::new(Puct::default(), cached);
     let mut played = None;
     while let Some((board, budget)) = game.next() {
         let turn = session
@@ -338,15 +340,15 @@ pub fn play_puct<P: TreePosition + Eq + Hash>(
 }
 
 pub struct Options {
-    pub path: String,
-    pub start: u64,
-    pub games: usize,
-    pub visits: u32,
-    pub workers: usize,
-    pub model: Option<Vec<u8>>,
+    path: String,
+    start: u64,
+    games: usize,
+    visits: u32,
+    workers: usize,
+    pub model: Vec<u8>,
     pub sampling: Sampling,
-    pub reuse_tree: bool,
-    pub eval_cache: usize,
+    reuse_tree: bool,
+    eval_cache: usize,
     backend: Vec<String>,
 }
 
@@ -386,16 +388,13 @@ impl Options {
             return Err("reuse requires native CPU self-play".into());
         }
         let (file, sampling) = Sampling::parse(rest.into_iter(), visits, usage)?;
-        if (sampling.root_noise.is_some() || sampling.extended()) && file.is_none() {
-            return Err("root exploration requires a neural model".into());
-        }
         if sampling.gumbel.is_some() && reuse_tree {
             return Err("Gumbel needs a fresh root".into());
         }
-        if !backend.is_empty() && (workers != 1 || file.is_none()) {
-            return Err("batch generation requires a model and one worker".into());
+        if !backend.is_empty() && workers != 1 {
+            return Err("batch generation requires one worker".into());
         }
-        let model = file.map(std::fs::read).transpose()?;
+        let model = std::fs::read(file)?;
         Ok(Self {
             path,
             start,
@@ -422,7 +421,7 @@ impl Options {
     ) -> batch::Result<()> {
         let total = Mutex::new(SearchStats::default());
         generate(
-            self.path.clone(),
+            &self.path,
             magic,
             self.start,
             self.games,
@@ -456,20 +455,16 @@ impl Options {
         evaluate_batch: impl Fn(&mut [PolicyRow<'_, P>]),
         create: impl Fn(u64, u32, Sampling) -> T,
     ) -> batch::Result<()> {
-        let model = self.model.as_ref().ok_or("missing batch teacher")?;
+        let model = &self.model;
         let mut out = BufWriter::new(File::create_new(&self.path)?);
         out.write_all(magic)?;
         let mut backend = self.backend.iter().cloned();
         let end = self.start + self.games as u64;
         let mut cursor = self.start;
-        // Include all retained episode buffers at their maximum encoded size,
-        // vector growth and the largest possible pre-conversion history.
+        // Match training.generate.game_windows. Allow for vector growth and
+        // position history in addition to the game's encoded records.
         let stride = if self.sampling.extended() { 10 } else { 6 };
-        let per_game = if layout.side == 7 {
-            401 * (15 + stride * layout.max_actions) + 11
-        } else {
-            112 * (49 + stride * layout.max_actions)
-        };
+        let per_game = T::max_record_bytes(layout.max_actions, stride);
         let retained = 3 * per_game + 32 * 1024;
         let mut play = |start: u64, n: usize, pool: &mut Scheduler| {
             if start != cursor

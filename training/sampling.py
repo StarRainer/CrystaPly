@@ -3,7 +3,9 @@
 from games.amazons.verify import initial_board
 from games.ataxx.verify import Board
 
+from .annotations import decisions
 from .records import legal_ids
+from .shards import manifest
 from .targets import GUMBEL_MASS, Proof, pruned_counts
 
 MASK = 2**64 - 1
@@ -12,8 +14,6 @@ MASK = 2**64 - 1
 def full_search_mask(path, game, shard):
     """Select by the requested cap, even when a proof ended the search early."""
     import numpy as np
-    from .annotations import decisions
-    from .generate import manifest
 
     info = manifest(path, game)
     if not info.get("deepen") or info["deepen"][2] <= 1:
@@ -110,10 +110,8 @@ class Schedule:
             if not pruned_counts(target.visits, target.policy_counts):
                 raise ValueError("Invalid pruned policy counts")
         if self.amazons:
-            # Both Amazons teachers consume one seed per searched decision.
+            # Preserve the per-decision draw in the Amazons sampling stream.
             self.draw(1)
-            if self.info["search"] == "uct" and target.proof != Proof.UNKNOWN:
-                raise ValueError("UCT cannot supply a proof")
         elif target.proof != Proof.UNKNOWN:
             if row.played != target.best_action:
                 raise ValueError("Ataxx ignored a proof")

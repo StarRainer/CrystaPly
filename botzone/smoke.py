@@ -126,7 +126,7 @@ def hide_assets(stack, root, assets):
         stack.callback(path.write_bytes, data)
 
 
-def smoke_session(command, root, assets=None, timeout=5, rules=amazons):
+def smoke_session(command, root, assets, timeout=5, rules=amazons):
     """Check live continuations and full-history restarts for both seats."""
 
     def start(stack, prior):
@@ -155,7 +155,7 @@ def smoke_session(command, root, assets=None, timeout=5, rules=amazons):
                 history.append(move)
                 if rules.finished(board):
                     break
-                if assets and turn == 1:
+                if turn == 1:
                     hide_assets(stack, root, assets)
         if rules.finished(board):
             if len(history) < 4:

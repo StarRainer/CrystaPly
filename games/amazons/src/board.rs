@@ -1,7 +1,5 @@
-use crate::Turn;
-use crate::evaluation::{neighbors, reach};
-use crate::movegen::{squares, targets};
-use crystaply_engine::{Game, Position, TreePosition};
+use crate::movegen::{neighbors, reach, squares, targets};
+use crystaply_engine::{Game, TreePosition};
 
 /// A zero-based square with (0, 0) at the top left.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -116,16 +114,13 @@ impl Board {
         )
     }
 
-    pub(crate) fn pieces(&self, player: Player) -> u64 {
-        self.queens[player as usize]
-    }
-
-    pub(crate) fn at_turn_start(&self) -> bool {
-        self.shooter.is_none()
-    }
-
     pub(crate) fn occupied(&self) -> u64 {
         self.queens[0] | self.queens[1] | self.arrows
+    }
+
+    fn sources(&self) -> u64 {
+        self.shooter
+            .map_or(self.queens[self.player as usize], Square::bit)
     }
 }
 
@@ -139,10 +134,7 @@ impl Game for Board {
 
     fn legal_actions(&self) -> impl Iterator<Item = Action> {
         let occupied = self.occupied();
-        let sources = self
-            .shooter
-            .map_or(self.queens[self.player as usize], Square::bit);
-        squares(sources).flat_map(move |from| {
+        squares(self.sources()).flat_map(move |from| {
             squares(targets(from, occupied)).map(move |to| match self.shooter {
                 Some(_) => Action::Shoot { to },
                 None => Action::Move { from, to },
@@ -184,10 +176,9 @@ impl TreePosition for Board {
 
     fn sample(&self, random: u64) -> Option<Action> {
         let empty = !self.occupied();
-        let sources = self.shooter.map_or(self.pieces(self.player), Square::bit);
         let mut masks = [(Square(0), 0_u64); 4];
         let mut total = 0;
-        for (slot, from) in masks.iter_mut().zip(squares(sources)) {
+        for (slot, from) in masks.iter_mut().zip(squares(self.sources())) {
             let targets = reach(from.bit(), empty);
             total += targets.count_ones();
             *slot = (from, targets);
@@ -206,14 +197,6 @@ impl TreePosition for Board {
             rank -= count;
         }
         None
-    }
-
-    fn value(&self) -> f32 {
-        if self.at_turn_start() && !self.can_play() {
-            return -1.0;
-        }
-        let score = self.estimate() as f32;
-        score / (score * score + 512.0 * 512.0).sqrt()
     }
 
     fn advance(&self, action: Action) -> Self {
@@ -277,53 +260,6 @@ fn can_fill(queens: u64, free: u64, need: u32, remaining: &mut u32) -> bool {
         }
     }
     false
-}
-
-impl Position for Board {
-    type Turn = Turn;
-
-    fn moves(&self) -> impl Iterator<Item = Turn> + '_ {
-        self.turns()
-    }
-
-    fn play_generated(&self, turn: Turn) -> Self {
-        let mut next = *self;
-        next.queens[self.player as usize] ^= turn.from.bit() | turn.to.bit();
-        next.arrows |= turn.arrow.bit();
-        next.player = match self.player {
-            Player::Black => Player::White,
-            Player::White => Player::Black,
-        };
-        debug_assert_eq!(self.play(turn), Some(next));
-        next
-    }
-
-    fn static_score(&self) -> i32 {
-        self.evaluate().expect("complete turn required")
-    }
-
-    fn can_play(&self) -> bool {
-        self.at_turn_start() && neighbors(self.pieces(self.player)) & !self.occupied() != 0
-    }
-
-    fn legal(&self, turn: Turn) -> bool {
-        let from = turn.from.bit();
-        let to = turn.to.bit();
-        let empty = !self.occupied();
-        self.at_turn_start()
-            && self.pieces(self.player) & from != 0
-            && reach(from, empty) & to != 0
-            && reach(to, empty ^ from ^ to) & turn.arrow.bit() != 0
-    }
-
-    fn priority(&self, turn: Turn) -> i32 {
-        let opponent = self.queens[1 - self.player as usize];
-        let empty = (!self.occupied() | turn.from.bit()) & !turn.arrow.bit();
-        let pressure = (neighbors(turn.arrow.bit()) & opponent).count_ones();
-        let access = (neighbors(turn.to.bit()) & empty).count_ones();
-        let before = (neighbors(turn.from.bit()) & !self.occupied()).count_ones();
-        (access + pressure * 2) as i32 - before as i32
-    }
 }
 
 #[cfg(test)]
@@ -403,26 +339,5 @@ mod tests {
             .after(result.path[1])
             .unwrap();
         assert_eq!(next.proven_win(), Some(false));
-    }
-
-    #[test]
-    fn switching_perspective_negates_static_score() {
-        let mut board = Board::default();
-        for i in 1..=56 {
-            let turns: Vec<_> = board.turns().collect();
-            if turns.is_empty() {
-                break;
-            }
-            board = board.play(turns[i * 137 % turns.len()]).unwrap();
-            let other = match board.player {
-                Player::Black => Player::White,
-                Player::White => Player::Black,
-            };
-            let flipped = Board {
-                player: other,
-                ..board
-            };
-            assert_eq!(board.evaluate().unwrap(), -flipped.evaluate().unwrap());
-        }
     }
 }

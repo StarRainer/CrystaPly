@@ -84,6 +84,11 @@ impl Task<Board> for Match {
 }
 
 impl Episode<Board> for Match {
+    fn max_record_bytes(max_actions: usize, bytes_per_action: usize) -> usize {
+        // Game ID, ply count and final score precede the move records.
+        11 + record::max_moves_bytes(max_actions, bytes_per_action)
+    }
+
     fn finish(mut self) -> Vec<u8> {
         let score = self.board.outcome().expect("finished game") as i8;
         let black = if self.board.to_move() == Player::Black {
@@ -99,12 +104,9 @@ impl Episode<Board> for Match {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = selfplay::Options::parse(
-        "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL] [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--gumbel CANDIDATES | --root-noise WEIGHT TOTAL] [--forced-playouts K] [--temperature TURN EARLY LATE | --sharpen AFTER ONE_IN]",
+        "ataxx_selfplay FILE START_ID GAMES VISITS WORKERS MODEL [--reuse-tree] [--eval-cache ENTRIES] [--deepen BEFORE ONE_IN FACTOR] [--gumbel CANDIDATES | --root-noise WEIGHT TOTAL] [--forced-playouts K] [--temperature TURN EARLY LATE | --sharpen AFTER ONE_IN]",
     )?;
-    let evaluator = match &options.model {
-        Some(bytes) => Evaluator::load(bytes)?,
-        None => Evaluator::default(),
-    };
+    let evaluator = Evaluator::load(&options.model)?;
     let magic = if options.sampling.extended() {
         b"CPAX03\0\0"
     } else {
@@ -113,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.batched() {
         return options.generate_batches(
             magic,
-            layout::layout(options.model.as_deref().unwrap()),
+            layout::layout(&options.model),
             |b, a| evaluator.evaluate(b, a),
             |rows| evaluator.evaluate_batch(rows),
             Match::new,
@@ -127,17 +129,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn record_bounds_match_python_generation_windows() {
+        let max_actions = layout::layout(b"CPAXNET1").max_actions;
+        assert_eq!(Match::max_record_bytes(max_actions, 6), 987_674);
+        assert_eq!(Match::max_record_bytes(max_actions, 10), 1_642_106);
+    }
+
+    #[test]
     fn ataxx_turns_have_one_decision_and_retain_the_full_target() {
         let args = "net.bin --sharpen 1 4 --deepen 1 1 3"
             .split_whitespace()
             .map(str::to_owned);
         let (path, schedule) = Sampling::parse(args, 2, "usage").unwrap();
-        assert_eq!(path.as_deref(), Some("net.bin"));
+        assert_eq!(path, "net.bin");
         // ID zero starts with search on the first turn.
-        let evaluator = Evaluator::default();
         let data = selfplay::play_puct(
             Match::new(0, 2, schedule),
-            |b, a| evaluator.evaluate(b, a),
+            |_, _| 0.0,
             false,
             0,
             &mut selfplay::SearchStats::default(),
@@ -164,10 +172,12 @@ mod tests {
     #[test]
     fn reject_invalid_and_duplicate_schedules() {
         for invalid in [
-            "--deepen 3 0 1",
-            "--deepen 1 1 4294967295",
-            "--sharpen 2 0",
-            "--sharpen 2 3 --sharpen 2 3",
+            "",
+            "--deepen 1 1 2",
+            "net.bin --deepen 3 0 1",
+            "net.bin --deepen 1 1 4294967295",
+            "net.bin --sharpen 2 0",
+            "net.bin --sharpen 2 3 --sharpen 2 3",
             "a.bin b.bin",
         ] {
             assert!(

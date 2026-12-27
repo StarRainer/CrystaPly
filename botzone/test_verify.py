@@ -1,16 +1,15 @@
 """Exercise the offline handoff with synthetic builds and saved JSON receipts."""
 
 import json
-import struct
 import subprocess
 import sys
 import unittest
-from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from botzone import package, verify
+from botzone.test_package import build_inputs
 
 ACCOUNT = "a" * 24
 
@@ -24,26 +23,9 @@ class HandoffTests(unittest.TestCase):
         self.descriptor = self.out / "build.json"
         self.source = self.out / "submission.rs"
 
-    def build(self, *, storage=True, persistent=True):
-        args = Namespace(
-            game="Ataxx",
-            out=self.out,
-            persistent=persistent,
-            model=None,
-            runtime=None,
-            data_version=None,
-        )
-        if storage:
-            args.model = self.root / "model.bin"
-            args.model.write_bytes(
-                struct.pack("<8sII", b"CPAXNET1", 16, 0)
-                + bytes(4 * (73 * 16 + 17 * 18))
-            )
-            args.runtime = self.root / "runtime.json"
-            args.runtime.write_text(
-                json.dumps(dict(zip(package.PARAMS, (1, 0, 5)))), encoding="utf8"
-            )
-            args.data_version = "trial"
+    def build(self, *, persistent=True):
+        args = build_inputs(self.root, persistent=persistent)
+        args.out = self.out
         result = "compiled+persistent" if persistent else "compiled+opening"
         with (
             patch.object(package, "compile_source", return_value=result),
@@ -54,32 +36,47 @@ class HandoffTests(unittest.TestCase):
     def write_report(self, report):
         self.descriptor.write_text(json.dumps(report), encoding="utf8")
 
-    def receipts(self, report):
+    def receipts(self, report, *, legacy=False):
         paths = []
         for item in report["storage"]:
             path = self.root / (Path(item["path"]).name + ".json")
             row = dict(
                 action="upload",
-                author_id=ACCOUNT,
                 remote=item["path"].removeprefix("data/"),
                 bytes=item["bytes"],
                 sha256=item["sha256"],
                 dry_run=False,
                 verified=True,
             )
+            if legacy:
+                row["author_id"] = ACCOUNT
+            else:
+                row.update(
+                    account_id=ACCOUNT,
+                    verification="remote_sha256",
+                    uploaded=True,
+                    reused=False,
+                )
             path.write_text(json.dumps(row), encoding="utf8")
             paths.append(path)
         return paths
 
-    def test_single_run_without_storage_or_skill(self):
-        self.build(storage=False, persistent=False)
+    def test_single_run_verifies_offline_and_rejects_a_model_free_build(self):
+        report = self.build(persistent=False)
         with patch.object(subprocess, "run", side_effect=AssertionError):
             result = verify.verify(self.out)
-        self.assertEqual(result["storage_status"], "not_required")
+        self.assertEqual(result["storage_status"], "not_checked")
         self.assertFalse(result["persistent"])
-        self.assertEqual(result["storage"], [])
-        with self.assertRaises(ValueError):
-            verify.verify(self.out, ACCOUNT)
+        self.assertEqual(len(result["storage"]), 2)
+        source = self.source.read_bytes().replace(
+            package.storage_binding("data/ataxx/trial"), package.DATA_MARKER
+        )
+        self.source.write_bytes(source)
+        self.write_report(
+            dict(report, storage=[], sha256=package.digest(source), bytes=len(source))
+        )
+        with self.assertRaisesRegex(ValueError, "one model"):
+            verify.verify(self.out)
 
     def test_legacy_build_without_tree_reuse(self):
         report = self.build()
@@ -95,7 +92,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_cli_lists_upload_paths_and_matches_unordered_receipts(self):
         report = self.build()
-        model, cfg = self.receipts(report)
+        model, cfg = self.receipts(report, legacy=True)
         uploaded = json.loads(model.read_text(encoding="utf8"))
         model.write_text(json.dumps(dict(uploaded, reused=True)), encoding="utf8")
         row = json.loads(cfg.read_text(encoding="utf8"))
@@ -127,8 +124,73 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(failed.stdout)
         self.assertNotIn(b"Traceback", failed.stderr)
 
-    def test_reject_partial_duplicate_and_mismatched_receipts(self):
+    def test_current_upload_reuse_and_read_only_verification(self):
         model, cfg = self.receipts(self.build())
+        row = json.loads(model.read_text(encoding="utf8"))
+        checked = dict(row, action="verify")
+        del checked["uploaded"], checked["reused"]
+        for receipt in [
+            row,
+            dict(row, author_id=ACCOUNT),
+            dict(row, uploaded=False, reused=True),
+            checked,
+            dict(checked, uploaded=None, reused=None, reconciled=True),
+        ]:
+            with self.subTest(receipt=receipt):
+                model.write_text(json.dumps(receipt), encoding="utf8")
+                result = verify.verify(self.out, ACCOUNT, [cfg, model])
+                self.assertEqual(result["storage_status"], "receipts_matched")
+
+    def test_legacy_receipt_must_not_contradict_remote_verification(self):
+        model, cfg = self.receipts(self.build(), legacy=True)
+        upload = json.loads(model.read_text(encoding="utf8"))
+        check = dict(upload, action="verify")
+        del check["dry_run"]
+        for row in [
+            dict(upload, verification="local_only"),
+            dict(upload, uploaded=False, reused=False),
+            dict(upload, uploaded=True, reused=True),
+            dict(upload, reused=0),
+            dict(check, verification="local_only"),
+            dict(check, uploaded=True),
+        ]:
+            model.write_text(json.dumps(row), encoding="utf8")
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                verify.verify(self.out, ACCOUNT, [model, cfg])
+
+    def test_reject_preview_uncertain_upload_or_conflicting_account(self):
+        model, cfg = self.receipts(self.build())
+        row = json.loads(model.read_text(encoding="utf8"))
+        for receipt in [
+            {k: v for k, v in row.items() if k != "account_id"},
+            {k: v for k, v in row.items() if k != "verification"},
+            {k: v for k, v in row.items() if k != "uploaded"},
+            {k: v for k, v in row.items() if k != "reused"},
+            dict(row, author_id="b" * 24),
+            dict(row, account_id="b" * 24, author_id=ACCOUNT),
+            dict(row, dry_run=True, uploaded=False, reused=True),
+            dict(row, dry_run=0),
+            dict(row, uploaded=1),
+            dict(row, reused=0),
+            dict(row, uploaded=None, reused=None),
+            dict(row, uploaded=False, reused=False),
+            dict(row, uploaded=True, reused=True),
+            dict(row, verification="local_only"),
+            dict(
+                row,
+                action="verify",
+                uploaded=None,
+                reused=None,
+                verification="unverified",
+            ),
+            dict(row, action="verify", uploaded=None, reused=None, dry_run=True),
+        ]:
+            model.write_text(json.dumps(receipt), encoding="utf8")
+            with self.subTest(receipt=receipt), self.assertRaises(ValueError):
+                verify.verify(self.out, ACCOUNT, [model, cfg])
+
+    def test_reject_partial_duplicate_and_mismatched_receipts(self):
+        model, cfg = self.receipts(self.build(), legacy=True)
         for account, paths in [
             (None, [model, cfg]),
             (ACCOUNT, []),
@@ -161,7 +223,7 @@ class HandoffTests(unittest.TestCase):
                 verify.verify(self.out, ACCOUNT, [model, cfg])
 
     def test_reject_wrong_descriptor_and_source(self):
-        report = self.build(storage=False)
+        report = self.build()
         for change in [
             dict(checked=False),
             dict(game="Amazons"),

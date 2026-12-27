@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 import random
 import struct
-import subprocess
 import tempfile
 import time
 
@@ -21,9 +20,11 @@ from .batching import (
     check_external,
     limits,
     remote,
+    run_worker,
     scheduler_options,
+    stage_model,
 )
-from .generate import MAGIC, digest, manifest, revision
+from .shards import MAGIC, digest, manifest, revision
 from .targets import Proof
 
 
@@ -237,6 +238,7 @@ def _run(args, trace=None):
         )
     if getattr(args, "check_inference", False) and backend not in REMOTE:
         raise ValueError("Prediction comparison requires an external evaluator")
+    scheduler = scheduler_options(args)
     source = manifest(path, args.game)
     model_id = digest(args.model)
     if args.verify and source["format"] == 3:
@@ -283,17 +285,11 @@ def _run(args, trace=None):
         raise ValueError("Unknown evaluation backend")
 
     def compute(batch, stream):
-        result = subprocess.run(
-            command, input=batch, stdout=stream, stderr=subprocess.PIPE
-        )
-        if result.returncode:
-            raise ValueError(
-                f"Worker exited {result.returncode}: {result.stderr[-512:]!r}"
-            )
+        report = run_worker(command, payload=batch, stream=stream)
         stream.seek(0)
         if backend == "batch-cpu":
-            return batch_report(result.stderr, args, len(batches))
-        return json.loads(result.stderr) if result.stderr else {}
+            return batch_report(report, args, len(batches))
+        return json.loads(report) if report else {}
 
     if backend in REMOTE:
         payload, report = remote(args, model_id, command, batches[0], trace=trace)
@@ -303,11 +299,7 @@ def _run(args, trace=None):
         from contextlib import ExitStack
 
         with tempfile.TemporaryDirectory() as folder, ExitStack() as files:
-            snapshot = Path(folder) / "teacher.bin"
-            snapshot.write_bytes(args.model.read_bytes())
-            if digest(snapshot) != model_id:
-                raise ValueError("Model changed before launching search workers")
-            command[1] = snapshot
+            command[1] = stage_model(args.model, folder, args.game, model_id)
             streams = [
                 files.enter_context(tempfile.TemporaryFile(dir=folder)) for _ in batches
             ]
@@ -341,7 +333,7 @@ def _run(args, trace=None):
         indexed=replay.rows is not None,
         backend=backend,
         worker_reports=list(reports),
-        scheduler=scheduler_options(args),
+        scheduler=scheduler,
         workers=args.workers,
         engine_commit=revision(),
         factor=args.factor,

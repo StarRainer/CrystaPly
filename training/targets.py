@@ -62,12 +62,12 @@ class Target:
         if self.proof != expected:
             raise ValueError("Inconsistent proofs for consecutive decisions")
 
-    def check_terminal(self, *, require_win_proof):
+    def check_terminal(self):
         """Only the decision that ended play can be checked against the result."""
         if self.proof == Proof.UNKNOWN:
             # PUCT proves a win as soon as it visits a winning terminal child.
             # A terminal loss or draw can leave other choices unresolved.
-            if require_win_proof and self.outcome == 1:
+            if self.outcome == 1:
                 raise ValueError("Missing proof for a terminal win")
         elif self.proof != 2 * self.outcome - 1:
             raise ValueError("Search proof contradicts the terminal result")

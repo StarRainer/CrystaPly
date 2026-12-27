@@ -19,6 +19,11 @@ def export_native(checkpoint, destination):
         model = load_frozen(checkpoint)
     except (KeyError, AttributeError) as exc:
         raise ValueError("Expected a frozen best.pt state dictionary") from exc
+    write_native(model, destination)
+
+
+def write_native(model, destination):
+    """Validate a complete network before publishing to a new path."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
         staged = Path(tmp) / "native.bin"

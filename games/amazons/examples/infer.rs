@@ -23,9 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 result.value
             );
             for step in board.legal_actions() {
-                let (source, target) = step.policy_indices();
-                let id = 64 * u16::from(source) + u16::from(target);
-                print!(" {id} {}", result.logit(step));
+                print!(" {} {}", step.policy_index(), result.logit(step));
             }
             println!();
             boards.push(board);

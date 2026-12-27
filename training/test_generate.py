@@ -1,8 +1,12 @@
 """End-to-end generation without third-party dependencies or private models."""
 
 import argparse
+import json
 import os
 from pathlib import Path
+import struct
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -14,6 +18,108 @@ from training.test_wire import EXAMPLES, weights
 def generator(game):
     name = "ataxx_selfplay" if game == "ataxx" else "distill"
     return EXAMPLES / (name + (".exe" if os.name == "nt" else ""))
+
+
+class GenerationCLI(unittest.TestCase):
+    def test_readers_do_not_import_the_generator_cli(self):
+        # A fresh interpreter catches a second import during python -m training.generate.
+        subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                "import sys\n"
+                "from training import annotations, diversity, reanalysis, sampling\n"
+                "assert 'training.generate' not in sys.modules",
+            ],
+            check=True,
+        )
+
+    def test_manifest_search_mode_matches_sampler_and_format(self):
+        base = dict(model_id="0" * 64, format=2, search="puct")
+        forced = dict(base, format=3, forced_playouts=2)
+        gumbel = dict(base, format=3, search="gumbel", gumbel=8)
+        for valid in (base, forced, gumbel, dict(forced, forced_playouts=2.0**-149)):
+            generate.check_source(valid)
+        for bad in (
+            dict(base, search="gumbel"),
+            dict(base, format=3),
+            dict(forced, format=2),
+            dict(forced, forced_playouts=0),
+            dict(forced, forced_playouts=1e-80),
+            dict(forced, forced_playouts=2.0**-150),
+            dict(gumbel, search="puct"),
+            dict(gumbel, gumbel=True),
+            dict(gumbel, forced_playouts=2),
+            dict(gumbel, reuse_tree=True),
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                generate.check_source(bad)
+
+    def test_model_snapshot_checks_game_and_weights_before_launch(self):
+        with TemporaryDirectory() as tmp:
+            model = Path(tmp) / "model.bin"
+            nonfinite = weights("amazons")[:-4] + struct.pack("<f", float("inf"))
+            for data, message in (
+                (weights("ataxx"), "selected game"),
+                (nonfinite, "Non-finite"),
+            ):
+                model.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, message):
+                    generate.stage_model(model, tmp, "amazons", generate.digest(model))
+                self.assertFalse((Path(tmp) / "teacher.bin").exists())
+            model.write_bytes(weights("amazons", channels=128))
+            staged = generate.stage_model(model, tmp, "amazons", generate.digest(model))
+            self.assertEqual(staged.read_bytes(), model.read_bytes())
+
+    def test_batch_timeout_is_checked_before_search(self):
+        from training import reanalysis
+
+        parser = argparse.ArgumentParser()
+        generate.add_options(parser)
+        args = parser.parse_args(["--backend", "batch-cpu"])
+        args.directory = Path("missing")
+        args.factor = args.workers = 1
+        for timeout in (0, float("nan"), float("inf"), 86401):
+            args.timeout = timeout
+            with self.assertRaisesRegex(ValueError, "timeout"):
+                batching.scheduler_options(args)
+            with self.assertRaisesRegex(ValueError, "timeout"):
+                reanalysis.run(args)
+
+    def test_failed_batch_generator_reports_its_diagnostic(self):
+        parser = argparse.ArgumentParser()
+        generate.add_options(parser)
+        args = parser.parse_args(["--backend", "batch-cpu"])
+        result = subprocess.CompletedProcess([], 7, stderr=b"invalid search window")
+        with patch.object(subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(ValueError, "exited 7: invalid search window"):
+                generate.run_generator(args, ["generator"], {})
+
+    def test_model_is_required_before_launching_a_worker(self):
+        with TemporaryDirectory() as tmp:
+            for game in ("amazons", "ataxx"):
+                destination = Path(tmp) / game
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-S",
+                        "-m",
+                        "training.generate",
+                        game,
+                        destination,
+                        "--generator",
+                        generator(game),
+                        "--games",
+                        "1",
+                        "--visits",
+                        "1",
+                    ],
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"--model", result.stderr)
+                self.assertFalse(destination.exists())
 
 
 @unittest.skipUnless(
@@ -44,6 +150,25 @@ class GenerationCase(unittest.TestCase):
 
 
 class Generation(GenerationCase):
+    def test_both_generators_require_the_correct_model_before_writing(self):
+        for game in ("amazons", "ataxx"):
+            args = self.options(game)
+            args.model = None
+            with self.assertRaisesRegex(ValueError, "--model"):
+                generate.generate(args)
+            self.assertFalse(args.directory.exists())
+            wrong = self.root / "wrong.bin"
+            wrong.write_bytes(weights("ataxx" if game == "amazons" else "amazons"))
+            for extra in ([], [wrong]):
+                result = subprocess.run(
+                    [args.generator, args.directory, "0", "1", "1", "1", *extra],
+                    capture_output=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                if not extra:
+                    self.assertIn(b"missing neural model", result.stderr)
+                self.assertFalse(args.directory.exists())
+
     def test_ordered_games_and_complete_targets(self):
         for game in ("amazons", "ataxx"):
             cpu = generate.generate(self.options(game))
@@ -118,12 +243,10 @@ class Generation(GenerationCase):
             generate.generate(args)
         self.assertFalse(args.directory.exists())
 
-    def test_reuse_rejects_uct_batching_and_unverified_generator_reports(self):
-        for backend in ("cpu", "batch-cpu", "torch-cpu", "cuda-graph"):
+    def test_reuse_rejects_batching_and_unverified_generator_reports(self):
+        for backend in ("batch-cpu", "torch-cpu", "cuda-graph"):
             args = self.options("amazons", backend)
             args.reuse_tree = True
-            if backend == "cpu":
-                args.model = None
             with self.assertRaisesRegex(ValueError, "native CPU PUCT"):
                 generate.generate(args)
             self.assertFalse(args.directory.exists())
@@ -144,7 +267,6 @@ class Generation(GenerationCase):
 
     def test_reuse_resets_between_games_and_accepts_a_terminal_opening(self):
         args = self.options()
-        args.model = None
         args.reuse_tree = True
         args.start, args.games = 123, 1
         result = generate.generate(args)
@@ -197,11 +319,22 @@ class Generation(GenerationCase):
             args.deepen = None
             original = generate.generate(args)
             path = args.directory / "selfplay.bin"
+            self.assertEqual(original["model_id"], generate.digest(args.model))
+            self.assertEqual(original["search"], "puct")
             with self.assertRaisesRegex(ValueError, "budget"):
                 generate.inspect_games(path, original | {"deepen": [401, 1, 3]})
-            if game == "amazons":
-                with self.assertRaisesRegex(ValueError, "UCT"):
-                    generate.inspect_games(path, original | {"search": "uct"})
+            with self.assertRaisesRegex(ValueError, "neural self-play"):
+                generate.inspect_games(path, original | {"search": "unknown"})
+            for bad in (
+                {"model_id": None},
+                {"model_id": "x" * 64},
+                {"search": "unknown"},
+            ):
+                path.with_name("manifest.json").write_text(
+                    json.dumps(original | bad), encoding="utf8"
+                )
+                with self.assertRaisesRegex(ValueError, "Manifest"):
+                    generate.manifest(path, game)
 
     def test_sampling_cannot_reorder_the_original_search_actions(self):
         from training.targets import SEARCH

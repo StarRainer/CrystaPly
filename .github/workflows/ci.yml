@@ -43,19 +43,27 @@ jobs:
       - name: Exercise offline inference frames with real workers
         shell: bash
         run: |
-          cargo build --release --locked --example reanalyze --example ataxx_reanalyze \
-            --example distill --example ataxx_selfplay --example ataxx_teacher
+          cargo build --release --locked --workspace --examples
           python -S -m unittest -v training.test_wire training.test_generate arena.test_duel \
             training.test_leaf_trace training.test_leaf_bench training.test_teacher training.test_exploration
       - name: Build and exercise both Botzone players offline
         shell: bash
         run: |
           python -S -m unittest discover -s botzone
+          echo '{"CRYSTAPLY_PUCT_EXPLORATION":1,"CRYSTAPLY_PUCT_FPU":0,"CRYSTAPLY_TIME_MS":10}' > target/runtime.json
+          python -S - <<'PY'
+          from pathlib import Path
+          from training.test_wire import weights
+
+          for game in ("Amazons", "Ataxx"):
+              Path(f"target/{game}.bin").write_bytes(weights(game.lower()))
+          PY
           for game in Amazons Ataxx; do
-            python -S -m botzone.package --game "$game" --single-run --out "target/$game-single"
-            python -S -m botzone.package --game "$game" --persistent --out "target/$game-keep"
-            python -S -m botzone.verify "target/$game-single"
-            python -S -m botzone.verify "target/$game-keep"
+            for mode in single-run persistent; do
+              python -S -m botzone.package --game "$game" --"$mode" --out "target/$game-$mode" \
+                --model "target/$game.bin" --runtime target/runtime.json --data-version smoke
+              python -S -m botzone.verify "target/$game-$mode"
+            done
           done
       - name: Replay single-request and persistent games with both colors
         if: runner.os == 'Linux'
@@ -63,14 +71,20 @@ jobs:
         env:
           CRYSTAPLY_TIME_MS: "20"
         run: |
-          rustc -D warnings -O target/Amazons-single/submission.rs -o target/player
-          rustc -D warnings -O target/Amazons-keep/submission.rs -o target/persistent
-          target/release/crystaply-arena \
-            target/player target/release/crystaply-botzone target/smoke --plies 0
-          target/release/crystaply-arena --report target/smoke | grep -F 'faults_A=0 faults_B=0'
-          CRYSTAPLY_KEEP_RUNNING=1 CRYSTAPLY_SEARCH=uct target/release/crystaply-arena \
-            target/persistent target/release/crystaply-botzone target/tree-smoke --keep-a --keep-b
-          target/release/crystaply-arena --report target/tree-smoke | grep -F 'faults_A=0 faults_B=0'
+          export CRYSTAPLY_NN_MODEL="$PWD/target/Amazons.bin"
+          for mode in single-run persistent; do
+            (
+              cd "target/Amazons-$mode"
+              rustc -D warnings -O submission.rs -o player
+              options=(--plies 0)
+              if [[ "$mode" == persistent ]]; then
+                export CRYSTAPLY_KEEP_RUNNING=1
+                options=(--keep-a --keep-b)
+              fi
+              ../release/crystaply-arena ./player ../release/crystaply-botzone smoke "${options[@]}"
+              ../release/crystaply-arena --report smoke | grep -F 'faults_A=0 faults_B=0'
+            )
+          done
 
   python:
     # Keep parity failures in the check required by the main branch rules.
@@ -98,13 +112,18 @@ jobs:
         run: |
           python -m pip install numpy==2.3.5
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0+cpu
+      - name: Check installed training tools outside the source tree
+        run: |
+          python -m pip install ".[neural]"
+          python -I -c "import training.initialize, training.sampling"
       - name: Run tests with neural dependencies
         run: python -m unittest discover -s training
       - name: Train on generated games and compare Rust with PyTorch
         run: |
           cargo build --release --locked -p crystaply-amazons --examples
           examples=target/release/examples
-          "$examples/distill" target/demo.bin 0 40 128 2
+          python -m training.initialize amazons target/az-start.bin
+          "$examples/distill" target/demo.bin 0 40 32 2 target/az-start.bin
           python -m training.fit target/demo.bin --device cpu --output target/demo
           python -m training.parity "$examples/infer" target/demo
           python -m training.generate amazons target/az-games --generator "$examples/distill" \
@@ -120,7 +139,8 @@ jobs:
           cargo build --release --locked -p crystaply-ataxx --examples
           examples=target/release/examples
           python -m unittest -v training.test_teacher training.test_exploration
-          "$examples/ataxx_selfplay" target/ataxx.bin 0 40 32 2
+          python -m training.initialize ataxx target/ax-start.bin
+          "$examples/ataxx_selfplay" target/ataxx.bin 0 40 32 2 target/ax-start.bin
           python -m training.fit --game ataxx target/ataxx.bin --device cpu --output target/ataxx
           python -m training.parity "$examples/ataxx_infer" target/ataxx
           python -m training.generate ataxx target/ax-games --generator "$examples/ataxx_selfplay" \

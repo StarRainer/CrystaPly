@@ -1,6 +1,6 @@
 //! Policy plane zero scores clones. The other 16 planes score jumps by
 //! source offset. The final plane pools to a value for the side to move.
-use super::{Action, Board, bootstrap};
+use super::{Action, Board};
 use crystaply_engine::neural::{LoadModel, PolicyRow, Projection, Residual};
 
 trait Predictor: Sync {
@@ -40,10 +40,8 @@ fn logit(scores: &[[f32; 18]], action: Action) -> f32 {
     scores[index % 49][index / 49]
 }
 
-/// Share one frozen evaluator between workers. The default uses the
-/// bootstrap policy so the first generation needs no weights.
-#[derive(Default)]
-pub struct Evaluator(Option<Box<dyn Predictor>>);
+/// Share one frozen network loaded by [`Evaluator::load`] between workers.
+pub struct Evaluator(Box<dyn Predictor>);
 
 impl LoadModel for Evaluator {
     fn load_width<const C: usize>(bytes: &[u8]) -> Result<Self, &'static str> {
@@ -53,7 +51,7 @@ impl LoadModel for Evaluator {
             _ => return Err("unknown Ataxx model"),
         };
         let model = Residual::<C, 18>::load(bytes, 8, global)?;
-        Ok(Self(Some(Box::new(model))))
+        Ok(Self(Box::new(model)))
     }
 }
 
@@ -64,22 +62,12 @@ impl Evaluator {
 
     /// Fill legal logits and values for independent search trees in order.
     pub fn evaluate_batch(&self, rows: &mut [PolicyRow<'_, Board>]) {
-        match &self.0 {
-            Some(model) => model.batch(rows),
-            None => {
-                for row in rows {
-                    row.value = bootstrap(row.board, &mut row.actions);
-                }
-            }
-        }
+        self.0.batch(rows)
     }
 
     /// Write raw logits only for the actions selected by the rules engine.
     pub fn evaluate(&self, board: &Board, actions: &mut [(Action, f32)]) -> f32 {
-        match &self.0 {
-            Some(model) => model.predict(board, actions),
-            None => bootstrap(board, actions),
-        }
+        self.0.predict(board, actions)
     }
 }
 

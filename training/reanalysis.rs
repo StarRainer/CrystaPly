@@ -189,13 +189,13 @@ pub fn serve<P: TreePosition>(
             for job in &mut window.jobs {
                 let (board, visits) = job.next().unwrap();
                 let start = Instant::now();
-                let eval = targets::checked(|position: &P, actions: &mut [(P::Action, f32)]| {
+                let eval = |position: &P, actions: &mut [(P::Action, f32)]| {
                     let before = Instant::now();
                     let value = evaluate(position, actions);
                     stats.evaluation += before.elapsed();
                     stats.evaluations += 1;
                     value
-                });
+                };
                 let result = policy_search(board, Duration::MAX, visits, Puct::default(), eval)
                     .expect("expected a nonterminal replay position");
                 let target = SearchTarget::from_policy(result, visits);

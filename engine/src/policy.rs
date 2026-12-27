@@ -9,6 +9,11 @@ pub use self::session::{PolicySession, Reuse, Simulations, TurnSearch};
 use super::{TreePosition, Visits};
 use std::time::{Duration, Instant};
 
+// Check raw predictions before softmax or backup can hide an invalid score.
+fn valid_prediction(value: f32, mut logits: impl Iterator<Item = f32>) -> bool {
+    (-1.0..=1.0).contains(&value) && logits.all(f32::is_finite)
+}
+
 #[derive(Clone, Copy)]
 pub struct Puct {
     pub exploration: f32,
@@ -35,7 +40,8 @@ pub struct PolicyResult<A> {
     pub solved: i8,
     /// Distinguishes a proved draw from an unresolved zero.
     pub proven_draw: bool,
-    /// The node storage limit caused a static evaluation and stopped search.
+    /// Search stopped before a leaf could be expanded. Only completed
+    /// simulations contributed to the root statistics.
     pub capacity_limited: bool,
 }
 
@@ -249,7 +255,7 @@ impl<P: TreePosition> PolicySearch<P> {
         node * (initial.max(3 * possible))
     }
 
-    /// A full tree stops at the same static fallback as synchronous search.
+    /// Whether a leaf exceeded the available node storage or child count.
     pub fn full(&self) -> bool {
         self.tree.full
     }
@@ -318,16 +324,23 @@ impl<P: TreePosition> PolicySearch<P> {
             f32::from(result)
         } else {
             self.work.clear();
-            self.work.extend(board.legal_actions().map(|a| (a, 0.0)));
+            let available = self
+                .tree
+                .node_limit
+                .saturating_sub(self.tree.nodes.len())
+                .min(u16::MAX as usize);
+            self.work
+                .extend(board.legal_actions().take(available + 1).map(|a| (a, 0.0)));
             if self.work.is_empty() {
                 let score = board.no_moves() as i8;
                 self.tree.nodes[i].solved = Some(score);
                 f32::from(score)
-            } else if self.work.len() > u16::MAX as usize
-                || self.tree.nodes.len() + self.work.len() > self.tree.node_limit
-            {
+            } else if self.work.len() > available {
+                // An unexpanded leaf has neither a prediction nor a proof.
+                // Leave visits and values untouched, including at the root.
                 self.tree.full = true;
-                board.value()
+                self.path.clear();
+                return;
             } else {
                 self.leaf = next;
                 return;
@@ -389,10 +402,7 @@ impl<P: TreePosition> PolicySearch<P> {
         if self.path.is_empty() || self.tree.nodes[0].visits != sequence {
             return Err("unexpected search response");
         }
-        if self.work.len() != logits.len()
-            || !(-1.0..=1.0).contains(&value)
-            || logits.iter().any(|x| !x.is_finite())
-        {
+        if self.work.len() != logits.len() || !valid_prediction(value, logits.iter().copied()) {
             return Err("invalid policy or value");
         }
         for ((_, score), logit) in self.work.iter_mut().zip(logits) {
@@ -423,6 +433,10 @@ impl<P: TreePosition> PolicySearch<P> {
             self.descend();
             if !self.path.is_empty() {
                 let value = eval(self.leaf.as_ref().unwrap_or(&self.board), &mut self.work);
+                assert!(
+                    valid_prediction(value, self.work.iter().map(|&(_, score)| score)),
+                    "invalid policy or value"
+                );
                 self.finish_leaf(value);
             }
         }
@@ -448,7 +462,7 @@ impl<P: TreePosition> PolicySearch<P> {
         let winner = self
             .halving
             .as_ref()
-            .filter(|_| root.solved.is_none())
+            .filter(|_| root.solved.is_none() && root.visits > 1)
             .map(|h| root.start as usize + h.winner(edges));
         let player = board.to_move();
         let mut at = Some(0);
@@ -499,6 +513,11 @@ impl<P: TreePosition> PolicySearch<P> {
 /// Evaluate legal actions in iterator order. Write a logit for every action and
 /// return a value in [-1,1] from the player to move. Expansion of the root
 /// precedes the requested number of simulations.
+///
+/// # Panics
+/// Panics if the evaluator returns a non-finite logit or a value outside
+/// the closed interval from -1 to 1. Use [`PolicySearch::reply`] for
+/// fallible external predictions.
 pub fn policy_search<P: TreePosition>(
     board: P,
     budget: Duration,

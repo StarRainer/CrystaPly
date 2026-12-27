@@ -6,25 +6,26 @@ It reads the declared history and writes six space-separated coordinates.
 The executable makes no network requests.
 
 The [Ataxx binary](ataxx.md) shares the protocol loop and uses four
-coordinates. It can load [Ataxx weights](ataxx.md#train-and-play) through
+coordinates. It requires [Ataxx weights](ataxx.md#train-and-play) through
 `CRYSTAPLY_NN_MODEL`. The examples below apply to Amazons.
 
 ## Build a submission
 
 From the repository root, use Python 3.11+ and the pinned Rust toolchain.
-These commands work in PowerShell and Bash with no extra Python packages,
-Botzone account or installed Skill. Each build needs an unused directory.
+Prepare a model for your game and a [runtime JSON file](training.md#botzone-user-storage).
+The examples use weights from the [Amazons](training.md#build-a-small-training-run)
+or [Ataxx](ataxx.md#train-and-play) training guide. Packaging works offline
+with only the Python standard library. Run the line for your game.
 
 ```sh
-python -m botzone.package --game Amazons --single-run --out build/amazons
-python -m botzone.package --game Ataxx --persistent --out build/ataxx
+python -m botzone.package --game Amazons --persistent --model checkpoints/demo/best.bin --runtime artifacts/demo/runtime.json --data-version demo-01 --out build/demo-01
+python -m botzone.package --game Ataxx --persistent --model checkpoints/first/best.bin --runtime artifacts/demo/runtime.json --data-version demo-01 --out build/ataxx
 ```
 
-Both games support both modes. Choose `--single-run` for a fresh process
-each turn or `--persistent` for a Bot with keep-running enabled on the site.
-The selected mode is fixed in the generated source. Omitting the game and
-mode builds a single-request Amazons player. A [neural build](training.md#botzone-user-storage)
-requires an explicit mode, a model, a runtime file and a storage version.
+Both games require an explicit process mode, a model, a runtime file and
+a storage version. Use a fresh output directory. Choose `--single-run` for
+a fresh process each turn or `--persistent` for a Bot with keep-running
+enabled on the site. The generated source fixes the mode and resource paths.
 
 The [builder](../botzone/package.py) inlines the engine, one game's rules
 and its adapter into `submission.rs`. It compiles that source with
@@ -35,16 +36,13 @@ copies of the resources to check missing files and in-memory reuse.
 
 Look for `compiled+opening` or `compiled+persistent` and a path to `build.json`.
 This file records the game, protocol, checks, input sources and SHA-256
-digests. Keep it with `submission.rs` and any `data/` tree. A failed check
+digests. Keep it with `submission.rs` and the `data/` tree. A failed check
 produces no checked bundle. To retry, fix the reported problem and choose a
 fresh output path if the old one exists.
 
-Baseline checks use a zero search budget to exercise the legal fallback.
-The standalone baseline still accepts local search and timing options at
-runtime. Storage-backed players read the packaged settings. The checks
-establish compatibility with the local protocol. They do not measure strength
-or upload files. See [optional deployment](training.md#optional-deployment)
-for the handoff.
+The checks run with the packaged resources and verify local protocol
+compatibility. They do not measure strength or upload files. See
+[optional deployment](training.md#optional-deployment) for the handoff.
 
 ## Verify a submission
 
@@ -52,14 +50,15 @@ Run the verifier on an existing build directory before passing it to a
 deployment tool. Pick the directory you built in the previous step.
 
 ```sh
+python -m botzone.verify build/demo-01
 python -m botzone.verify build/ataxx
 ```
 
 The [verifier](../botzone/verify.py) reads `build.json` and checks the source
-size, SHA-256, game, process mode, tree reuse and storage path. For a neural
-build it also checks both files' sizes and digests, the model format and the
-configuration checksum bound to that model. Older builds without a tree reuse
-setting work as long as the source also predates that setting.
+size, SHA-256, game, process mode, tree reuse and storage path. It checks
+both files' sizes and digests, the model format, the weights for non-finite
+values and the configuration checksum bound to the model. Older builds
+without a tree reuse setting work if the source also predates that setting.
 
 On success, stdout contains one JSON object. Use `source` for the absolute
 path to the Rust file, `sha256` for its digest, and `game`, `language`,
@@ -69,7 +68,6 @@ Check `storage_status` before continuing.
 
 | Status | Meaning |
 | --- | --- |
-| `not_required` | This build needs no account files. |
 | `not_checked` | Local files passed. [Check storage receipts](training.md#match-storage-receipts) before submission. |
 | `receipts_matched` | Saved receipts match the expected account and both files. |
 
@@ -92,6 +90,7 @@ moves first, the first history line contains six `-1` values.
 Run the example in PowerShell.
 
 ```powershell
+$env:CRYSTAPLY_NN_MODEL = 'checkpoints/demo/best.bin'
 @('1', '-1 -1 -1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone
 ```
 
@@ -103,8 +102,7 @@ origin, destination, and arrow target. Invalid history returns an error.
 
 Persistent players already load their model and settings once per process.
 To experiment with reusing the search tree too, add `--reuse-tree` to a
-`--persistent` package. Amazons requires a neural model for PUCT. Ataxx
-can also use the built-in evaluator. The switch is fixed in the generated
+`--persistent` package. The switch is fixed in the generated
 source and recorded as `reuse_tree` in the descriptor. The default is off.
 
 For local binaries set both `CRYSTAPLY_KEEP_RUNNING=1` and
@@ -130,11 +128,10 @@ The storage-backed player ignores local environment options.
 
 ## Search
 
-| Local environment | How a turn is chosen |
-| --- | --- |
-| Defaults or `CRYSTAPLY_SEARCH=alpha-beta` | Iterative deepening over complete turns with territory evaluation |
-| `CRYSTAPLY_SEARCH=uct` | Tree search over individual actions, with up to 64 MiB for edges |
-| `CRYSTAPLY_NN_MODEL` set to an [exported model](training.md#inspect-and-use-a-checkpoint) | PUCT with neural evaluation, taking precedence over either search setting |
+Set `CRYSTAPLY_NN_MODEL` to an [exported model](training.md#inspect-and-use-a-checkpoint)
+for the selected game. Both local players load weights before reading a
+request. Missing or incompatible weights stop the player. PUCT uses both
+the policy and value outputs.
 
 The default per-turn budget is 900 milliseconds. Set `CRYSTAPLY_TIME_MS=0`
 for the first legal turn without search. The arena passes these variables

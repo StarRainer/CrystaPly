@@ -1,6 +1,4 @@
-use crystaply_engine::{
-    Game, PolicySearch, Puct, TreePosition, Uct, policy_search, tree_policy, tree_search,
-};
+use crystaply_engine::{Game, PolicySearch, Puct, RootPolicy, TreePosition, policy_search};
 use std::time::Duration;
 
 // A wins only by choosing action 1 twice. Otherwise B has one winning reply.
@@ -37,13 +35,6 @@ impl Game for Split {
 }
 
 impl TreePosition for Split {
-    fn value(&self) -> f32 {
-        if matches!(self, Self::Lost(_)) {
-            -1.0
-        } else {
-            0.0
-        }
-    }
     fn advance(&self, action: u8) -> Self {
         match self {
             Self::Start => Self::First(action),
@@ -53,40 +44,6 @@ impl TreePosition for Split {
             Self::Lost(_) => unreachable!(),
         }
     }
-}
-
-#[test]
-fn consecutive_actions_have_the_same_perspective() {
-    for expand_after in [1, 4] {
-        let options = Uct {
-            expand_after,
-            ..Uct::default()
-        };
-        let path = tree_search(Split::Start, Duration::from_secs(2), 1000, options);
-        assert_eq!(path, [1, 1]);
-    }
-}
-
-#[test]
-fn zero_budget_finishes_a_turn_and_terminal_has_no_moves() {
-    let run = |state| tree_search(state, Duration::ZERO, 0, Uct::default());
-    assert_eq!(run(Split::Start), [0, 0]);
-    assert_eq!(run(Split::Reply), [0]);
-    assert!(run(Split::Lost(true)).is_empty());
-}
-
-#[test]
-fn search_targets_preserve_legal_order_and_visit_count() {
-    let run = || tree_policy(Split::Start, 1000, Uct::default(), 123).unwrap();
-    let target = run();
-    assert_eq!(target.actions, run().actions);
-    assert_eq!(target.actions[0].0, 0);
-    assert_eq!(target.actions[1].0, 1);
-    assert_eq!(target.actions.iter().map(|e| e.1).sum::<u32>(), 1000);
-    assert!(target.actions[1].1 > target.actions[0].1);
-    assert!(target.value > 0.0);
-    assert!(tree_policy(Split::Start, 0, Uct::default(), 123).is_none());
-    assert!(tree_policy(Split::Lost(false), 10, Uct::default(), 123).is_none());
 }
 
 #[test]
@@ -105,6 +62,31 @@ fn policy_proofs_respect_handoffs_and_consecutive_actions() {
     assert_eq!((loss.solved, loss.root.value), (-1, -1.0));
     assert_eq!(run(Split::Reply).unwrap().solved, 1);
     assert!(run(Split::Lost(false)).is_none());
+}
+
+#[test]
+fn synchronous_search_rejects_invalid_predictions_before_backup() {
+    for (value, logit) in [
+        (f32::NAN, 0.0),
+        (1.01, 0.0),
+        (-1.01, 0.0),
+        (1.0, f32::INFINITY),
+        (-1.0, f32::NAN),
+    ] {
+        let failed = std::panic::catch_unwind(|| {
+            policy_search(
+                Split::Start,
+                Duration::MAX,
+                1,
+                Puct::default(),
+                |_, scores| {
+                    scores[1].1 = logit;
+                    value
+                },
+            )
+        });
+        assert!(failed.is_err(), "accepted value={value}, logit={logit}");
+    }
 }
 
 #[test]
@@ -131,6 +113,51 @@ fn policy_prior_guides_first_visit_and_zero_budget_skips_inference() {
         |_, _| panic!(),
     );
     assert_eq!(fallback.unwrap().path, [0, 0]);
+}
+
+#[test]
+fn overflowing_a_second_decision_finishes_the_turn_without_a_phantom_visit() {
+    #[derive(Clone)]
+    struct Wide(u8);
+    impl Game for Wide {
+        type Player = bool;
+        type Action = u32;
+        fn to_move(&self) -> bool {
+            self.0 == 2
+        }
+        fn legal_actions(&self) -> impl Iterator<Item = u32> {
+            0..match self.0 {
+                0 => 2,
+                1 => u32::from(u16::MAX) + 1,
+                _ => 0,
+            }
+        }
+        fn after(&self, action: u32) -> Option<Self> {
+            self.legal_actions()
+                .any(|a| a == action)
+                .then(|| self.advance(action))
+        }
+    }
+    impl TreePosition for Wide {
+        fn advance(&self, _: u32) -> Self {
+            Self(self.0 + 1)
+        }
+    }
+
+    for policy in [RootPolicy::default(), RootPolicy::gumbel(2, 7).unwrap()] {
+        let mut search = PolicySearch::new(Wide(0), 8, Puct::default())
+            .unwrap()
+            .with_root_policy(policy);
+        assert_eq!(search.request().unwrap().sequence, 0);
+        search.reply(0, 0.75, &[0., 1.]).unwrap();
+        assert!(search.request().is_none());
+        assert!(search.reply(1, 0.0, &[]).is_err());
+        let result = search.into_result().unwrap();
+        assert!(result.capacity_limited);
+        assert_eq!(result.path, [1, 0]);
+        assert_eq!(result.root.value, 0.75);
+        assert_eq!(result.root.actions, [(0, 0), (1, 0)]);
+    }
 }
 
 #[test]

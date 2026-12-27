@@ -6,10 +6,25 @@ has five packages and uses only the Rust standard library.
 | Package | Responsibility | Depends on |
 | --- | --- | --- |
 | [crystaply-engine](../engine/src/lib.rs) | Game interfaces, search and residual inference | — |
-| [crystaply-amazons](../games/amazons/src/lib.rs) | Board, turns, evaluation and neural inference | engine |
+| [crystaply-amazons](../games/amazons/src/lib.rs) | Board, turns, input planes and neural inference | engine |
 | [crystaply-ataxx](../games/ataxx/src/lib.rs) | Ataxx rules, history, policy indices and neural evaluation | engine |
 | [crystaply-botzone](../botzone/src/protocol.rs) | Player settings, history, per-turn clocks and process I/O | engine, amazons, ataxx |
 | [crystaply-arena](arena.md) | Launch local players and validate paired games | engine, amazons |
+
+## How a game becomes a model
+
+1. [Generate games](../training/generate.py) with an exported network.
+   Each game supplies its rules, action encoding and record size bounds.
+   The shared [self-play loop](../training/selfplay.rs) runs search and sampling.
+2. [Replay the records](../training/annotations.py) against independent
+   Python rules. The [shard reader](../training/shards.py) checks that a
+   manifest names the correct game, model digest and search format. A
+   sampled queen move and its shot are two decisions for the same player.
+3. [Train](../training/fit.py) the [network](../training/model.py) on the
+   search policy and outcome. Export `best.bin` and check its predictions
+   against PyTorch before using it for another generation or a match.
+4. [Evaluate the candidate](arena.md) on paired openings, swapping sides.
+   Keep evaluation openings separate from training data.
 
 ## Follow one Amazons turn
 
@@ -18,8 +33,8 @@ has five packages and uses only the Rust standard library.
 2. [`Turn`](../games/amazons/src/turn.rs) parses the coordinates, and
    `Board::play` checks the move and shot. The arena uses the same checks
    for live replies and recorded games.
-3. The search returns a complete turn or a sequence of actions. For an
-   action sequence, `Turn::try_from` requires a move followed by a shot.
+3. PUCT uses the network's policy and value to search both decisions.
+   `Turn::try_from` requires the resulting path to contain a move and a shot.
 4. The adapter applies its own turn and flushes the reply. Persistent
    sessions reuse the board and model. [Persistent PUCT](botzone.md#persistent-play)
    can also follow the actual move and reply to retain a subtree.
@@ -45,29 +60,30 @@ on the position after the move. The game keeps pre-conversion snapshots
 to check repeated transitions. The shared tree accepts cloneable positions
 and borrows the root for each PUCT simulation.
 
-## Static evaluation
+## Evaluation and proofs
 
-[Board::evaluate](../games/amazons/src/evaluation.rs) compares the sides at
-the start of a complete turn. It floods open squares from both sets of queens,
-once along sliding rays and once by adjacent steps. First arrivals count
-toward territory. Ties are neutral. The amount of shared space controls the
-contribution of immediate access and individual queen mobility. Once neither
-side can reach the other's space the estimate uses exclusive area alone.
-This is a heuristic. A narrow room may contain squares a queen cannot use
-in a single sequence. Always check for legal turns before using the score.
+For each unresolved leaf the game maps the network output to legal action
+logits and a value for the side to move. Training starts with a
+[randomly initialized network](training.md#build-a-small-training-run).
+Competitive play and self-play use the same model loader.
+
+At a terminal node the rules determine the outcome. The Amazons board can
+also prove some separated endgames by constructing a legal sequence that
+outlasts the opponent's maximum remaining turns. An unsuccessful proof
+leaves the position unresolved. Reaching the tree capacity stops expansion
+without inventing a value or counting the unfinished simulation.
 
 ## Extending the workspace
 
 Start with a package under `games/` and register it in the root workspace.
-Choose the interfaces needed for the game. All searches assume two opponents.
-Alpha-beta treats a position without a legal turn as a loss. For UCT and
-PUCT, implement `TreePosition::no_moves` if the game scores such a position.
+Both games have two players. Implement `TreePosition::no_moves` for a
+game that scores the final board when legal actions run out.
 
 | Goal | Interface | Contract to test |
 | --- | --- | --- |
 | Validate actions | [`Game`](../engine/src/game.rs) | Illegal actions return `None`. Only the game decides when control changes. |
-| Use alpha-beta | [`Position`](../engine/src/search.rs) | Each generated turn switches players. Its fast transition agrees with checked play. |
-| Use UCT or PUCT | [`TreePosition`](../engine/src/tree.rs) extends `Game` | The value is for the player to move, including intermediate phases. Terminal values and `no_moves` must agree on win, draw or loss. |
+| Search with a model | [`TreePosition`](../engine/src/tree.rs) extends `Game` | The value is for the player to move, including intermediate phases. Terminal scores and proofs agree with the rules. |
+| Evaluate leaves | [Neural inference](../engine/src/neural.rs) | Project the policy onto legal actions in generator order. Check logits and value against PyTorch. |
 
 Use the [Amazons board](../games/amazons/src/board.rs) and
 [opening tests](../games/amazons/tests/opening.rs) as examples. Keep game
@@ -86,30 +102,6 @@ to replay training records. Keep process management and restart checks in
 
 ## Search
 
-The [search interface](../engine/src/search.rs) works on complete turns.
-Each edge must pass control to the opponent, so negamax changes perspective
-once per turn. A game supplies a legal turn iterator, a fast transition for
-generated turns and a static score. User input always goes through validation.
-
-Iterative deepening reuses the previous choice first. Alpha-beta bounds skip
-irrelevant branches. Time, node count and depth can limit the search.
-An interrupted iteration never replaces a completed result. A terminal
-position has no move, even when the depth limit is zero.
-
-The default alpha-beta search caches positions in a fixed-size table, comparing
-the complete board before using any cached result. Entries record an exact
-value, lower bound or upper bound. A cutoff move at the same depth is tried
-only after a legality check. Principal variation search probes alternative
-moves with a narrow window and re-searches a possible improvement. The move
-ordering heuristic leaves every legal turn available.
-
-The optional [UCT search](../engine/src/tree.rs) branches on individual
-actions. Each edge records rewards from the choosing player's perspective.
-Backpropagation changes the sign only when control changes. Simulation
-combines a cached position estimate with short random continuations.
-In Amazons, a bitboard rank selects a random action without allocating the
-whole list. The bot follows the most visited path until both phases finish.
-
 The [PUCT search](../engine/src/policy.rs) accepts a function that scores legal
 actions and estimates the position for the player to move. Each node stores
 its own player's value. Selection and backup convert child values to the
@@ -117,6 +109,18 @@ parent's perspective. One proven winning action solves a node as a win. A
 loss requires every legal action to lose. A draw requires every action to be
 resolved and the best one to draw. At the time limit, a proven win
 takes priority over a more frequently visited, unresolved action.
+
+During self-play, [Gumbel search](../engine/src/policy/gumbel.rs) can
+sample candidates without replacement and eliminate them in rounds.
+Both searches share leaf evaluation and proofs. The same numeric checks
+apply to local predictions and external replies. A faulty local evaluator
+stops the search. An invalid external reply leaves the request pending.
+
+The [Python sampler](../training/sampling.py) independently reproduces
+the generator's random draws to verify recorded budgets and moves.
+Amazons consumes a draw for each searched decision, even on a proven
+line. Ataxx plays a proven recommendation directly. Keeping these streams
+aligned lets old games replay with the same seeds.
 
 [`PolicySession`](../engine/src/policy/session.rs) checks the complete position
 before promoting a subtree. The player follows two full turns. During

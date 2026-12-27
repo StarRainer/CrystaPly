@@ -9,8 +9,8 @@ import tempfile
 import struct
 
 from . import ataxx, records
-from .generate import MAGIC, digest
 from .publish import publish
+from .shards import MAGIC, digest
 from .targets import SEARCH, PackedTarget, Proof, Target, search_policy
 
 MAGIC_RESULT = b"CPRA01\0\0"
