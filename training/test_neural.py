@@ -75,6 +75,25 @@ class RecordTests(unittest.TestCase):
             path.write_bytes(raw)
             self.assertEqual(list(records.samples(path))[-1][-1].proof, Proof.UNKNOWN)
 
+    def test_extended_neural_shard_requires_a_terminal_proof(self):
+        import struct
+        from training.generate import EXTENDED
+
+        raw = bytearray(self.search_game())
+        first = 8 + records.HEADER.size
+        shot = len(raw) - records.ENTRY.size - SEARCH.size
+        SEARCH.pack_into(raw, first, 1, 3, Proof.UNKNOWN, 8)
+        SEARCH.pack_into(raw, shot, 1, 1, Proof.UNKNOWN, 4096)
+        raw[:8] = EXTENDED["amazons"]
+        raw[shot + SEARCH.size : shot + SEARCH.size] = struct.pack("<I", 1)
+        raw[first + SEARCH.size : first + SEARCH.size] = struct.pack("<II", 2, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shots.bin"
+            path.write_bytes(raw)
+            for compact in (False, True):
+                with self.assertRaisesRegex(ValueError, "terminal"):
+                    list(records.samples(path, compact=compact))
+
     def test_move_and_shot_proofs_must_agree(self):
         raw = bytearray(self.search_game())
         SEARCH.pack_into(raw, 8 + records.HEADER.size, -1, 12, Proof.LOSS, 8)

@@ -144,7 +144,8 @@ def samples(path, *, compact=False, dataset_id=None):
                 raise ValueError("Invalid start of an Amazons game")
             seen.add(game)
             previous_game = game
-            has_proof = False
+            # Only v2 can come from UCT, which supplies no terminal proofs.
+            has_proof = extended
         elif expected != (us, them, walls, shooter, target.outcome):
             raise ValueError("Amazons position or outcome disagrees with prior action")
         else:
