@@ -2,18 +2,64 @@
 
 from math import comb, exp
 import os
+from pathlib import Path
+import struct
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import unittest
 
 from arena.duel import audit, opening, play, winner
 from arena.paired import Evidence, score_pair, summarize
 from arena.referee import CAP, MARKER, Player
-from games.ataxx.verify import Board
+from games.ataxx.verify import Board, play_move
+from training.test_wire import weights
 
 
 def fake(source):
     return [sys.executable, "-S", "-c", "import sys,time,os;" + source]
+
+
+class ModelTests(unittest.TestCase):
+    def test_bad_shared_model_never_starts_a_series(self):
+        with TemporaryDirectory() as tmp:
+            model = Path(tmp) / "model.bin"
+            output = Path(tmp) / "games"
+            for game, other in (("ataxx", "amazons"), ("amazons", "ataxx")):
+                cmd = [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "arena.duel",
+                    game,
+                    sys.executable,
+                    sys.executable,
+                    output,
+                    "--seed",
+                    "1",
+                    "--pairs",
+                    "1",
+                    "--time-ms",
+                    "10",
+                    "--timeout-ms",
+                    "200",
+                ]
+                for data, reason in [
+                    (None, b"--model"),
+                    (weights(other), b"Unsupported model"),
+                    (
+                        weights(game)[:-4] + struct.pack("<f", float("nan")),
+                        b"Non-finite",
+                    ),
+                ]:
+                    if data is not None:
+                        model.write_bytes(data)
+                    args = cmd if data is None else [*cmd, "--model", model]
+                    result = subprocess.run(args, capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(reason, result.stderr)
+                    self.assertFalse(output.exists())
 
 
 class ClockTests(unittest.TestCase):
@@ -165,6 +211,19 @@ class ClockTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 inspect_sessions(evidence)
+
+    def test_terminal_ataxx_opening_is_redrawn_for_both_seats(self):
+        # The first four moves drawn with this seed eliminate all black stones.
+        moves = opening("ataxx", 4, 5481)
+        self.assertEqual(moves, opening("ataxx", 4, 5481))
+        self.assertEqual(len(moves), 4)
+        board = Board()
+        for ply, move in enumerate(moves):
+            self.assertTrue(play_move(board, ply % 2, move))
+            self.assertIsNone(board.outcome)
+        self.assertEqual(
+            opening("ataxx", 4, 11), ["6 6 4 5", "0 6 2 5", "0 0 1 2", "2 5 0 3"]
+        )
 
     def test_terminal_score_and_openings(self):
         for name in ("ataxx", "amazons"):

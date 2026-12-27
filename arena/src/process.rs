@@ -26,10 +26,10 @@ fn response(reader: &mut impl BufRead, keep: bool) -> io::Result<String> {
     loop {
         let mut line = String::new();
         let n = reader.by_ref().take(left as u64).read_line(&mut line)?;
-        if n == 0 || n == left {
+        if n == left || !line.ends_with('\n') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "missing or oversized reply",
+                "missing, truncated or oversized reply",
             ));
         }
         left -= n;
@@ -149,6 +149,18 @@ mod tests {
             assert!(session.ask("1\n", Duration::from_secs(1)).is_err());
             assert!(!session.is_running());
         }
+    }
+
+    #[test]
+    fn eof_cannot_complete_a_turn_or_marker() {
+        assert!(response(&mut &b"2 0 0 0 2 0"[..], false).is_err());
+        let truncated = format!("2 0 0 0 2 0\n{MARKER}");
+        assert!(response(&mut truncated.as_bytes(), true).is_err());
+        let complete = format!("2 0 0 0 2 0\r\n{MARKER}\r\n");
+        assert_eq!(
+            response(&mut complete.as_bytes(), true).unwrap(),
+            "2 0 0 0 2 0\r\n"
+        );
     }
 
     #[test]

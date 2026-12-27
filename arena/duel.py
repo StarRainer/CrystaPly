@@ -11,6 +11,7 @@ import time
 
 from games.amazons import verify as amazons
 from games.ataxx import verify as ataxx
+from training.model_format import validate_weights
 from training.records import legal_ids
 
 from .evidence import inspect_sessions, valid_line
@@ -21,10 +22,19 @@ RULES = {"ataxx": ataxx, "amazons": amazons}
 
 
 def opening(game, plies, seed):
+    """Draw a playable prefix, keeping the same random stream on a retry."""
+    rng = Random(seed)
+    for _ in range(32):
+        moves = _draw_opening(game, plies, rng)
+        if moves is not None:
+            return moves
+    raise ValueError("Could not draw a nonterminal opening")
+
+
+def _draw_opening(game, plies, rng):
     """Uniform legal actions, with separate queen and arrow draws in Amazons."""
     rules = RULES[game]
     board = rules.initial_board()
-    rng = Random(seed)
     moves = []
     for i in range(plies):
         seat = i % 2
@@ -46,8 +56,10 @@ def opening(game, plies, seed):
             points = [src, dst, arrow]
             side = 8
         line = " ".join(f"{p % side} {p // side}" for p in points)
-        if not rules.play_move(board, seat, line) or rules.finished(board):
-            raise ValueError("Bad or terminal opening")
+        if not rules.play_move(board, seat, line):
+            raise ValueError("Illegal opening move")
+        if rules.finished(board):
+            return None
         moves.append(line)
     return moves
 
@@ -249,6 +261,13 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def model_digest(path, game):
+    """Reject bad shared weights before either player can forfeit a game."""
+    data = path.read_bytes()
+    validate_weights(data, game, local=True)
+    return hashlib.sha256(data).hexdigest()
+
+
 def checked_pairs(folder, plan, hashes):
     """Only the ordered, complete on-disk series may support a report."""
     if set(p.name for p in folder.glob("[0-9]*.json")) != set(hashes):
@@ -289,14 +308,17 @@ def run(args):
     order = [rng.sample([0, 1], 2) for _ in range(args.pairs)]
     seeds = [rng.getrandbits(64) for _ in order]
     binaries = [args.baseline.resolve(strict=True), args.candidate.resolve(strict=True)]
+    model = args.model.resolve(strict=True)
+    model_id = model_digest(model, args.game)
     env = {
         k: v
         for k, v in os.environ.items()
         if not k.startswith(("BOTZONE_", "CRYSTAPLY_"))
     }
-    env.update(CRYSTAPLY_TIME_MS=str(args.time_ms))
-    if args.model:
-        env["CRYSTAPLY_NN_MODEL"] = str(args.model.resolve(strict=True))
+    env.update(
+        CRYSTAPLY_TIME_MS=str(args.time_ms),
+        CRYSTAPLY_NN_MODEL=str(model),
+    )
     players = []
     for i, path in enumerate(binaries):
         keep = not (args.single_b if i else args.single_a)
@@ -305,7 +327,7 @@ def run(args):
             "CRYSTAPLY_REUSE_TREE": str(int(i and args.reuse_b)),
         }
         players.append(([str(path)], settings, keep))
-    if args.reuse_b and (args.single_b or (args.game == "amazons" and not args.model)):
+    if args.reuse_b and args.single_b:
         raise ValueError("Expected persistent PUCT candidate")
     plan = dict(
         game=args.game,
@@ -320,12 +342,12 @@ def run(args):
         persistent=[p[2] for p in players],
         reuse_b=args.reuse_b,
         binaries=list(map(digest, binaries)),
-        model=digest(args.model) if args.model else None,
+        model=model_id,
         confirm=args.confirm,
         superiority=args.superiority,
         threshold=80,
         procedure="paired-mixture-v1",
-        openings="uniform-legal-actions-v1",
+        openings="uniform-legal-actions-v2",
     )
     args.out.mkdir(parents=True, exist_ok=False)
 
@@ -366,9 +388,7 @@ def run(args):
         test.add(score)
         if args.confirm and (0.50 if args.superiority else 0.48) in test.crossings:
             break
-    if plan["binaries"] != list(map(digest, binaries)) or (
-        args.model and plan["model"] != digest(args.model)
-    ):
+    if plan["binaries"] != list(map(digest, binaries)) or model_id != digest(model):
         raise ValueError("Match inputs changed during play")
     if json.loads((args.out / "plan.json").read_bytes()) != plan:
         raise ValueError("Match plan changed during play")
@@ -384,7 +404,7 @@ if __name__ == "__main__":
     parser.add_argument("game", choices=RULES)
     for name in ("baseline", "candidate", "out"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--model", type=Path)
+    parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--pairs", type=int, required=True)
     parser.add_argument("--plies", type=int, default=4)
