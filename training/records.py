@@ -4,7 +4,7 @@ import struct
 from functools import cache
 from pathlib import Path
 
-from .generate import EXTENDED, MAGIC, cache_path, read_shard
+from .generate import EXTENDED, MAGIC, cache_identity, read_shard
 from .publish import cache_writer
 from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights, read_policy
 
@@ -174,7 +174,11 @@ def samples(path, *, compact=False, dataset_id=None):
 
 def records(path):
     """Project complete evidence to compact training rows."""
-    for game, us, them, walls, shooter, target in samples(path):
+    yield from _records(samples(path))
+
+
+def _records(rows):
+    for game, us, them, walls, shooter, target in rows:
         yield (
             game,
             us,
@@ -214,7 +218,7 @@ def make_cache(path):
     import numpy as np
 
     path = Path(path)
-    cache = cache_path(path, "amazons")
+    cache, dataset_id = cache_identity(path, "amazons")
     if cache.exists() and cache.stat().st_mtime_ns >= path.stat().st_mtime_ns:
         return cache
     # Preallocate for all samples without materializing Python objects for every move.
@@ -226,9 +230,8 @@ def make_cache(path):
         bytearray(),
         bytearray(),
     )
-    for game, us, them, walls, shooter, outcome, estimate, actions, visits in records(
-        path
-    ):
+    rows = _records(samples(path, dataset_id=dataset_id))
+    for game, us, them, walls, shooter, outcome, estimate, actions, visits in rows:
         games.append(game)
         boards.append((us, them, walls, (1 << shooter) if shooter < 64 else 0))
         outcomes.append(outcome)

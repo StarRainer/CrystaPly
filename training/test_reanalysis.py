@@ -116,6 +116,16 @@ class ReanalysisTests(unittest.TestCase):
                             reanalysis.requests(*args),
                         )
 
+    def test_index_matches_annotations_without_preloaded_targets(self):
+        replay = reanalysis.Replay(self.path, "amazons")
+        rows = ann.decode(reply(), "amazons")
+        first = replay.rows[0]
+        self.assertEqual(
+            list(ann.match_replay(replay, 2, rows)), [(0, first, rows[first.key])]
+        )
+        with self.assertRaisesRegex(ValueError, "budget"):
+            list(ann.match_replay(replay, 1, rows))
+
     def test_index_validates_even_unsampled_games_and_proofs(self):
         self.path.write_bytes(
             b"CPAX02\0\0" + test_ataxx.game(1) + test_ataxx.game(20)[:-1]
