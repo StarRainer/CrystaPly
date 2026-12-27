@@ -2,6 +2,7 @@
 
 import json
 import struct
+import subprocess
 import sys
 import unittest
 import zlib
@@ -400,6 +401,33 @@ while True:
         ):
             with smoke.session([sys.executable, "-c", code], Path(tmp), 3) as ask:
                 ask("1\n" + amazons.FIRST + "\n")
+
+    def test_negative_checks_require_clean_rejection(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = ["2", ataxx.FIRST, "0 0 2 2", "0 6 2 4"]
+            for check, args in (
+                (smoke.reject_invalid_restart, ([], root, 5, history, ataxx)),
+                (package.check_dependencies, ([], root, "1\n", {})),
+            ):
+                for code, output in (
+                    (1, b""),
+                    (0, b""),
+                    (101, b""),
+                    (-11, b""),
+                    (1, b"0 0 2 2\n"),
+                    (1, b"\n"),
+                ):
+                    result = subprocess.CompletedProcess([], code, output)
+                    with (
+                        self.subTest(check=check.__name__, code=code, output=output),
+                        patch.object(subprocess, "run", return_value=result),
+                    ):
+                        if code == 1 and not output:
+                            check(*args)
+                        else:
+                            with self.assertRaises(ValueError):
+                                check(*args)
 
     def test_model_and_config_must_each_be_required(self):
         assets = {"model.bin": b"x", "search.cfg": b"y"}

@@ -12,7 +12,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from botzone.smoke import MARKER, smoke_session
+from botzone.smoke import MARKER, _expect_rejection, smoke_session
 from games.amazons import verify as amazons
 from games.ataxx import verify as ataxx
 from training.model_format import inspect_model
@@ -230,17 +230,7 @@ def check_dependencies(command, folder, sample, assets):
     """Test missing files independently before restoring both temporary resources."""
 
     def expect_failure():
-        missing = subprocess.run(
-            command,
-            input=sample,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            cwd=folder,
-            timeout=5,
-        )
-        if not missing.returncode or missing.stdout.strip():
-            raise ValueError("Missing model or settings did not prevent play")
+        _expect_rejection(command, folder, 5, sample, "Missing model or settings")
 
     expect_failure()
     write_assets(folder, assets)

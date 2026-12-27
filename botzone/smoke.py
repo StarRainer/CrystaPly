@@ -91,19 +91,28 @@ def session(command, root, timeout):
         proc.stdin.close()
 
 
-def reject_invalid_restart(command, root, timeout, history, rules):
-    # Both colors must consume the last entry, even on a midgame restart.
-    invalid = "\n".join([*history[:-1], rules.FIRST]) + "\n"
+def _expect_rejection(command, root, timeout, request, reason):
+    # Both Rust entry points return Err on invalid input. A panic or crash
+    # must fail the smoke check even when it produces no move.
     result = subprocess.run(
         command,
         cwd=root,
-        input=invalid.encode("ascii"),
+        input=request.encode("ascii"),
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         timeout=timeout,
     )
-    if result.returncode == 0 or result.stdout.strip():
-        raise ValueError("Invalid restart history was accepted")
+    if result.returncode != 1 or result.stdout:
+        raise ValueError(
+            f"{reason} should cause exit 1 with empty stdout "
+            f"(got exit {result.returncode} and {len(result.stdout)} stdout bytes)"
+        )
+
+
+def reject_invalid_restart(command, root, timeout, history, rules):
+    # Both colors must consume the last entry, even on a midgame restart.
+    invalid = "\n".join([*history[:-1], rules.FIRST]) + "\n"
+    _expect_rejection(command, root, timeout, invalid, "Invalid restart history")
 
 
 def hide_assets(stack, root, assets):
