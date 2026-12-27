@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HAS_ARRAYS = importlib.util.find_spec("numpy") is not None
 if HAS_ARRAYS:
@@ -39,6 +40,34 @@ class RecordTests(unittest.TestCase):
             path.with_suffix(".v2.npz").touch()
             with self.assertRaises(ValueError):
                 records.make_cache(path)
+
+    def test_cache_binds_replayed_bytes_to_the_filename(self):
+        from training import ataxx, generate, test_ataxx
+
+        amazons = self.search_game()
+        changed = amazons[: -records.ENTRY.size] + records.ENTRY.pack(64, 0, 2)
+        magic = generate.MAGIC["ataxx"]
+        for game, rules, original, replacement in (
+            ("amazons", records, amazons, changed),
+            ("ataxx", ataxx, magic + test_ataxx.game(20), magic + test_ataxx.game(21)),
+        ):
+            with self.subTest(game=game), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "games.bin"
+                path.write_bytes(original)
+                cache = generate.cache_path(path, game)
+                # Both versions are legal. Only replay sees the replacement.
+                with patch.object(Path, "read_bytes", return_value=replacement):
+                    with self.assertRaisesRegex(ValueError, "Replayed bytes"):
+                        rules.make_cache(path)
+                self.assertFalse(cache.exists())
+                self.assertEqual(rules.make_cache(path), cache)
+                with (
+                    patch.object(Path, "read_bytes") as read,
+                    patch.object(generate, "digest", wraps=generate.digest) as digest,
+                ):
+                    self.assertEqual(rules.make_cache(path), cache)
+                    read.assert_not_called()
+                    digest.assert_called_once_with(path)
 
     @staticmethod
     def search_game():

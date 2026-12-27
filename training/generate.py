@@ -80,12 +80,18 @@ def read_shard(path, expected=None):
 
 
 def cache_path(path, game):
+    return cache_identity(path, game)[0]
+
+
+def cache_identity(path, game):
+    """Use the same digest for the cache filename and replay validation."""
     with path.open("rb") as stream:
         if stream.read(8) not in (MAGIC[game], EXTENDED[game]):
             raise ValueError(
                 f"Expected a v2 or v3 {game} shard. Regenerate older files."
             )
-    return path.with_name(f"{path.name}.{game}-{digest(path)}.npz")
+    dataset_id = digest(path)
+    return path.with_name(f"{path.name}.{game}-{dataset_id}.npz"), dataset_id
 
 
 def revision():
