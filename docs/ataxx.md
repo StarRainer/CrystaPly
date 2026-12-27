@@ -1,17 +1,17 @@
 # Botzone Ataxx
 
 Run the [Ataxx player](../botzone/src/ataxx.rs) from the workspace root.
-The shared PUCT search runs offline on a CPU. It uses a material prior
-and a stone-difference value by default. To play a trained network, set
-`CRYSTAPLY_NN_MODEL` to the path of an Ataxx `best.bin` before launch.
+The shared PUCT search runs offline on a CPU. Set `CRYSTAPLY_NN_MODEL`
+to an Ataxx model. The examples use the [initial weights](../README.md#start-with-a-model).
 The player reads the weights once and rejects missing or incompatible files.
 
 ```powershell
+$env:CRYSTAPLY_NN_MODEL = 'checkpoints/start/ataxx.bin'
 @('1', '-1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone --bin crystaply-ataxx-bot
 ```
 
 ```sh
-printf '1\n-1 -1 -1 -1\n' | cargo run --quiet --release --locked -p crystaply-botzone --bin crystaply-ataxx-bot
+printf '1\n-1 -1 -1 -1\n' | CRYSTAPLY_NN_MODEL=checkpoints/start/ataxx.bin cargo run --quiet --release --locked -p crystaply-botzone --bin crystaply-ataxx-bot
 ```
 
 The four integers are `x0 y0 x1 y1`, with coordinates from 0 through 6.
@@ -93,17 +93,17 @@ first. Run these small CPU checks from the workspace root. On Windows add
 
 ```sh
 cargo build --release --locked -p crystaply-ataxx --examples
-python -c "from pathlib import Path; Path('datasets').mkdir(exist_ok=True)"
-target/release/examples/ataxx_selfplay datasets/first.bin 0 40 32 2
-python -m training.fit --game ataxx datasets/first.bin --device cpu --output checkpoints/first
+python -m training.initialize ataxx checkpoints/first-seed.bin --seed 7
+python -m training.generate ataxx datasets/first --generator target/release/examples/ataxx_selfplay --start 0 --games 40 --visits 32 --workers 2 --model checkpoints/first-seed.bin
+python -m training.fit --game ataxx datasets/first/selfplay.bin --device cpu --output checkpoints/first
 python -m training.parity target/release/examples/ataxx_infer checkpoints/first
-target/release/examples/ataxx_selfplay datasets/second.bin 40 40 8 2 checkpoints/first/best.bin
-python -m training.fit --game ataxx datasets/second.bin --device cpu --resume checkpoints/first/best.pt --output checkpoints/second
+python -m training.generate ataxx datasets/second --generator target/release/examples/ataxx_selfplay --start 40 --games 40 --visits 8 --workers 2 --model checkpoints/first/best.bin
+python -m training.fit --game ataxx datasets/second/selfplay.bin --device cpu --resume checkpoints/first/best.pt --output checkpoints/second
 python -m training.parity target/release/examples/ataxx_infer checkpoints/second
 ```
 
-`ataxx_selfplay FILE START_ID GAMES VISITS WORKERS [MODEL]` always uses
-PUCT. Supplying an exported model switches both sides to neural evaluation.
+`ataxx_selfplay FILE START_ID GAMES VISITS WORKERS MODEL` uses
+neural PUCT for both players. The model path is required.
 The generator records random opening moves for replay and skips their
 training targets. Thereafter it samples from visit counts, using a proven
 result when available. A proven win or draw puts all target mass on the
@@ -112,21 +112,21 @@ action list, played moves and final result before caching the shard. Each
 target uses the player to move, with a draw worth 0.5. Use
 [`training.ataxx.samples()`](training.md#search-evidence-and-training-targets)
 to inspect raw visits, proofs and recommendations alongside those labels.
-The reader requires `CPAX02` games. Regenerate older shards.
+The reader accepts `CPAX02` and `CPAX03` games. Regenerate older shards.
 
-For [search reanalysis](training.md#reanalyze-training-decisions), create
-the shard with `training.generate ataxx` and use `ataxx_reanalyze` with a
-neural checkpoint. The worker replays the random opening and all later
+For [search reanalysis](training.md#reanalyze-training-decisions), keep
+`manifest.json` beside each shard and use `ataxx_reanalyze` with an
+exported model. The worker replays the random opening and all later
 moves so that circular bans match the actual game.
 
-The [shared sampler](../training/selfplay.rs) accepts two optional switches.
+The [shared sampler](../training/selfplay.rs) supports several schedules.
 Count turns from zero, including the opening. Each Ataxx turn is one move.
 `--deepen BEFORE ONE_IN FACTOR` multiplies the search budget by `FACTOR`
 on one in `ONE_IN` decisions on average before turn `BEFORE`.
 `--sharpen AFTER ONE_IN` samples proportionally on one in `ONE_IN` decisions
 from turn `AFTER` onward and otherwise plays the most visited action.
 It keeps the full search target. Proven results still take priority.
-Omitting both switches preserves the default random sequence.
+Omitting these switches preserves the default random sequence.
 
 Keep game IDs disjoint. IDs divisible by 20 are held out as full games.
 `--resume` initializes a fresh optimizer. The shared trainer supports
@@ -135,17 +135,15 @@ Arrow and territory targets apply only to Amazons. The Rust signatures
 `CPAXNET1` and `CPAXNET2` identify plain and context models. Check parity
 for each export before comparing strength under matched search budgets.
 
-To try the second checkpoint in PowerShell, set the variable below and
-run the first-turn command above. Clear it before playing without weights
-or switching games. The local arena targets Amazons. To [build Ataxx
-offline](botzone.md#build-a-submission), use `python -m botzone.package
---game Ataxx --persistent --out build/ataxx`. To package this checkpoint,
-add the [storage options](training.md#botzone-user-storage) with the Ataxx
-model path, a private runtime file and a new version.
+To try the second checkpoint in PowerShell, run both lines together.
 
 ```powershell
-$env:CRYSTAPLY_NN_MODEL = "checkpoints/second/best.bin"
+$env:CRYSTAPLY_NN_MODEL = 'checkpoints/second/best.bin'
+@('1', '-1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone --bin crystaply-ataxx-bot
 ```
+
+To [package Ataxx offline](botzone.md#build-a-submission), supply the
+selected model, a private runtime file and a new storage version.
 
 ## Verify a match log
 

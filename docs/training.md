@@ -30,9 +30,9 @@ data and models in the ignored directories below.
 ```sh
 cargo build --locked --release -p crystaply-amazons --examples
 cargo build --locked --release -p crystaply-botzone
-python -c "from pathlib import Path; Path('datasets').mkdir(exist_ok=True)"
-target/release/examples/distill datasets/demo.bin 0 40 128 2
-python -m training.fit datasets/demo.bin --device cpu --epochs 2 --output checkpoints/demo
+python -m training.initialize amazons checkpoints/demo-seed.bin --seed 7
+python -m training.generate amazons datasets/demo --generator target/release/examples/distill --start 0 --games 40 --visits 32 --workers 2 --model checkpoints/demo-seed.bin
+python -m training.fit datasets/demo/selfplay.bin --device cpu --epochs 2 --output checkpoints/demo
 python -m training.parity target/release/examples/infer checkpoints/demo
 ```
 
@@ -42,9 +42,15 @@ positions, legal actions and maximum errors. It rejects missing or duplicated
 actions and non-finite predictions. Measure playing strength separately.
 Use fresh dataset and output paths when repeating the example.
 
-`distill FILE START_ID GAMES VISITS WORKERS [MODEL]` starts from the standard
-board, varies the opening and records each decision after that opening. It uses UCT
-by default. An optional exported model switches the teacher to neural PUCT.
+Both generators need weights for their game. `training.initialize` creates a
+random network with the trainer's default architecture and exports it for
+Rust. It uses the CPU, takes an optional `--seed` and refuses to replace a
+file. Use the same software versions and seed to reproduce the initial
+weights. In later rounds, supply the previous model's `best.bin` instead.
+
+The Rust command `distill FILE START_ID GAMES VISITS WORKERS MODEL`
+starts from the standard board, varies the opening and records each
+decision after that opening. It uses neural PUCT by default.
 The visit count applies to queen moves. Shots receive half as many simulations,
 with a minimum of one. Solved winning positions put their target mass on a
 proven win. Both stages of a turn receive the same game outcome.
@@ -103,9 +109,9 @@ tools. Keep game IDs disjoint and in the signed
 64-bit nonnegative range. Model export formats are unchanged.
 
 To keep provenance, use `python -m training.generate amazons datasets/run
---generator target/release/examples/distill --games 40 --visits 32`.
-For Ataxx select `ataxx` and `ataxx_selfplay`. Add `--model PATH` for neural
-search. This creates a fresh directory with `selfplay.bin` and `manifest.json`.
+--generator target/release/examples/distill --model checkpoints/demo/best.bin
+--start 60 --games 40 --visits 32`. For Ataxx select `ataxx`, `ataxx_selfplay` and
+Ataxx weights. This creates a fresh directory with `selfplay.bin` and `manifest.json`.
 The manifest records the seed range (game IDs), scheduling options, working
 checkout revision and digests of the generator, model and shard. Generation
 replays every game before publishing the directory. An interrupted run leaves
@@ -113,7 +119,7 @@ the destination available for a fresh attempt. Existing runs are never replaced.
 
 ### Optional search targets
 
-Two experimental self-play modes require a neural model. Both write v3.
+The two optional self-play modes below write v3.
 Every searched decision adds one little-endian unsigned 32-bit weight
 per legal action between the search header and the original action/visit
 entries. The action order is unchanged. Existing v2 files derive labels
@@ -143,12 +149,12 @@ so omit `--verify` when using v3 inputs.
   is required. Omit `--reuse-tree`, `--sharpen`, `--temperature`,
   `--root-noise` and `--forced-playouts` in this mode.
 
-For example, add `--model checkpoints/demo/best.bin --gumbel 8` to the
+For example, add `--gumbel 8` to the
 Amazons generation command above and choose a fresh output directory.
 Use the same evaluator, game IDs and budget to compare plain PUCT.
 Report actual evaluator calls and wall time as well as the nominal cap.
 
-Run `python -m training.diversity ataxx datasets/run-1 --turns 8` on one or
+Run `python -m training.diversity amazons datasets/demo --turns 8` on one or
 more generation directories. The report counts distinct random openings,
 fixed-length prefixes and full action sequences. Games shorter than the
 prefix are counted only in the opening and full-game figures. For Amazons,
@@ -162,9 +168,8 @@ and shots. Compare these counts alongside [paired results](arena.md).
 
 For native CPU PUCT self-play, add `--reuse-tree` to follow the actual
 sampled action after each decision. This is opt-in and works with multiple
-workers. Amazons requires a neural model and can inherit both the move and
-shot subtrees. Ataxx also supports its built-in evaluator and compares the
-full repetition history. Each game starts with a fresh session. UCT and
+workers. Amazons can inherit both the move and shot subtrees. Ataxx checks
+the full repetition history. Each game starts with a fresh session. The
 batched backends reject the switch. The Botzone player has its own
 [process and tree settings](botzone.md#persistent-play).
 
@@ -205,7 +210,7 @@ A smaller call count can still take longer if lookups and copies are costly.
 
 Neural generation supports the same batching switches as reanalysis below.
 Use one worker for a batched generator. For example, append
-`--model checkpoints/demo/best.bin --backend batch-cpu --batch-size 8
+`--backend batch-cpu --batch-size 8
 --active-roots 16` to the Amazons command. The generator searches independent
 games together and writes them in game ID order. Its `stats.training` count
 excludes random openings and held-out games. Different floating-point
@@ -219,14 +224,13 @@ and discard the abandoned temporary directory once the processes have exited.
 
 To inspect the original search, use `samples()` on the binary file.
 The last item of each row is a [Target](../training/targets.py).
-The UCT demo above reports zero corrections because UCT supplies no proofs.
-Use a neural self-play shard to look for changes made by the PUCT solver.
+Compare raw visits with the policy adjusted by the PUCT solver.
 
 ```python
 from training import records  # use training.ataxx for Ataxx
 
 searched = corrected = 0
-for *_, target in records.samples("datasets/demo.bin"):
+for *_, target in records.samples("datasets/demo/selfplay.bin"):
     searched += 1
     if target.visits != target.policy_counts:
         corrected += 1
@@ -249,12 +253,12 @@ the policy from raw counts. The default trainer normalizes `policy_counts`
 and learns the final outcome. It keeps the existing `records()` interface
 and compact NumPy caches. Keep the binary shards for later analysis.
 
-Consume the entire iterator to verify game endings. For v2 Amazons the
-reader checks each move and shot from the first recorded position,
-including the change of perspective after the shot. Both readers check
-consecutive proofs from the correct player's perspective. Each game uses
-one teacher. Any proof identifies a PUCT game, where a visited winning
-terminal action must carry a win proof. UCT games can finish without one.
+Consume the entire iterator to verify game endings. The Amazons reader
+checks each move and shot from the first recorded position, including the
+change of perspective after the shot. Both readers check consecutive proofs
+from the correct player's perspective. A visited winning terminal action
+must carry a win proof. Regenerate older shards that lack this evidence.
+The new cache filenames force a fresh replay when reading older data.
 
 ## Reanalyze training decisions
 
@@ -436,8 +440,8 @@ deployable student. For Ataxx use Ataxx shards and add `--game ataxx` to
 both commands.
 
 ```sh
-python -m training.fit datasets/demo.bin --teacher-only --width 128 --blocks 2 --context --checkpoint-every 50 --output checkpoints/teacher
-python -m training.fit datasets/demo.bin --teacher checkpoints/teacher/best.pt --teacher-policy 0.5 --teacher-value 0.5 --output checkpoints/student
+python -m training.fit datasets/demo/selfplay.bin --teacher-only --width 128 --blocks 2 --context --checkpoint-every 50 --output checkpoints/teacher
+python -m training.fit datasets/demo/selfplay.bin --teacher checkpoints/teacher/best.pt --teacher-policy 0.5 --teacher-value 0.5 --output checkpoints/student
 ```
 
 ### Run a wide teacher in Rust
@@ -450,7 +454,7 @@ export. Use `best.pt` for conversion and keep `last.pt` for resuming training.
 ```sh
 python -m training.export checkpoints/teacher/best.pt checkpoints/teacher/best.bin
 python -m training.parity target/release/examples/infer checkpoints/teacher
-python -m training.generate amazons datasets/local-teacher --generator target/release/examples/distill --model checkpoints/teacher/best.bin --games 4 --visits 8
+python -m training.generate amazons datasets/local-teacher --generator target/release/examples/distill --model checkpoints/teacher/best.bin --start 100 --games 4 --visits 8
 python -m training.reanalysis amazons datasets/local-teacher --worker target/release/examples/reanalyze --model checkpoints/teacher/best.bin --samples 8 --factor 1 --verify --output datasets/local-teacher/check.bin
 ```
 
@@ -469,8 +473,9 @@ At least one must be positive when using a teacher. A fraction of one
 replaces the corresponding training target completely.
 
 The teacher evaluates each training row once before optimization. Its policy
-is normalized over the recorded legal actions. The value is the win
-probability for the player to move, including the shot after a queen move.
+is normalized over the recorded legal actions. The value is the expected
+score for the player to move. A win scores 1, a loss 0 and a draw 0.5.
+An Amazons queen move and its shot have the same player.
 The blended labels stay in memory and follow the same symmetry transforms
 as the original samples. The shard files and validation targets stay intact.
 Keep validation games out of the teacher's training history too.
@@ -480,7 +485,9 @@ can use territory planes even if the student omits them. Use `--resume`
 for the student's starting weights. Only the student is exported. Compare
 against an undistilled student with the same initialization and training
 schedule. Play paired games at equal time against the same deployable
-baseline. Use the [offline arena](arena.md) to evaluate a 128-channel teacher.
+baseline. For Ataxx, use the
+[teacher arena](arena.md#compare-an-ataxx-teacher-with-a-native-model)
+to compare a 128-channel teacher at equal simulation counts.
 
 ## Pause and continue a training run
 
@@ -494,7 +501,7 @@ For example, using the demo shard from the quick start, run the following
 in the repository root.
 
 ```sh
-python -m training.fit datasets/demo.bin --device cpu --epochs 10 --output checkpoints/long --checkpoint-every 50
+python -m training.fit datasets/demo/selfplay.bin --device cpu --epochs 10 --output checkpoints/long --checkpoint-every 50
 ```
 
 1. Once the output directory exists, create an empty file named `PAUSE`
@@ -509,7 +516,7 @@ python -m training.fit datasets/demo.bin --device cpu --epochs 10 --output check
    Repeat the original command with `--continue-run` appended.
 
 ```sh
-python -m training.fit datasets/demo.bin --device cpu --epochs 10 --output checkpoints/long --checkpoint-every 50 --continue-run
+python -m training.fit datasets/demo/selfplay.bin --device cpu --epochs 10 --output checkpoints/long --checkpoint-every 50 --continue-run
 ```
 
 Use one writer per directory. Keep the original files, arguments, device
@@ -601,10 +608,7 @@ try {
 }
 ```
 
-With a model configured, PUCT uses both outputs by default. Set
-`CRYSTAPLY_NN_MODE=policy` to pair the learned prior with the Rust static
-evaluation, or `CRYSTAPLY_NN_MODE=value` to use uniform priors with the
-learned value. These modes still run the full network. The local
+PUCT uses both the learned prior and the value prediction. The local
 [arena](arena.md) passes environment variables to both children. Use separate
 launch environments or a frozen opponent that ignores the model variable.
 The [offline builder](botzone.md#build-a-submission) keeps weights separate from source.
@@ -618,8 +622,9 @@ competition settings and trained weights outside version control.
 ## Botzone user storage
 
 The repository builds the complete submission locally. For example, after
-training an Amazons model, save a private `artifacts/demo/runtime.json` with
-the following fields. The small values here are for testing the file format.
+training either game, create the `artifacts/demo` directory and save a
+private `runtime.json` inside it. Both games use the same fields.
+The small values here are for testing the file format.
 
 ```json
 {
@@ -657,7 +662,9 @@ bundle and runtime file private. The binary configuration is readable.
 ## Optional deployment
 
 Use [the offline verifier](botzone.md#verify-a-submission) to list the
-single Rust source and any storage files for the build above.
+single Rust source and both storage files for the build above. The examples
+here assume the persistent Amazons build in `build/demo-01`. For any other
+bundle, use its verified paths, game and process mode throughout.
 
 ```sh
 python -m botzone.verify build/demo-01
@@ -697,11 +704,13 @@ offline command accepts the two receipts in either order.
 python -m botzone.verify build/demo-01 --account ACCOUNT_ID --receipt artifacts/model.json --receipt artifacts/search.json
 ```
 
-The verifier compares each receipt's `author_id`, `remote`, `bytes` and
-`sha256` with the expected account and checked bundle. It requires
-`verified=true` and rejects previews even when the same file already exists.
-An upload receipt must include `dry_run=false`. A read-only `verify` receipt
-can omit `dry_run`. Saved receipts describe past checks.
+The verifier compares `account_id`, `remote`, `bytes` and `sha256` with
+the expected account and checked bundle. It requires `verified=true`,
+`dry_run=false` and `verification=remote_sha256`. For an upload, exactly
+one of `uploaded` and `reused` must be true. A read-only verification
+makes no claim about who uploaded the file. The verifier accepts legacy
+`author_id` receipts, including read-only checks that omit `dry_run`.
+If both account fields appear, both must match. Receipts record past checks.
 Repeat the remote verification if the files may have changed.
 
 ### Submit the source

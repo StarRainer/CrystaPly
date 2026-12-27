@@ -1,72 +1,106 @@
-# CrystaPly
+# ![CrystaPly](docs/crystaply.svg)
+
+[![CI · main](https://github.com/StarRainer/CrystaPly/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/StarRainer/CrystaPly/actions/workflows/ci.yml)
+[![Rust 1.94.1](https://img.shields.io/badge/Rust-1.94.1-ab5537?logo=rust)](rust-toolchain.toml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-246491?logo=python&logoColor=white)](pyproject.toml)
+[![MIT License](https://img.shields.io/badge/License-MIT-147868)](LICENSE)
 
 [简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
-CrystaPly is a Rust engine for turn-based board games. It supports
-[8×8 Amazons](https://wiki.botzone.org.cn/index.php?title=Amazons) and
-[7×7 Ataxx](docs/ataxx.md) on Botzone. Both use the same tree search and
-Simple I/O loop. Amazons defaults to alpha-beta with a territory heuristic
-and Ataxx defaults to PUCT with a material evaluator. Both can use a trained network.
+CrystaPly is a command-line toolkit for training and playing **[8×8 Amazons](https://wiki.botzone.org.cn/index.php?title=Amazons)**
+and **[7×7 Ataxx](docs/ataxx.md)** through self-play. You can run it locally
+on a CPU. A Botzone account is only needed to compete online.
 
-## Play the first turn
+**How it learns** · A network suggests moves and predicts the score for
+the player to move. Rust uses PUCT tree search to compare moves and
+records the visit counts and game result. PyTorch learns from those games and exports a new network
+for the next round. Both games use the same search and training code.
 
-Install Rust with [rustup](https://rustup.rs/). Run one of the following
-commands from the repository root. The workspace pins Rust 1.94.1.
-This example needs only Rust and runs offline on the CPU.
+| I want to… | Start here |
+| --- | --- |
+| See a legal move | [Set up a model](#start-with-a-model) and play one turn |
+| Run a local match | [Run a pair of games and check the replays](docs/arena.md#run-a-quick-amazons-pair) |
+| Train a network | [Amazons](docs/training.md#build-a-small-training-run) or [Ataxx](docs/ataxx.md#train-and-play) |
+| Submit a trained player | [Package the source and weights offline](docs/botzone.md#build-a-submission) |
+
+## Start with a model
+
+Open a shell in the repository root. Install Rust with [rustup](https://rustup.rs/).
+The workspace pins Rust 1.94.1. **If you already have a matching `best.bin`**,
+skip Python setup and initialization. Set the model path in the first-turn
+example to your file.
+
+The repository ships without trained weights. To create your own, use
+Python 3.11 or later and follow the instructions for your shell.
 
 **PowerShell**
 
 ```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install ".[neural]"
+```
+
+**Bash**
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install ".[neural]"
+```
+
+Run the line for your game. These commands create untrained weights for
+testing and the first round of self-play. You can reuse the file. To
+initialize again, choose a new path.
+
+```sh
+python -m training.initialize amazons checkpoints/start/amazons.bin --seed 7
+python -m training.initialize ataxx checkpoints/start/ataxx.bin --seed 7
+```
+
+## Play one turn
+
+### Amazons
+
+**PowerShell**
+
+```powershell
+$env:CRYSTAPLY_NN_MODEL = 'checkpoints/start/amazons.bin'
 @('1', '-1 -1 -1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone
 ```
 
 **Bash**
 
 ```sh
-printf '1\n-1 -1 -1 -1 -1 -1\n' | cargo run --quiet --release --locked -p crystaply-botzone
+printf '1\n-1 -1 -1 -1 -1 -1\n' | CRYSTAPLY_NN_MODEL=checkpoints/start/amazons.bin \
+  cargo run --quiet --release --locked -p crystaply-botzone
 ```
 
-The first line requests round 1. Six negative ones tell Black that White
-has not played yet. A reply such as `2 0 0 0 1 0` moves a queen from (2, 0)
-to (0, 0) and shoots an arrow to (1, 0). The chosen move can vary.
-The default process prints one reply and exits.
+The first line requests round 1. Six `-1` values tell Black that White
+has no previous move. A reply such as `2 0 0 0 1 0` moves a queen from
+(2, 0) to (0, 0) and shoots an arrow to (1, 0).
 
-## Play Ataxx
-
-Ataxx takes four coordinates per move. Run Black's first turn in PowerShell.
+### Ataxx
 
 ```powershell
+$env:CRYSTAPLY_NN_MODEL = 'checkpoints/start/ataxx.bin'
 @('1', '-1 -1 -1 -1') | cargo run --quiet --release --locked -p crystaply-botzone --bin crystaply-ataxx-bot
 ```
 
-See the [Ataxx guide](docs/ataxx.md) for Bash, the repetition rule and
-the policy layout. [Train an Ataxx network](docs/ataxx.md#train-and-play)
-and load it with `CRYSTAPLY_NN_MODEL`. The default binary still plays Amazons.
+A reply such as `0 0 1 1` clones the stone at (0, 0) into (1, 1).
+The [Ataxx guide](docs/ataxx.md) includes the Bash command and rules.
+Both players print one legal turn and exit by default. The move can vary.
 
-## Build a Botzone submission
+## From the first move to a trained player
 
-With Python 3.11+ and the pinned Rust toolchain installed, run either command
-from the repository root. Both work offline without an account or a Skill.
-
-```sh
-python -m botzone.package --game Amazons --single-run --out build/amazons
-python -m botzone.package --game Ataxx --persistent --out build/ataxx
-```
-
-The builder compiles `submission.rs` and runs the player before writing
-`build.json`. Choose a fresh output directory each time. See the [build
-guide](docs/botzone.md#build-a-submission) for process modes, private model
-files and optional handoff to a deployment tool.
-
-To [verify an existing build](docs/botzone.md#verify-a-submission) and list
-the files and settings for Botzone, run `python -m botzone.verify build/ataxx`
-or replace `build/ataxx` with the directory you built.
-
-## Next steps
-
-- [Play a local match and check the replay](docs/arena.md). Try a pair of games with colors swapped.
-- [Configure the player](docs/botzone.md). Choose a search, a time budget and a process mode.
-- [Train a small network](docs/training.md) or [implement another game](docs/architecture.md#extending-the-workspace).
+1. [Run a local pair](docs/arena.md#run-a-quick-amazons-pair) with the
+   initial Amazons weights. Check that both sides finish without faults.
+2. [Generate games and train](docs/training.md#build-a-small-training-run).
+   `selfplay.bin` holds the games, `best.pt` holds the PyTorch model and
+   `best.bin` runs in Rust. Compare predictions before testing strength.
+3. [Build and verify an offline submission](docs/botzone.md#build-a-submission).
+   Supply the trained `best.bin`, a [runtime file](docs/training.md#botzone-user-storage)
+   and a fresh storage version. Keep model and configuration files private.
 
 To check the Rust code, run `cargo test --workspace --locked`. The tests
 cover 1,232 opening turns and 1,331,198 two-turn sequences in Amazons,
