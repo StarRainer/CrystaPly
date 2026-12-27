@@ -318,11 +318,14 @@ Windows executable paths need the `.exe` suffix.
   For 128 channels, native self-play and reanalysis apply each layer to up
   to 16 leaves at a time to reuse its weights. Larger batches are split in
   order. On x86-64 with AVX2 and FMA, a full group reuses each block of
-  residual convolution weights across all 16 leaves. Each worker thread
-  keeps its largest workspace outside the tree budget, up to 2.72 MiB
-  (1.56 MiB for grids and 1.16 MiB for transforms). Growing the workspace
-  can temporarily hold both allocations. Narrow networks and single
-  leaves run serially.
+  residual convolution weights across all 16 leaves. Narrow networks and
+  single leaves run serially.
+  Each worker thread retains its largest batch workspace outside the tree
+  budget, up to 2.72 MiB (1.56 MiB for grids and 1.16 MiB for transforms).
+  Growing the workspace can temporarily hold both allocations. The
+  128-channel AVX2/FMA path uses a separate 162 KiB buffer for single
+  positions and partial groups. A thread that runs both paths can retain
+  up to 2.88 MiB in total.
   `--batch-size` bounds the evaluation group, `--active-roots` limits
   concurrent trees per worker and `--wait-us` caps collection time after
   the first leaf. Partial groups run immediately when there is no more work.

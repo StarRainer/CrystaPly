@@ -26,9 +26,17 @@ pub struct PolicyRow<'a, P: super::Game> {
 mod tiles {
     use super::{BATCH, Grid};
     use std::arch::x86_64::*;
+    use std::cell::Cell;
 
     type Tiles<const C: usize> = [[f32; C]; 4];
     type Transform<const C: usize> = [Tiles<C>; 36];
+    type TileBuffer<const C: usize> = [[[f32; C]; 6]; 6];
+    // Both transforms and one tile buffer. Keep the scratch separate from
+    // the batch grids, whose outer borders must stay zero across calls.
+    const SINGLE_ROWS: usize = 2 * 36 * 4 + 36;
+    thread_local! {
+        static SINGLE: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
+    }
     // One transform per board and one saved coordinate across the batch.
     pub const SCRATCH_ROWS: usize = BATCH * (36 + 1) * 4;
 
@@ -106,9 +114,8 @@ mod tiles {
     }
 
     #[inline(always)]
-    fn transform<const M: usize>(src: &Grid<M>, xform: &mut Transform<M>) {
+    fn transform<const M: usize>(src: &Grid<M>, xform: &mut Transform<M>, tmp: &mut TileBuffer<M>) {
         for (tile, offset) in [0, 4, 40, 44].iter().copied().enumerate() {
-            let mut tmp = [[[0.; M]; 6]; 6];
             for y in 0..6 {
                 let row = &src[offset + y * 10..offset + y * 10 + 6];
                 for c in 0..M {
@@ -169,9 +176,9 @@ mod tiles {
         dst: &mut Grid<N>,
         bias: &[f32; N],
         residual: bool,
+        tmp: &mut TileBuffer<N>,
     ) {
         for (tile, offset) in [11, 15, 51, 55].iter().copied().enumerate() {
-            let mut tmp = [[[0.; N]; 6]; 4];
             for x in 0..6 {
                 for c in 0..N {
                     let v = output(std::array::from_fn(|y| prod[y * 6 + x][tile][c]));
@@ -202,16 +209,41 @@ mod tiles {
         residual: bool,
     ) {
         assert!(matches!(N, 32 | 48 | 128) && M == N && weights.len() == 36 * (N / 16) * M);
-        let mut xform = [[[0.; M]; 4]; 36];
-        let mut prod = [[[0.; N]; 4]; 36];
-        transform(src, &mut xform);
+        // Every stage overwrites its full output before the next one reads it.
+        let mut wide = Vec::new();
+        let mut local;
+        let rows = if N == 128 {
+            wide = SINGLE.take();
+            if wide.is_empty() {
+                wide = vec![0.; SINGLE_ROWS * N];
+            }
+            wide.as_chunks_mut::<N>().0
+        } else {
+            local = [[0.; N]; SINGLE_ROWS];
+            local.as_mut_slice()
+        };
+        let (tmp, work) = rows.split_at_mut(36);
+        let tmp = tmp.as_chunks_mut::<6>().0.first_chunk_mut::<6>().unwrap();
+        let [xform, prod] = work.as_chunks_mut::<4>().0.as_chunks_mut::<36>().0 else {
+            unreachable!()
+        };
+        let src = src
+            .as_flattened()
+            .as_chunks::<N>()
+            .0
+            .first_chunk::<100>()
+            .unwrap();
+        transform(src, xform, tmp);
         for t in 0..36 {
             for block in 0..N / 16 {
                 let begin = (t * (N / 16) + block) * M;
                 multiply(&xform[t], &mut prod[t], block, &weights[begin..begin + M]);
             }
         }
-        inverse(&prod, dst, bias, residual);
+        inverse(prod, dst, bias, residual, tmp);
+        if N == 128 {
+            SINGLE.set(wide);
+        }
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -228,8 +260,9 @@ mod tiles {
         let (saved, work) = scratch.as_chunks_mut::<4>().0.split_at_mut(BATCH);
         let (transforms, remainder) = work.as_chunks_mut::<36>();
         debug_assert!(remainder.is_empty() && transforms.len() == BATCH);
+        let mut tmp = [[[0.; C]; 6]; 6];
         for (grid, data) in src.iter().zip(transforms.iter_mut()) {
-            transform(grid, data);
+            transform(grid, data, &mut tmp);
         }
         for t in 0..36 {
             // Each 8 KiB weight block serves all boards in succession. Save
@@ -246,7 +279,35 @@ mod tiles {
             }
         }
         for (data, grid) in transforms.iter().zip(dst) {
-            inverse(data, grid, bias, residual);
+            inverse(data, grid, bias, residual, &mut tmp);
+        }
+    }
+
+    #[test]
+    fn wide_convolutions_overwrite_reused_scratch() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        let layer = super::Layer {
+            transformed: vec![[1. / 128.; 16]; 36 * 128 * 128 / 16],
+            weights: Vec::new(),
+            bias: [1.; 128],
+        };
+        let input = [[0.; 128]; 100];
+        let mut output = [[0.; 128]; 100];
+        layer.apply(&input, &mut output, false);
+        let mut scratch = SINGLE.take();
+        assert_eq!(scratch.len(), SINGLE_ROWS * 128);
+        let ptr = scratch.as_ptr();
+        scratch.fill(f32::NAN);
+        SINGLE.set(scratch);
+        layer.apply(&input, &mut output, true);
+        let reused = SINGLE.take();
+        assert_eq!(ptr, reused.as_ptr());
+        assert!(reused.iter().all(|x| x.is_finite()));
+        for (i, row) in output.iter().enumerate() {
+            let border = matches!(i / 10, 0 | 9) || matches!(i % 10, 0 | 9);
+            assert_eq!(*row, [if border { 0. } else { 2. }; 128]);
         }
     }
 }
