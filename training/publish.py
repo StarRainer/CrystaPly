@@ -1,7 +1,20 @@
-"""Commit a fully checked file or directory without replacing another run."""
+"""Publish complete outputs, keeping replaceable caches separate from runs."""
 
+from contextlib import contextmanager
 import os
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+
+
+@contextmanager
+def cache_writer(path):
+    """Concurrent readers see only complete caches, even across rebuilds."""
+    with TemporaryDirectory(dir=path.parent) as folder:
+        staged = Path(folder) / "cache"
+        with staged.open("xb") as stream:
+            yield stream
+        staged.replace(path)
 
 
 def publish(staged, destination):

@@ -7,6 +7,7 @@ from pathlib import Path
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
 from .generate import EXTENDED, MAGIC, cache_path, read_shard
+from .publish import cache_writer
 from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights, read_policy
 
 GAME = struct.Struct("<QHB")
@@ -160,7 +161,7 @@ def make_cache(path):
     if not games:
         raise ValueError("Empty Ataxx training set")
     visits = np.frombuffer(counts, dtype="<u4").reshape(-1, MAX_ACTIONS)
-    with cache.with_suffix(".tmp").open("wb") as f:
+    with cache_writer(cache) as f:
         np.savez(
             f,
             games=np.array(games, dtype=np.int64),
@@ -169,5 +170,4 @@ def make_cache(path):
             weights=policy_weights(visits),
             outcome=np.asarray(outcome, dtype=np.float32),
         )
-    cache.with_suffix(".tmp").replace(cache)
     return cache

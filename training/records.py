@@ -5,6 +5,7 @@ from functools import cache
 from pathlib import Path
 
 from .generate import EXTENDED, MAGIC, cache_path, read_shard
+from .publish import cache_writer
 from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights, read_policy
 
 HEADER = struct.Struct("<QQQQBBHH")
@@ -245,7 +246,7 @@ def make_cache(path):
     ids = np.frombuffer(ids, dtype="<u2").reshape(-1, MAX_ACTIONS)
     counts = np.frombuffer(counts, dtype="<u4").reshape(-1, MAX_ACTIONS)
     weights = policy_weights(counts)
-    with cache.with_suffix(".tmp").open("wb") as f:
+    with cache_writer(cache) as f:
         np.savez(
             f,
             games=np.array(games, dtype=np.int64),
@@ -255,7 +256,6 @@ def make_cache(path):
             outcome=np.asarray(outcomes, dtype=np.uint8),
             estimates=np.asarray(estimates, dtype=np.float32),
         )
-    cache.with_suffix(".tmp").replace(cache)
     return cache
 
 
@@ -304,10 +304,8 @@ def territory_cache(cache, planes):
     masks = np.empty_like(planes)
     for i in range(0, len(planes), 8192):
         masks[i : i + 8192] = territory(planes[i : i + 8192])
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("wb") as f:
+    with cache_writer(path) as f:
         np.save(f, masks)
-    tmp.replace(path)
     return masks
 
 

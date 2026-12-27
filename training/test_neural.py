@@ -14,6 +14,24 @@ if HAS_ARRAYS:
 
 @unittest.skipUnless(HAS_ARRAYS, "install the neural extra for array tests")
 class RecordTests(unittest.TestCase):
+    def test_overlapping_cache_writers_have_independent_temporary_files(self):
+        from training.publish import cache_writer
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "shared.npz"
+            with cache_writer(path) as first:
+                first.write(b"first")
+                with cache_writer(path) as second:
+                    second.write(b"second")
+                    self.assertFalse(path.exists())
+                self.assertEqual(path.read_bytes(), b"second")
+                first.write(b" complete")
+            with self.assertRaises(OSError), cache_writer(path) as failed:
+                failed.write(b"incomplete")
+                raise OSError("interrupted")
+            self.assertEqual(path.read_bytes(), b"first complete")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_reject_legacy_shards_even_with_a_previous_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "games.bin"
