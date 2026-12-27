@@ -1,4 +1,4 @@
-//! Botzone Ataxx player. Load optional model weights once per process.
+//! Botzone Ataxx player. Load model weights once per process.
 
 mod protocol;
 mod settings;
@@ -41,14 +41,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = PlayerConfig::load()?;
     let reuse = config.reuse_tree();
     let PlayerConfig {
-        model,
+        model: bytes,
         settings,
         keep_running,
     } = config;
-    let evaluator = match model {
-        Some(bytes) => Evaluator::load(&bytes)?,
-        None => Evaluator::default(),
-    };
+    let evaluator = Evaluator::load(&bytes)?;
+    drop(bytes);
     let mut session = reuse.then(|| {
         PolicySession::new(settings.search, |b: &Board, a: &mut [(Action, f32)]| {
             evaluator.evaluate(b, a)
@@ -92,28 +90,31 @@ mod tests {
     use super::*;
     use crystaply_engine::Game;
 
+    fn evaluator() -> Evaluator {
+        let mut bytes = b"CPAXNET1".to_vec();
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.resize(16 + 4 * (73 * 16 + 17 * 18), 0);
+        Evaluator::load(&bytes).unwrap()
+    }
+
     fn run(input: &str, keep: bool) -> Result<String, Box<dyn std::error::Error>> {
         let mut output = Vec::new();
+        let model = evaluator();
         protocol::play(
             input.as_bytes(),
             &mut output,
             Instant::now(),
             keep,
             apply_line,
-            |board, _, _| {
-                choose(
-                    board,
-                    Duration::ZERO,
-                    Puct::default(),
-                    &Evaluator::default(),
-                )
-            },
+            |board, _, _| choose(board, Duration::ZERO, Puct::default(), &model),
         )?;
         Ok(String::from_utf8(output)?)
     }
 
     #[test]
     fn persistent_matches_restarts_for_both_colors() {
+        let model = evaluator();
         for first in ["-1 -1 -1 -1", "0 0 1 1"] {
             let mut history = format!("{first}\n");
             let mut requests = format!("1\n{history}\r\n\n");
@@ -127,13 +128,8 @@ mod tests {
                 expected.push_str(&format!("{line}{}\n", protocol::MARKER));
                 history.push_str(&line);
                 if round < 6 {
-                    let reply = choose(
-                        board.clone(),
-                        Duration::ZERO,
-                        Puct::default(),
-                        &Evaluator::default(),
-                    )
-                    .unwrap();
+                    let reply =
+                        choose(board.clone(), Duration::ZERO, Puct::default(), &model).unwrap();
                     board = apply_line(board, &reply.to_string(), false).unwrap();
                     history.push_str(&format!("{reply}\n"));
                     requests.push_str(&format!("{reply}\r\n"));
@@ -204,7 +200,7 @@ mod tests {
             board.clone(),
             Duration::from_millis(5),
             Puct::default(),
-            &Evaluator::default(),
+            &evaluator(),
         )
         .unwrap();
         let next = apply_line(board.clone(), &line.to_string(), false).unwrap();

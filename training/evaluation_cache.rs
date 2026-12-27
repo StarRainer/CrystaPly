@@ -97,9 +97,6 @@ mod tests {
         fn advance(&self, _: u8) -> Self {
             unreachable!()
         }
-        fn value(&self) -> f32 {
-            0.0
-        }
     }
 
     #[test]

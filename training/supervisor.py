@@ -101,10 +101,14 @@ def isolated(command):
             pipe.close()
 
 
+def check_timeout(timeout):
+    if not 0 < timeout <= 86400:
+        raise ValueError("Expected a worker timeout in (0, 86400] seconds")
+
+
 def monitor(command, timeout):
     """Require periodic progress from a separate inference process."""
-    if not 0 < timeout <= 86400:
-        raise ValueError("Invalid worker timeout")
+    check_timeout(timeout)
     progress = [time.monotonic()]
     errors = bytearray()
     with isolated(command) as child:

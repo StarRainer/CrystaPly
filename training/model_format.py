@@ -1,5 +1,6 @@
-"""Shape and serialized length checks shared by packing and offline inference."""
+"""Checks for Rust model files shared by training, local play and packaging."""
 
+import math
 import struct
 
 DEPLOYABLE_WIDTHS = (16, 24, 32, 48)
@@ -35,3 +36,11 @@ def inspect_model(model, game, *, local=False):
     if len(model) != 16 + 4 * (stem + residual + head + gates):
         raise ValueError("Model size does not match its header")
     return planes, channels, blocks, context
+
+
+def validate_weights(model, game, *, local=False):
+    """Match the Rust loader before launching a player, without NumPy."""
+    inspect_model(model, game, local=local)
+    weights = struct.iter_unpack("<f", memoryview(model)[16:])
+    if not all(math.isfinite(value) for (value,) in weights):
+        raise ValueError("Non-finite model weights")

@@ -288,6 +288,16 @@ class CheckpointTests(unittest.TestCase):
                     self.fit([*cmd, option, "inf"], self.root / "bad")
                 self.assertIn("finite", errors.getvalue())
 
+    def test_invalid_run_fails_before_reading_training_inputs(self):
+        cmd = ["missing.bin", "--device", "cpu"]
+        with self.assertRaises(FileExistsError):
+            self.fit(
+                cmd + ["--teacher", "missing.pt", "--teacher-value", "1"], self.root
+            )
+        with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            self.fit(cmd + ["--context", "--blocks", "0"], self.root / "new")
+        self.assertIn("--context", errors.getvalue())
+
     def test_reply_head_is_recoverable_and_absent_from_export(self):
         import torch
 

@@ -119,12 +119,6 @@ impl Board {
         ]
     }
 
-    /// Immediate change in stone difference for a generated action.
-    pub fn material_gain(&self, action: Action) -> u32 {
-        let flips = NEAR[action.target.index()] & self.pieces(self.to_move().opponent());
-        2 * flips.count_ones() + u32::from(action.source.is_none())
-    }
-
     /// Count after the platform awards all remaining empty squares to the
     /// only mobile side. If both can move, only the ply limit ends play.
     pub fn final_counts(&self) -> Option<[u32; 2]> {
@@ -277,14 +271,6 @@ impl TreePosition for Board {
     fn no_moves(&self) -> Outcome {
         self.outcome().expect("terminal position")
     }
-
-    fn value(&self) -> f32 {
-        if let Some(outcome) = self.outcome() {
-            return outcome as i8 as f32;
-        }
-        let (us, them, _) = self.planes();
-        (us.count_ones() as f32 - them.count_ones() as f32) / 49.0
-    }
 }
 
 #[cfg(test)]
@@ -307,7 +293,7 @@ mod tests {
         let b = position(FULL ^ corner, corner ^ 1, 46);
         assert_eq!(b.final_counts(), Some([40, 9]));
         assert_eq!(b.outcome(), Some(Outcome::Win));
-        assert_eq!(b.value(), 1.0);
+        assert_eq!(b.no_moves(), Outcome::Win);
         assert!(b.legal_actions().next().is_none());
         let other = position(corner ^ 1, FULL ^ corner, 46);
         assert_eq!(other.outcome(), Some(Outcome::Loss));

@@ -1,20 +1,6 @@
 //! One search decision, viewed by the player at the root. The game owns
 //! action encoding, sampling and the final result of the played game.
-use crystaply_engine::{Outcome, PolicyResult, TreePosition, Visits};
-
-/// Validate a synchronous teacher before softmax or backup can mask a bad value.
-pub fn checked<P: TreePosition>(
-    mut eval: impl FnMut(&P, &mut [(P::Action, f32)]) -> f32,
-) -> impl FnMut(&P, &mut [(P::Action, f32)]) -> f32 {
-    move |position, actions| {
-        let value = eval(position, actions);
-        assert!(
-            (-1.0..=1.0).contains(&value) && actions.iter().all(|(_, score)| score.is_finite()),
-            "invalid teacher prediction"
-        );
-        value
-    }
-}
+use crystaply_engine::{Outcome, PolicyResult, Visits};
 
 pub struct SearchTarget<A> {
     pub root: Visits<A>,

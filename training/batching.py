@@ -2,10 +2,13 @@
 
 import json
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from .supervisor import monitor
+from .model_format import validate_weights
+from .shards import digest
+from .supervisor import check_timeout, monitor
 
 REMOTE = ("torch-cpu", "cuda", "cuda-graph")
 
@@ -78,6 +81,28 @@ def limits(args, workers):
     ]
 
 
+def stage_model(path, directory, game, expected):
+    """Validate exactly the weights supplied to the native workers."""
+    data = path.read_bytes()
+    validate_weights(data, game, local=True)
+    snapshot = Path(directory) / "teacher.bin"
+    snapshot.write_bytes(data)
+    if digest(snapshot) != expected:
+        raise ValueError("Model changed before launching search workers")
+    return snapshot
+
+
+def run_worker(command, *, payload=None, stream=None):
+    """Read the native worker's report or surface its diagnostic on failure."""
+    result = subprocess.run(
+        command, input=payload, stdout=stream, stderr=subprocess.PIPE
+    )
+    if result.returncode:
+        detail = result.stderr[-512:].decode("utf8", "replace").strip()
+        raise ValueError(f"Worker exited {result.returncode}: {detail}")
+    return result.stderr
+
+
 def batch_report(raw, args, workers):
     """An older CPU worker may silently ignore the batching switches."""
     if not raw:
@@ -139,8 +164,9 @@ def check_external(report, decisions, args):
 
 
 def scheduler_options(args):
-    if args.backend == "cpu":
+    if getattr(args, "backend", "cpu") == "cpu":
         return None
+    check_timeout(args.timeout)
     return {
         key: getattr(args, key, None)
         for key in (

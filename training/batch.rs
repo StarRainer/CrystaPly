@@ -267,8 +267,8 @@ impl Scheduler {
                 };
                 if state == SearchState::Complete {
                     used -= item.reserved;
-                    self.stats.full += usize::from(item.search.full());
                     let result = item.search.into_result().ok_or("unfinished search")?;
+                    self.stats.full += usize::from(result.capacity_limited);
                     tasks[item.index].accept(
                         SearchTarget::from_policy(result, item.visits),
                         item.started.elapsed(),
@@ -349,9 +349,6 @@ mod tests {
     impl TreePosition for Position {
         fn advance(&self, a: u8) -> Self {
             self.after(a).unwrap()
-        }
-        fn value(&self) -> f32 {
-            0.0
         }
     }
 

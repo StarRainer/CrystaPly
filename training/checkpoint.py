@@ -5,7 +5,7 @@ import math
 
 import torch
 
-from .generate import digest
+from .shards import digest
 
 
 def run_settings(args, data, mixed, inputs=None):

@@ -40,10 +40,10 @@ class TargetTests(unittest.TestCase):
             unknown = Target.from_search(
                 (4, 5), (1, 0), outcome, 4, (0, 1, Proof.UNKNOWN, 5)
             )
-            unknown.check_terminal(require_win_proof=True)
+            unknown.check_terminal()
             win = Target.from_search((4, 5), (1, 0), outcome, 4, (1, 1, Proof.WIN, 4))
             with self.assertRaisesRegex(ValueError, "terminal result"):
-                win.check_terminal(require_win_proof=True)
+                win.check_terminal()
 
     def test_only_a_proven_win_or_draw_overrides_the_policy(self):
         for proof, value, policy in [

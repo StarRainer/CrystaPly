@@ -50,6 +50,7 @@ enum Transition<'a, A> {
 /// Own one evaluator and configuration for the lifetime of one game.
 /// Dropping the session also discards all search evidence. The synchronous
 /// API cannot hand off a tree containing an outstanding evaluation.
+/// The evaluator must satisfy the [`super::policy_search`] contract.
 pub struct PolicySession<P: TreePosition, E> {
     previous: Option<(P, PolicyTree<P::Action>)>,
     eval: E,
@@ -325,9 +326,6 @@ mod tests {
         fn advance(&self, a: u8) -> Self {
             self.after(a).unwrap()
         }
-        fn value(&self) -> f32 {
-            0.
-        }
     }
     fn eval(_: &Line, _: &mut [(u8, f32)]) -> f32 {
         0.
@@ -390,14 +388,24 @@ mod tests {
     }
 
     #[test]
-    fn static_fallback_leaf_discards_the_whole_tree() {
+    fn storage_limit_skips_the_unexpanded_leaf_and_prevents_reuse() {
         let mut session = PolicySession::new(Puct::default(), eval);
         let mut search = PolicySearch::new(Line(0), 8, Puct::default()).unwrap();
         search.tree.node_limit = 3;
-        search.run(Instant::now(), Duration::MAX, eval);
+        let mut evaluations = 0;
+        search.run(Instant::now(), Duration::MAX, |_, _| {
+            evaluations += 1;
+            0.5
+        });
         assert!(search.full());
-        assert_eq!(search.tree.nodes[2].visits, 1);
+        assert_eq!(evaluations, 2);
+        assert_eq!(search.tree.nodes[2].visits, 0);
         assert_eq!(search.tree.nodes[2].len, 0);
+        let result = search.result();
+        assert!(result.capacity_limited);
+        assert_eq!(result.root.actions, [(1, 1)]);
+        assert_eq!(result.root.value, 0.0);
+        assert_eq!(result.path, [1]);
         session.previous = Some((search.board, search.tree));
         let r = session
             .search(Line(2), &[1, 1], Duration::MAX, New(3))

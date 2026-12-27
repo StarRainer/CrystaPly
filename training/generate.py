@@ -1,7 +1,6 @@
 """Run a Rust generator in a fresh directory and bind its inputs to a shard."""
 
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -9,6 +8,7 @@ import subprocess
 import tempfile
 import time
 
+from .annotations import decisions
 from .batching import (
     REMOTE,
     add_options as add_batch_options,
@@ -16,12 +16,26 @@ from .batching import (
     check_scheduler,
     limits,
     remote,
+    run_worker,
     scheduler_options,
+    stage_model,
 )
 from .publish import publish
-
-MAGIC = {"ataxx": b"CPAX02\0\0", "amazons": b"CPAZ02\0\0"}
-EXTENDED = {"ataxx": b"CPAX03\0\0", "amazons": b"CPAZ03\0\0"}
+from .sampling import Schedule
+from .shards import (
+    CACHE_VERSION as CACHE_VERSION,
+    EXTENDED,
+    MAGIC,
+    cache_identity as cache_identity,
+    cache_path as cache_path,
+    check_source,
+    digest,
+    manifest,
+    read_shard as read_shard,
+    revision,
+    search_mode,
+)
+from .targets import Proof
 
 
 def add_options(parser):
@@ -64,60 +78,6 @@ def add_options(parser):
         metavar="ENTRIES",
         help="per-game native PUCT evaluation slots (0 disables, maximum 1024)",
     )
-
-
-def digest(path):
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def read_shard(path, expected=None):
-    """Bind the exact buffer consumed by replay, even across path replacement."""
-    raw = memoryview(Path(path).read_bytes())
-    if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
-        raise ValueError("Replayed bytes do not match the expected shard")
-    return raw
-
-
-def cache_path(path, game):
-    return cache_identity(path, game)[0]
-
-
-def cache_identity(path, game):
-    """Use the same digest for the cache filename and replay validation."""
-    with path.open("rb") as stream:
-        if stream.read(8) not in (MAGIC[game], EXTENDED[game]):
-            raise ValueError(
-                f"Expected a v2 or v3 {game} shard. Regenerate older files."
-            )
-    dataset_id = digest(path)
-    return path.with_name(f"{path.name}.{game}-{dataset_id}.npz"), dataset_id
-
-
-def revision():
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=Path(__file__).resolve().parents[1],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
-
-
-def manifest(path, game):
-    data = json.loads(path.with_name("manifest.json").read_text(encoding="utf8"))
-    with path.open("rb") as stream:
-        magic = stream.read(8)
-    if (
-        data["game"] != game
-        or data["format"] not in (2, 3)
-        or magic != (EXTENDED if data["format"] == 3 else MAGIC)[game]
-        or data["dataset_id"] != digest(path)
-    ):
-        raise ValueError("Manifest does not match this shard")
-    return data
 
 
 def game_windows(args):
@@ -184,10 +144,7 @@ def check_native(
 
 def inspect_games(path, info):
     """Replay every move and verify the complete ordered range before publishing."""
-    from .annotations import decisions
-    from .targets import Proof
-    from .sampling import Schedule
-
+    check_source(info)
     next_id = info["generation_seed"]
     current = last = None
     searched = training = proved = simulations = early = 0
@@ -199,8 +156,6 @@ def inspect_games(path, info):
         if current != row.game:
             if row.game != next_id:
                 raise ValueError("Unexpected or missing game ID")
-            if last:
-                last.check_terminal(require_win_proof=info["search"] != "uct")
             last = None
             schedule = Schedule(row, info)
             current = row.game
@@ -225,14 +180,12 @@ def inspect_games(path, info):
         count = sum(target.visits)
         early += target.proof == Proof.UNKNOWN and count < target.budget
         simulations += count
-    if last:
-        last.check_terminal(require_win_proof=info["search"] != "uct")
     if next_id != info["generation_seed"] + info["games"]:
         raise ValueError("Missing final game")
-    if info["search"] != "uct" and early:
+    if early:
         raise ValueError("Unproven self-play decision stopped before its budget")
     capacity = info.get("eval_cache", 0)
-    if reuse or capacity or (info.get("backend") == "cpu" and info.get("report")):
+    if reuse or capacity or info.get("backend") == "cpu":
         check_native(
             info.get("report"),
             reuse,
@@ -262,16 +215,12 @@ def run_generator(args, cmd, info):
         return report
     if args.backend == "batch-cpu":
         cmd.extend(["--batch-cpu", *limits(args, 1)])
-        result = subprocess.run(cmd, check=True, stderr=subprocess.PIPE)
-        return {"scheduler": json.loads(result.stderr)}
+        return {"scheduler": json.loads(run_worker(cmd))}
     if info["reuse_tree"]:
         cmd.append("--reuse-tree")
     if info["eval_cache"]:
         cmd.extend(["--eval-cache", str(info["eval_cache"])])
     result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE)
-    if not result.stdout and not (info["reuse_tree"] or info["eval_cache"]):
-        # UCT and older native generators have no search report.
-        return {}
     return json.loads(result.stdout)
 
 
@@ -285,15 +234,18 @@ def generate(args):
             raise ValueError("Invalid sampling schedule")
     if args.deepen and not 0 < args.visits * args.deepen[2] < 2**32:
         raise ValueError("Invalid multiplied visit count")
+    model = getattr(args, "model", None)
+    if model is None:
+        raise ValueError("Self-play requires a neural model (--model)")
+    version, search = search_mode(vars(args))
     generator = args.generator.resolve(strict=True)
-    model = args.model
     info = dict(
-        format=2,
+        format=version,
         game=args.game,
         engine_commit=revision(),
         generator_id=digest(generator),
-        model_id=digest(model) if model else None,
-        search="uct" if args.game == "amazons" and not model else "puct",
+        model_id=digest(model),
+        search=search,
         generation_seed=args.start,
         games=args.games,
         visits=args.visits,
@@ -305,31 +257,15 @@ def generate(args):
     )
     if args.root_noise is not None:
         weight, total = args.root_noise
-        if not model or not (0 <= weight <= 1 and 1e-6 <= total <= 1e6):
+        if not (0 <= weight <= 1 and 1e-6 <= total <= 1e6):
             raise ValueError(
-                "Root noise requires a model, weight in [0,1] and total in [1e-6,1e6]"
+                "Root noise requires weight in [0,1] and total in [1e-6,1e6]"
             )
         info["root_noise"] = [weight, total]
     if args.gumbel is not None:
-        if (
-            not model
-            or not 1 <= args.gumbel <= 65535
-            or args.reuse_tree
-            or args.root_noise
-            or args.temperature
-            or args.sharpen
-            or args.forced_playouts is not None
-        ):
-            raise ValueError(
-                "Gumbel needs a model, 1..65535 candidates, a fresh root and no other action sampler"
-            )
-        info.update(format=3, search="gumbel", gumbel=args.gumbel)
+        info["gumbel"] = args.gumbel
     if args.forced_playouts is not None:
-        if not model or not 0 < args.forced_playouts <= 3.4028234e38:
-            raise ValueError(
-                "Forced playouts need a model and a positive finite multiplier"
-            )
-        info.update(format=3, forced_playouts=args.forced_playouts)
+        info["forced_playouts"] = args.forced_playouts
     if args.temperature is not None:
         turn, early, late = args.temperature
         at = int(turn)
@@ -343,39 +279,33 @@ def generate(args):
         info["temperature"] = [at, *temperatures]
     if not 0 <= args.eval_cache <= 1024:
         raise ValueError("Expected 0 to 1024 evaluation slots per game")
-    if (args.reuse_tree or args.eval_cache) and (
-        args.backend != "cpu" or info["search"] == "uct"
-    ):
+    if (args.reuse_tree or args.eval_cache) and args.backend != "cpu":
         raise ValueError(
             "Tree reuse requires native CPU PUCT. Evaluation caching also supports native Gumbel search."
         )
     if args.backend != "cpu":
         limits(args, 1)
-        if not model or args.workers != 1:
-            raise ValueError("Batch generation requires a model and one worker")
+        if args.workers != 1:
+            raise ValueError("Batch generation requires one worker")
     if args.check_inference and args.backend not in REMOTE:
         raise ValueError("Inference checking requires an external backend")
+    info.update(backend=args.backend, scheduler=scheduler_options(args))
     dest = args.directory
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         raise FileExistsError(dest)
-    info.update(backend=args.backend, scheduler=scheduler_options(args))
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         stage = Path(tmp) / "dataset"
         stage.mkdir()
         shard = stage / "selfplay.bin"
+        snapshot = stage_model(model, tmp, args.game, info["model_id"])
         cmd = [
             generator,
             shard,
             *(str(n) for n in (args.start, args.games, args.visits, args.workers)),
+            snapshot,
         ]
-        if model:
-            snapshot = Path(tmp) / "teacher.bin"
-            snapshot.write_bytes(model.read_bytes())
-            if digest(snapshot) != info["model_id"]:
-                raise ValueError("Model changed before generation")
-            cmd.append(snapshot)
         for name in ("deepen", "sharpen", "root_noise", "temperature"):
             if info.get(name):
                 cmd.extend(["--" + name.replace("_", "-"), *map(str, info[name])])
@@ -404,8 +334,10 @@ def generate(args):
             json.dump(info, f, indent=2, allow_nan=False)
         if manifest(shard, args.game) != info:
             raise ValueError("Manifest changed during generation")
-        if digest(generator) != info["generator_id"] or (
-            model and not digest(model) == info["model_id"] == digest(snapshot)
+        if (
+            digest(generator) != info["generator_id"]
+            or digest(model) != info["model_id"]
+            or digest(snapshot) != info["model_id"]
         ):
             raise ValueError("Generator or model changed during generation")
         publish(stage, dest)
@@ -418,7 +350,7 @@ if __name__ == "__main__":
     parser.add_argument("game", choices=MAGIC)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--generator", type=Path, required=True)
-    parser.add_argument("--model", type=Path)
+    parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--start", type=int, default=0, help="first game ID and seed")
     parser.add_argument("--games", type=int, required=True)
     parser.add_argument("--visits", type=int, required=True)

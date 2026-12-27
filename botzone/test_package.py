@@ -1,6 +1,7 @@
 """Offline tests for the CrystaPly project builder and the protocol smoke checks."""
 
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -16,6 +17,22 @@ from botzone import package, smoke
 from games.amazons import verify as amazons
 from games.amazons.verify import initial_board, legal_finish
 from games.ataxx import verify as ataxx
+from training.test_wire import EXAMPLES, weights
+
+
+def build_inputs(root, game="Ataxx", persistent=True):
+    args = Namespace(
+        game=game,
+        out=root / "build",
+        persistent=persistent,
+        model=root / "test.bin",
+        runtime=root / "runtime.json",
+        data_version="trial",
+    )
+    args.model.write_bytes(weights(game.lower()))
+    settings = dict(zip(package.PARAMS, (1, 0, 5)))
+    args.runtime.write_text(json.dumps(settings), encoding="utf8")
+    return args
 
 
 def terminal_turns():
@@ -44,6 +61,38 @@ def terminal_turns():
 
 
 class PackageTests(unittest.TestCase):
+    def test_local_players_load_the_selected_model_and_play_one_turn(self):
+        for game, name, rules in (
+            ("amazons", "crystaply-botzone", amazons),
+            ("ataxx", "crystaply-ataxx-bot", ataxx),
+        ):
+            player = EXAMPLES.parent / (name + (".exe" if os.name == "nt" else ""))
+            if not player.is_file():
+                self.skipTest("build both release players")
+            with self.subTest(game=game), TemporaryDirectory() as tmp:
+                model = Path(tmp) / "test.bin"
+                model.write_bytes(weights(game))
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("CRYSTAPLY_")
+                }
+                result = subprocess.run(
+                    [player],
+                    env=dict(
+                        env, CRYSTAPLY_NN_MODEL=str(model), CRYSTAPLY_TIME_MS="10"
+                    ),
+                    input=f"1\n{rules.FIRST}\n",
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                    timeout=5,
+                )
+                self.assertEqual(len(result.stdout.splitlines()), 1)
+                self.assertTrue(
+                    rules.play_move(rules.initial_board(), 0, result.stdout)
+                )
+
     def test_terminal_replay(self):
         turns = terminal_turns()
         self.assertTrue(legal_finish(turns, [2, 0]))
@@ -53,48 +102,28 @@ class PackageTests(unittest.TestCase):
         self.assertFalse(legal_finish(turns, [2, 0]))
 
     def test_reuse_requires_persistent_policy_search(self):
-        with TemporaryDirectory() as tmp:
-            args = Namespace(
-                game="Ataxx",
-                persistent=False,
-                reuse_tree=True,
-                out=Path(tmp) / "build",
-                model=None,
-                runtime=None,
-                data_version=None,
-            )
-            with self.assertRaisesRegex(ValueError, "persistent PUCT"):
-                package.build(args)
-            args.persistent, args.game = True, "Amazons"
-            with self.assertRaisesRegex(ValueError, "persistent PUCT"):
-                package.build(args)
-            args.game = "Ataxx"
-            with patch.object(
-                package, "compile_source", return_value="compiled+persistent"
-            ):
-                report = package.build(args)
-            self.assertTrue(report["reuse_tree"])
-            self.assertNotIn(
-                b"CRYSTAPLY_REUSE_TREE", (args.out / "submission.rs").read_bytes()
-            )
+        for game in package.GAMES:
+            with self.subTest(game=game), TemporaryDirectory() as tmp:
+                args = build_inputs(Path(tmp), game, persistent=False)
+                args.reuse_tree = True
+                with self.assertRaisesRegex(ValueError, "persistent PUCT"):
+                    package.build(args)
+                args.persistent = True
+                with patch.object(
+                    package, "compile_source", return_value="compiled+persistent"
+                ):
+                    report = package.build(args)
+                self.assertTrue(report["reuse_tree"])
+                self.assertNotIn(
+                    b"CRYSTAPLY_REUSE_TREE", (args.out / "submission.rs").read_bytes()
+                )
 
     def test_build_descriptor(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            out = root / "build"
-            model = root / "test.bin"
-            runtime = root / "runtime.json"
-            args = Namespace(
-                game="Amazons",
-                out=out,
-                persistent=True,
-                model=model,
-                runtime=runtime,
-                data_version="demo1",
-            )
-            raw = struct.pack("<8sII", b"CPAZNET1", 16, 0) + bytes(
-                4 * (73 * 16 + 17 * 60)
-            )
+            args = build_inputs(Path(tmp), "Amazons")
+            args.data_version = "demo1"
+            out, model, runtime = args.out, args.model, args.runtime
+            raw = model.read_bytes()
             settings = dict(zip(package.PARAMS, ("3.3125", 0.0625, 7)))
             settings["CRYSTAPLY_NN_MODEL"] = "PRIVATE_FILE"
             runtime.write_text(json.dumps(settings), encoding="utf8")
@@ -142,19 +171,28 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(len(prepared["storage"]), 2)
             self.assertTrue(prepared["checked"])
 
-    def test_reject_partial_storage(self):
-        with TemporaryDirectory() as tmp:
-            args = Namespace(
-                game="Amazons",
-                out=Path(tmp) / "build",
-                persistent=False,
-                model=Path(tmp) / "test.bin",
-                runtime=None,
-                data_version=None,
-            )
-            with self.assertRaises(ValueError):
-                package.build(args)
-            self.assertFalse(args.out.exists())
+    def test_model_settings_version_and_process_mode_are_required(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(package, "compile_source") as check,
+        ):
+            for game in package.GAMES:
+                args = build_inputs(Path(tmp), game)
+                for missing in [
+                    dict(model=None, runtime=None, data_version=None),
+                    dict(model=None),
+                    dict(runtime=None),
+                    dict(data_version=None),
+                    dict(persistent=None),
+                ]:
+                    with (
+                        self.subTest(game=game, missing=missing),
+                        patch.multiple(args, **missing),
+                        self.assertRaises(ValueError),
+                    ):
+                        package.build(args)
+                self.assertFalse(args.out.exists())
+            check.assert_not_called()
 
     def test_legal_opening(self):
         for move in ("2 0 0 0 1 0", "5 0 5 3 5 0\n", "0 2 3 5 4 4"):
@@ -201,6 +239,13 @@ class PackageTests(unittest.TestCase):
                     "Amazons",
                 )
 
+    def test_nonfinite_weights_are_rejected_before_compilation(self):
+        for game in ("Ataxx", "Amazons"):
+            model = weights(game.lower())
+            for number in (float("nan"), float("inf"), -float("inf")):
+                with self.assertRaisesRegex(ValueError, "Non-finite"):
+                    package.validate_model(model[:-4] + struct.pack("<f", number), game)
+
     def test_native_teacher_weights_are_not_deployment_assets(self):
         for game, magic, head in (
             ("Ataxx", b"CPAXNET1", 18),
@@ -231,14 +276,7 @@ class PackageTests(unittest.TestCase):
 
     def test_failed_check_cannot_create_a_bundle(self):
         with TemporaryDirectory() as tmp:
-            args = Namespace(
-                game="Ataxx",
-                out=Path(tmp) / "build",
-                persistent=True,
-                model=None,
-                runtime=None,
-                data_version=None,
-            )
+            args = build_inputs(Path(tmp))
             with patch.object(
                 package, "compile_source", side_effect=ValueError("bad player")
             ):

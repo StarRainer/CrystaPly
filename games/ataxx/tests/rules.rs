@@ -120,13 +120,13 @@ fn search_uses_the_policy_slot_and_legal_fallback() {
         Duration::MAX,
         1,
         Puct::default(),
-        |pos, actions| {
+        |_, actions| {
             for (action, logit) in actions {
                 if action.policy_index() == preferred.policy_index() {
                     *logit = 3.0;
                 }
             }
-            pos.value()
+            0.0
         },
     )
     .unwrap();

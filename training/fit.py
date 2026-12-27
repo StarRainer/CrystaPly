@@ -16,12 +16,12 @@ from torch.nn import functional as F
 
 from . import annotations, ataxx, records
 from .checkpoint import Progress
-from .generate import digest
 from .model import Net, conv as conv, export, load_frozen, policy_value
 from .model_format import DEPLOYABLE_WIDTHS, NATIVE_WIDTHS
 from .records import future_arrows, territory_cache
 from .replies import reply_indices
 from .sampling import full_search_mask
+from .shards import digest
 
 
 class Shards:
@@ -271,6 +271,8 @@ def distill(data, teacher, batch_size, policy_mix, value_mix, duty_cycle=1.0):
 
 
 def train(args):
+    if not args.continue_run and args.output.exists():
+        raise FileExistsError(args.output)
     if args.continue_run and (args.output / "PAUSE").exists():
         raise ValueError("Remove PAUSE before continuing this run")
     torch.manual_seed(args.seed)
@@ -501,6 +503,8 @@ def main(argv=None):
         parser.error("--grow requires --resume")
     if not (0 <= args.blocks <= 64 and args.epochs > 0 and args.batch > 0):
         parser.error("expected 0..64 blocks and positive epochs and batch size")
+    if args.context and not args.blocks:
+        parser.error("--context requires at least one residual block")
     if not (0 < args.memory_fraction <= 1 and 0 < args.duty_cycle <= 1):
         parser.error("expected memory fraction and duty cycle in (0,1]")
     train(args)

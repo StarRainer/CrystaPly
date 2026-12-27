@@ -5,7 +5,7 @@ import struct
 
 from games.ataxx.verify import Board, NEAR, SIDE, index
 from training import ataxx
-from training.generate import MAGIC, digest
+from training.shards import MAGIC, digest
 from training.targets import Proof, SEARCH, search_policy
 
 # The worker sends only searched turns of normally completed games.

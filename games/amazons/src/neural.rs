@@ -1,6 +1,6 @@
 //! Single-position and batched inference for the 8x8 Amazons policy and value network.
 //! Convolution weights include frozen batch normalization and are stored HWIO.
-use crate::evaluation::{distance_map, reach};
+use crate::movegen::{neighbors, reach};
 use crate::{Action, Board};
 use crystaply_engine::neural::{LoadModel, PolicyRow, Projection, Residual};
 
@@ -95,6 +95,49 @@ fn logit(scores: &[[f32; 60]], action: Action) -> f32 {
     }
 }
 
+#[derive(Default)]
+struct DistanceMap {
+    first: [u64; 2],
+    immediate: [u64; 2],
+    seen: [u64; 2],
+}
+
+/// Flood both distance maps in lockstep. A tie contributes to neither side.
+/// Previously visited empty squares still transmit a queen ray.
+fn distance_map(mut a: u64, mut b: u64, empty: u64, queen: bool) -> DistanceMap {
+    let mut seen_a = 0;
+    let mut seen_b = 0;
+    let mut result = DistanceMap::default();
+    let step = |bits| {
+        if queen {
+            reach(bits, empty)
+        } else {
+            neighbors(bits) & empty
+        }
+    };
+    let mut unclaimed = empty;
+    loop {
+        a = step(a) & !seen_a;
+        b = step(b) & !seen_b;
+        if a | b == 0 {
+            break;
+        }
+        if unclaimed == empty {
+            result.immediate = [a, b];
+        }
+        result.first[0] |= a & !b & unclaimed;
+        result.first[1] |= b & !a & unclaimed;
+        unclaimed &= !(a | b);
+        seen_a |= a;
+        seen_b |= b;
+        if seen_a & seen_b == empty {
+            break;
+        }
+    }
+    result.seen = [seen_a, seen_b];
+    result
+}
+
 /// Packed input masks shared by the native evaluator and offline inference.
 pub fn feature_planes<const I: usize>(board: &Board) -> [u64; I] {
     assert!(I == 8 || I == 16);
@@ -185,6 +228,24 @@ fn projection<const I: usize>(masks: &[u64; I], i: usize) -> Projection {
 mod tests {
     use super::*;
     use crystaply_engine::Game;
+
+    #[test]
+    fn distance_planes_keep_shared_and_exclusive_squares_separate() {
+        for queen in [true, false] {
+            let rooms = distance_map(1, 1 << 7, 0b0110_1110, queen);
+            assert_eq!(rooms.seen, [0b0000_1110, 0b0110_0000]);
+            assert_eq!(rooms.first, rooms.seen);
+            let shared = distance_map(1, 1 << 6, 0b0011_1110, queen);
+            assert_eq!(shared.seen, [0b0011_1110; 2]);
+            if queen {
+                assert_eq!(shared.immediate, shared.seen);
+                assert_eq!(shared.first, [0; 2]);
+            } else {
+                assert_eq!(shared.immediate, [2, 32]);
+                assert_eq!(shared.first, [6, 48]);
+            }
+        }
+    }
 
     #[test]
     fn wide_batches_preserve_moves_and_shots_across_two_chunks_and_a_tail() {

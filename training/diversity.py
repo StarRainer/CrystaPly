@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 
 from .annotations import decisions
-from .generate import MAGIC, manifest
 from .sampling import Schedule
+from .shards import MAGIC, manifest
 from .targets import Proof
 
 

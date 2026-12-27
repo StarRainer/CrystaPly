@@ -15,7 +15,7 @@ pub struct Settings {
 }
 
 pub struct PlayerConfig {
-    pub model: Option<Vec<u8>>,
+    pub model: Vec<u8>,
     pub settings: Settings,
     pub keep_running: bool,
 }
@@ -31,27 +31,24 @@ impl PlayerConfig {
             let model = std::fs::read(path.join("model.bin"))?;
             let settings = stored_settings(&model, &std::fs::read(path.join("search.cfg"))?)?;
             return Ok(Self {
-                model: Some(model),
+                model,
                 settings,
                 keep_running: BOTZONE_KEEP_RUNNING,
             });
         }
+        let path = std::env::var_os("CRYSTAPLY_NN_MODEL")
+            .filter(|path| !path.is_empty())
+            .ok_or("CRYSTAPLY_NN_MODEL must point to an exported model")?;
+        let model = std::fs::read(path)
+            .map_err(|error| format!("cannot read CRYSTAPLY_NN_MODEL: {error}"))?;
         let keep_running = std::env::var("CRYSTAPLY_KEEP_RUNNING").as_deref() == Ok("1");
         let millis = std::env::var("CRYSTAPLY_TIME_MS").map_or(Ok(900), |s| s.parse::<u64>())?;
-        let model = std::env::var_os("CRYSTAPLY_NN_MODEL")
-            .map(std::fs::read)
-            .transpose()?;
-        let search = if model.is_some() {
-            local_search()?
-        } else {
-            Puct::default()
-        };
         Ok(Self {
             model,
             keep_running,
             settings: Settings {
                 budget: Duration::from_millis(millis),
-                search,
+                search: local_search()?,
             },
         })
     }
