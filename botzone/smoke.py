@@ -118,7 +118,18 @@ def hide_assets(stack, root, assets):
 
 
 def smoke_session(command, root, assets=None, timeout=5, rules=amazons):
-    """Play two rounds, restart from the full history, then check another two."""
+    """Check live continuations and full-history restarts for both seats."""
+
+    def start(stack, prior):
+        request = [str(len(prior) // 2 + 1)]
+        if len(prior) % 2 == 0:
+            request.append(rules.FIRST)
+        request.extend(prior)
+        if len(prior) >= 2:
+            reject_invalid_restart(command, root, timeout, request, rules)
+        player = stack.enter_context(session(command, root, timeout))
+        return player, player("\n".join(request) + "\n")
+
     board, history = rules.initial_board(), []
     for restart in (False, True):
         with ExitStack() as stack:
@@ -126,21 +137,33 @@ def smoke_session(command, root, assets=None, timeout=5, rules=amazons):
             for turn in range(4):
                 seat = turn % 2
                 if turn < 2:
-                    request = [str(len(history) // 2 + 1)]
-                    if seat == 0:
-                        request.append(rules.FIRST)
-                    request.extend(history)
-                    if restart:
-                        reject_invalid_restart(command, root, timeout, request, rules)
-                    players.append(stack.enter_context(session(command, root, timeout)))
+                    player, move = start(stack, history)
+                    players.append(player)
                 else:
-                    request = [history[-1]]
-                move = players[seat]("\n".join(request) + "\n")
+                    move = players[seat](history[-1] + "\n")
                 if not rules.play_move(board, seat, move):
                     raise ValueError("Illegal response in persistent session")
                 history.append(move)
                 if rules.finished(board):
-                    return history
+                    break
                 if assets and turn == 1:
                     hide_assets(stack, root, assets)
+        if rules.finished(board):
+            if len(history) < 4:
+                raise ValueError("Game ended before both live continuations")
+            # Ataxx can end on ply four or five. Test missing restarts on
+            # independent, nonterminal prefixes once the assets are restored.
+            restarted = len(players) if restart else 0
+            for seat in range(restarted, 2):
+                prior = history[: 2 + seat]
+                position = rules.initial_board()
+                for i, move in enumerate(prior):
+                    valid = rules.play_move(position, i % 2, move)
+                    if not valid or rules.finished(position):
+                        raise ValueError("Invalid restart prefix")
+                with ExitStack() as stack:
+                    _, move = start(stack, prior)
+                    if not rules.play_move(position, seat, move):
+                        raise ValueError("Illegal response after restart")
+            break
     return history
