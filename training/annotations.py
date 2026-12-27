@@ -211,7 +211,9 @@ def match_replay(replay, factor, rows, originals=None):
             annotation = rows.get(decision.key)
             if annotation:
                 original = (
-                    decision.target if originals is None else originals[decision.key]
+                    decision.original()
+                    if originals is None
+                    else originals[decision.key]
                 )
                 validate(original, annotation, factor)
                 yield index, decision, annotation

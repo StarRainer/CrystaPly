@@ -6,7 +6,7 @@ from pathlib import Path
 
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
-from .generate import EXTENDED, MAGIC, cache_path, read_shard
+from .generate import EXTENDED, MAGIC, cache_identity, read_shard
 from .publish import cache_writer
 from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights, read_policy
 
@@ -132,14 +132,22 @@ def turns(path, *, compact=False, dataset_id=None, ordered=False):
 
 def samples(path):
     """Yield game, current board planes and the full training target."""
-    for game, _, _, planes, target in turns(path):
+    yield from _samples(turns(path))
+
+
+def _samples(replay):
+    for game, _, _, planes, target in replay:
         if target is not None:
             yield game, planes, target
 
 
 def records(path):
     """Project complete evidence to compact training rows."""
-    for game, planes, target in samples(path):
+    yield from _records(samples(path))
+
+
+def _records(rows):
+    for game, planes, target in rows:
         yield game, planes, target.outcome, target.actions, target.policy_counts
 
 
@@ -147,11 +155,12 @@ def make_cache(path):
     import numpy as np
 
     path = Path(path)
-    cache = cache_path(path, "ataxx")
+    cache, dataset_id = cache_identity(path, "ataxx")
     if cache.exists() and cache.stat().st_mtime_ns >= path.stat().st_mtime_ns:
         return cache
     games, planes, outcome, ids, counts = [], [], [], bytearray(), bytearray()
-    for game, features_, result, actions, visits in records(path):
+    rows = _samples(turns(path, dataset_id=dataset_id))
+    for game, features_, result, actions, visits in _records(rows):
         games.append(game)
         planes.append(features_)
         outcome.append(result)
