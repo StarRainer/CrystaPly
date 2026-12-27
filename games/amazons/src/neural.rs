@@ -184,6 +184,53 @@ fn projection<const I: usize>(masks: &[u64; I], i: usize) -> Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crystaply_engine::Game;
+
+    #[test]
+    fn wide_batches_preserve_moves_and_shots_across_two_chunks_and_a_tail() {
+        let mut bytes = b"CPAZNET2".to_vec();
+        bytes.extend_from_slice(&128u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let mut seed = 67890u32;
+        let parameters = 145 * 128 + 2 * (9 * 128 + 1) * 128 + 129 * 60;
+        for _ in 0..parameters {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            bytes.extend_from_slice(&(seed as i32 as f32 / (1u64 << 36) as f32).to_le_bytes());
+        }
+        let model = load_model(&bytes).unwrap();
+        let start = Board::default();
+        let mut boards = vec![start];
+        for action in start.legal_actions().take(16) {
+            let Action::Move { from, .. } = action else {
+                unreachable!()
+            };
+            let shot = start.after(action).unwrap();
+            boards.push(shot);
+            boards.push(shot.after(Action::Shoot { to: from }).unwrap());
+        }
+        assert_eq!(boards.len(), 33);
+        let mut rows: Vec<_> = boards
+            .iter()
+            .map(|board| PolicyRow {
+                board,
+                value: f32::NAN,
+                actions: board.legal_actions().map(|a| (a, f32::NAN)).collect(),
+            })
+            .collect();
+        model.evaluate_batch(&mut rows);
+        for (row, board) in rows.iter().zip(&boards) {
+            let expected = model.predict(board);
+            assert_eq!(row.board, board);
+            assert!(row.value.is_finite());
+            assert_eq!(row.value.to_bits(), expected.value.to_bits());
+            assert_eq!(row.actions.len(), board.legal_actions().count());
+            for (&(a, score), action) in row.actions.iter().zip(board.legal_actions()) {
+                assert_eq!(a, action);
+                assert!(score.is_finite());
+                assert_eq!(score.to_bits(), expected.logit(a).to_bits());
+            }
+        }
+    }
 
     #[test]
     fn context_loader_requires_complete_finite_projections() {
