@@ -1,5 +1,83 @@
 # Local matches
 
+## Compare an Ataxx teacher with a native model
+
+Use `arena.teacher` to compare a frozen teacher with an Ataxx `best.bin`
+under the same Rust PUCT implementation. For a [local Rust export](training.md#run-a-wide-teacher-in-rust),
+pass `--native`. This path needs only Rust and the Python standard library.
+For a PyTorch `best.pt`, install the neural dependencies and pass
+`--checkpoint`. Use trusted local files.
+
+Create a text file such as `openings.txt` with one unique starting position
+per line. Write a dash for the initial board. Otherwise separate four-coordinate
+turns with commas. Both implementations replay the full history.
+
+```text
+-
+0 0 1 0,0 6 1 6
+```
+
+The following commands use Bash. On Windows add `.exe` to the worker path.
+Choose a new output directory for each run.
+
+```sh
+cargo build --release --locked --example ataxx_teacher
+python -m arena.teacher --worker target/release/examples/ataxx_teacher \
+  --native checkpoints/teacher/best.bin --opponent checkpoints/reference/best.bin \
+  --openings openings.txt --out artifacts/teacher-native --time-ms 100
+python -m arena.teacher --worker target/release/examples/ataxx_teacher \
+  --checkpoint checkpoints/teacher/best.pt --opponent checkpoints/reference/best.bin \
+  --openings openings.txt --out artifacts/teacher-fixed --visits 128
+python -m arena.teacher --worker target/release/examples/ataxx_teacher \
+  --checkpoint checkpoints/teacher/best.pt --opponent checkpoints/reference/best.bin \
+  --openings openings.txt --out artifacts/teacher-timed --time-ms 100 --backend cuda-graph
+```
+
+* `--visits` caps simulations after root expansion. Proofs can stop earlier.
+  A PyTorch teacher batches leaves from independent games on `torch-cpu` by default.
+  Queue time includes work on other games. There is no per-turn time forfeit.
+  To validate the bridge, pass matching `best.pt` and `best.bin` from one
+  deployable model and add `--check-inference` to compare every leaf.
+* `--time-ms` runs one decision at a time with batch size one. The search
+  clock includes any external inference round trip. Loading and warmup precede the clock.
+  A search reaching one second loses, even if it returns a legal move.
+  A stalled worker aborts the run. The native opponent always uses the CPU.
+  Separate GPU versus CPU results from tests on the deployment hardware.
+* Native matches run serially in one Rust process. The watchdog allows
+  `--timeout` seconds per opening pair for the whole native job. For an
+  external backend it bounds the time without protocol progress.
+* Both searches start fresh each turn, without training exploration. The
+  teacher plays both colors from each opening. In `report.json`, `wdl` lists
+  wins, draws and losses for the teacher. Only wins count toward `win_rate`.
+  The interval resamples opening pairs and is omitted for constant pair scores.
+  The report also records hashes, network calls, actual visits and faults.
+  Keep `games.txt` and `openings.txt` with the report. An incomplete run
+  without a report cannot establish a result.
+
+### Save search targets during a teacher match
+
+Add `--record-targets 1001` to any teacher command above. Choose a fresh
+range of IDs for each run. Game `1001 + 2 * i` has the teacher playing
+black for opening `i` (starting at zero). The next ID has the teacher
+playing white. Forfeits keep their IDs in the log but contribute no targets.
+
+The worker copies each search after that turn's clock stops and writes
+the two games in opening order after play. The parent checks the game log,
+the complete legal move lists, chosen actions, visit totals and results.
+The separate `targets.bin` archive uses the Ataxx CPAX02 encoding. Opening
+moves have no labels. Both players' subsequent turns include their original
+visits, root value, proof and recommendation. Fixed searches retain the
+requested visit budget. Timed searches store the actual number of visits
+as the replay budget. The original time limit remains in `report.json`.
+
+Read the archive with `training.ataxx.turns`. Keep the `targets` section
+of the report, both model digests, openings and game log with it. A deadline
+may leave the selected action unvisited. Such games go to individual
+`unvisited-ID.raw` files for inspection, outside the archive. Ignore partial
+runs without a final report. Capture is opt-in and produces no training
+manifest. Before using any labels, separate the players by seat and keep
+all games from those openings out of independent strength tests.
+
 ## Run a quick Amazons pair
 
 Build with `cargo build --workspace --release --locked`. Use only trusted

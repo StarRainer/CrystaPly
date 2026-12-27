@@ -44,9 +44,9 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked --example reanalyze --example ataxx_reanalyze \
-            --example distill --example ataxx_selfplay
+            --example distill --example ataxx_selfplay --example ataxx_teacher
           python -S -m unittest -v training.test_wire training.test_generate arena.test_duel \
-            training.test_leaf_trace training.test_leaf_bench
+            training.test_leaf_trace training.test_leaf_bench training.test_teacher training.test_exploration
       - name: Build and exercise both Botzone players offline
         shell: bash
         run: |
@@ -119,6 +119,7 @@ jobs:
         run: |
           cargo build --release --locked -p crystaply-ataxx --examples
           examples=target/release/examples
+          python -m unittest -v training.test_teacher training.test_exploration
           "$examples/ataxx_selfplay" target/ataxx.bin 0 40 32 2
           python -m training.fit --game ataxx target/ataxx.bin --device cpu --output target/ataxx
           python -m training.parity "$examples/ataxx_infer" target/ataxx

@@ -1,6 +1,7 @@
 """Private child entry point. Only the supervisor publishes completed output."""
 
 from contextlib import ExitStack
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -10,7 +11,7 @@ import time
 
 from .leaf_trace import Recorder
 from .supervisor import drain, start_worker
-from .wire import exchange, replay_windows
+from .wire import Layout, exchange, replay_windows
 
 
 def run(root, progress):
@@ -19,9 +20,30 @@ def run(root, progress):
     from .inference import Inference
 
     model = Path(config["model"]).read_bytes()
-    runner = Inference(model, config["game"], **config["inference"])
+    opponent = config.get("opponent")
+    runner = Inference(
+        model, config["game"], checkpoint=opponent is not None, **config["inference"]
+    )
     if runner.model_id != config["model_id"]:
         raise ValueError("The model changed before inference")
+    layout = None
+    if opponent is not None:
+        import numpy as np
+
+        native = Path(opponent["path"]).read_bytes()
+        if hashlib.sha256(native).hexdigest() != opponent["sha256"]:
+            raise ValueError("The native opponent changed before the match")
+        layout = Layout.inspect(native, config["game"])
+        if layout.planes != runner.inputs:
+            raise ValueError("Teacher and opponent feature layouts differ")
+        # Bind the worker to both files, including their split point.
+        model = len(native).to_bytes(8, "little") + native + model
+        # Keep lazy kernel initialization outside the first turn's clock.
+        runner.predict(
+            np.zeros((1, runner.inputs), dtype=np.uint64),
+            np.zeros((1, 1), dtype=np.uint16),
+        )
+        runner.reset_metrics()
     ready = time.perf_counter()
 
     progress()
@@ -57,6 +79,7 @@ def run(root, progress):
                 out.write,
                 progress,
                 record=record,
+                layout=layout,
             )
         if proc.wait(timeout=5) != 0:
             raise RuntimeError("Search worker exited after its last frame")
