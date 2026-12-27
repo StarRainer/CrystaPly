@@ -16,5 +16,6 @@ fn main() -> reanalysis::Result<()> {
         layout::layout(&bytes),
         &bytes,
         |board, actions| model.evaluate(board, actions),
+        |rows| model.evaluate_batch(rows),
     )
 }

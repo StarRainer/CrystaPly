@@ -13,8 +13,8 @@ mod policy;
 mod search;
 mod tree;
 pub use self::policy::{
-    Evaluation, PolicyResult, PolicySearch, PolicySession, Puct, Reuse, SearchState, Simulations,
-    TurnSearch, policy_search,
+    Evaluation, PolicyResult, PolicySearch, PolicySession, Puct, Reuse, RootNoise, RootPolicy,
+    SearchState, Simulations, TurnSearch, policy_search,
 };
 pub use self::tree::{Outcome, TreePosition, Uct, Visits, tree_policy, tree_search};
 

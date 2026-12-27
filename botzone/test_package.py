@@ -198,6 +198,17 @@ class PackageTests(unittest.TestCase):
                     "Amazons",
                 )
 
+    def test_native_teacher_weights_are_not_deployment_assets(self):
+        for game, magic, head in (
+            ("Ataxx", b"CPAXNET1", 18),
+            ("Amazons", b"CPAZNET1", 60),
+        ):
+            weights = bytes(4 * (73 * 128 + 129 * head))
+            with self.assertRaises(ValueError):
+                package.validate_model(
+                    struct.pack("<8sII", magic, 128, 0) + weights, game
+                )
+
     def test_ataxx_model_and_game_isolation(self):
         for magic, depth in [(b"CPAXNET1", 0), (b"CPAXNET2", 1)]:
             size = 73 * 16 + 17 * 18 + depth * (2 * 145 * 16 + 33 * 32)

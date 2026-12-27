@@ -1,6 +1,10 @@
 //! PUCT with a joint policy/value evaluator and exact terminal scores.
 //! Values at each node belong to its player, even for multi-action turns.
+mod exploration;
+mod gumbel;
 mod session;
+pub use self::exploration::{RootNoise, RootPolicy};
+use self::gumbel::Halving;
 pub use self::session::{PolicySession, Reuse, Simulations, TurnSearch};
 use super::{TreePosition, Visits};
 use std::time::{Duration, Instant};
@@ -25,6 +29,8 @@ pub struct PolicyResult<A> {
     pub path: Vec<A>,
     /// Visit counts for the first decision only.
     pub root: Visits<A>,
+    /// Optional training weights in the same order as the unmodified root visits.
+    pub policy: Option<Vec<u32>>,
     /// -1 is a proved loss, 1 a proved win, 0 a draw or an unresolved position.
     pub solved: i8,
     /// Distinguishes a proved draw from an unresolved zero.
@@ -67,6 +73,13 @@ impl<A> Node<A> {
         if self.flip { -1.0 } else { 1.0 }
     }
 
+    /// Mean of a visited action in its parent's perspective, with exact proofs.
+    fn q(&self) -> f32 {
+        debug_assert_ne!(self.visits, 0);
+        self.proof()
+            .map_or_else(|| self.sign() * self.sum / self.visits as f32, f32::from)
+    }
+
     fn proof(&self) -> Option<i8> {
         self.solved
             .map(|score| if self.flip { -score } else { score })
@@ -85,7 +98,7 @@ struct PolicyTree<A> {
 }
 
 impl<A: Copy> PolicyTree<A> {
-    fn select(&self, node: Node<A>) -> usize {
+    fn select(&self, node: Node<A>, priors: &[f32]) -> usize {
         let scale = self.cfg.exploration * (node.visits as f32).sqrt();
         let initial = node.sum / node.visits as f32 - self.cfg.first_play_reduction;
         let mut best = f32::NEG_INFINITY;
@@ -100,7 +113,11 @@ impl<A: Copy> PolicyTree<A> {
             } else {
                 child.sign() * child.sum / child.visits as f32
             };
-            let score = q + scale * child.prior / (1 + child.visits) as f32;
+            let prior = priors
+                .get(k - node.start as usize)
+                .copied()
+                .unwrap_or(child.prior);
+            let score = q + scale * prior / (1 + child.visits) as f32;
             if score > best {
                 best = score;
                 selected = k;
@@ -167,9 +184,13 @@ pub struct PolicySearch<P: TreePosition> {
     board: P,
     tree: PolicyTree<P::Action>,
     goal: u32,
+    deadline: Option<Instant>,
     path: Vec<usize>,
     leaf: Option<P>,
     work: Vec<(P::Action, f32)>,
+    policy: RootPolicy,
+    halving: Option<Box<Halving>>,
+    root_priors: Vec<f32>,
 }
 
 impl<P: TreePosition> PolicySearch<P> {
@@ -191,10 +212,27 @@ impl<P: TreePosition> PolicySearch<P> {
             board,
             tree,
             goal,
+            deadline: None,
             path: Vec::new(),
             leaf: None,
             work: Vec::new(),
+            policy: RootPolicy::default(),
+            halving: None,
+            root_priors: Vec::new(),
         }
+    }
+
+    /// Configure exploration before the first simulation of this decision.
+    pub fn with_root_policy(mut self, policy: RootPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Stop between simulations, after expanding the root. A pending external
+    /// evaluation must still be applied before the result can be consumed.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     /// Upper bound for node storage while growing the vector. Include the
@@ -221,6 +259,29 @@ impl<P: TreePosition> PolicySearch<P> {
         root.visits >= self.goal || root.solved.is_some() || self.tree.full
     }
 
+    fn select_root(&mut self, root: Node<P::Action>) -> usize {
+        let edges = &self.tree.nodes[root.children()];
+        let start = root.start as usize;
+        if let Some((count, seed)) = self.policy.gumbel {
+            let remaining = self.goal - root.visits;
+            let halving = self
+                .halving
+                .get_or_insert_with(|| Box::new(Halving::new(edges, count, seed, remaining)));
+            return start + halving.select(edges, remaining);
+        }
+        if let Some(noise) = self.policy.noise.take() {
+            self.root_priors = noise.mix(edges);
+        }
+        if let Some(i) = self
+            .policy
+            .forced
+            .and_then(|k| exploration::forced_edge(edges, &self.root_priors, k, root.visits - 1))
+        {
+            return start + i;
+        }
+        self.tree.select(root, &self.root_priors)
+    }
+
     // Start one simulation. A terminal or proven leaf backs up immediately.
     // No visit or prior is committed while a network result is outstanding.
     fn descend(&mut self) {
@@ -229,8 +290,15 @@ impl<P: TreePosition> PolicySearch<P> {
         let mut next = None;
         self.path.push(i);
         while self.tree.nodes[i].visits > 0 {
+            let node = self.tree.nodes[i];
+            i = if i == 0 {
+                self.select_root(node)
+            } else if self.halving.is_some() {
+                node.start as usize + gumbel::interior(&node, &self.tree.nodes[node.children()])
+            } else {
+                self.tree.select(node, &[])
+            };
             let parent = next.as_ref().unwrap_or(&self.board);
-            i = self.tree.select(self.tree.nodes[i]);
             let child = parent.advance(self.tree.nodes[i].action);
             self.tree.nodes[i].flip = child.to_move() != parent.to_move();
             self.path.push(i);
@@ -279,6 +347,14 @@ impl<P: TreePosition> PolicySearch<P> {
     /// local proof to honor the first outstanding leaf's collection deadline.
     pub fn step(&mut self) -> SearchState {
         if self.path.is_empty() && !self.done() {
+            // Latch expiry at this boundary. A clock read in done() could
+            // change the answer between checking and starting a simulation.
+            if self.tree.nodes[0].visits > 0
+                && self.deadline.is_some_and(|end| Instant::now() >= end)
+            {
+                self.goal = self.tree.nodes[0].visits;
+                return SearchState::Complete;
+            }
             self.descend();
         }
         if !self.path.is_empty() {
@@ -368,10 +444,19 @@ impl<P: TreePosition> PolicySearch<P> {
             root.sum / root.visits.max(1) as f32
         };
         let mut path = Vec::new();
+        let edges = &self.tree.nodes[root.children()];
+        let winner = self
+            .halving
+            .as_ref()
+            .filter(|_| root.solved.is_none())
+            .map(|h| root.start as usize + h.winner(edges));
         let player = board.to_move();
         let mut at = Some(0);
         while board.to_move() == player {
             at = at.and_then(|i| {
+                if i == 0 && winner.is_some() {
+                    return winner;
+                }
                 self.tree.nodes[i].children().max_by(|&a, &b| {
                     let a = &self.tree.nodes[a];
                     let b = &self.tree.nodes[b];
@@ -389,7 +474,19 @@ impl<P: TreePosition> PolicySearch<P> {
             path.push(action);
             board = board.advance(action);
         }
+        let policy = if self.policy.forced.is_none() && self.policy.gumbel.is_none() {
+            None
+        } else if root.solved.is_some() || edges.is_empty() || root.visits <= 1 {
+            Some(edges.iter().map(|e| e.visits).collect())
+        } else if self.halving.is_some() {
+            Some(gumbel::target(&root, edges))
+        } else {
+            self.policy
+                .forced
+                .map(|k| exploration::prune(&root, edges, &self.root_priors, k, self.tree.cfg))
+        };
         PolicyResult {
+            policy,
             path,
             root: Visits { actions, value },
             solved: root.solved.unwrap_or(0),

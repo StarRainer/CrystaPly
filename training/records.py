@@ -4,8 +4,9 @@ import struct
 from functools import cache
 from pathlib import Path
 
-from .generate import cache_path, read_shard
-from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights
+from .generate import EXTENDED, MAGIC, cache_path, read_shard
+from .publish import cache_writer
+from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights, read_policy
 
 HEADER = struct.Struct("<QQQQBBHH")
 ENTRY = struct.Struct("<BBI")
@@ -76,8 +77,12 @@ def _decisions(raw):
             raw, pos
         )
         pos += HEADER.size
+        start = pos
         metadata = SEARCH.unpack_from(raw, pos)
         pos += SEARCH.size
+        label = None
+        if raw[:8] == EXTENDED["amazons"] and 1 <= count <= MAX_ACTIONS:
+            label, pos = read_policy(raw, pos, count)
         end = pos + ENTRY.size * count
         if (
             not 1 <= count <= MAX_ACTIONS
@@ -108,11 +113,11 @@ def _decisions(raw):
         if unique != legal_ids(us, occupied, shooter):
             raise ValueError("Invalid Amazons legal action mask")
         target = Target.from_search(
-            tuple(ids), tuple(counts), outcome, played, metadata
+            tuple(ids), tuple(counts), outcome, played, metadata, label
         )
         if target.proof == Proof.DRAW:
             raise ValueError("Amazons cannot end in a draw")
-        yield game, us, them, walls, shooter, target, pos - SEARCH.size, end
+        yield game, us, them, walls, shooter, target, start, end
         pos = end
 
 
@@ -122,9 +127,10 @@ def _entries(data):
 
 
 def samples(path, *, compact=False, dataset_id=None):
-    """Read targets and check v2 games from the first recorded move to the last shot."""
+    """Read targets and check games from the first recorded move to the last shot."""
     raw = read_shard(path, dataset_id)
-    if raw[:8] != b"CPAZ02\0\0":
+    extended = raw[:8] == EXTENDED["amazons"]
+    if not extended and raw[:8] != MAGIC["amazons"]:
         raise ValueError("Unknown shard format")
 
     previous_game = expected = None
@@ -138,7 +144,8 @@ def samples(path, *, compact=False, dataset_id=None):
                 raise ValueError("Invalid start of an Amazons game")
             seen.add(game)
             previous_game = game
-            has_proof = False
+            # Only v2 can come from UCT, which supplies no terminal proofs.
+            has_proof = extended
         elif expected != (us, them, walls, shooter, target.outcome):
             raise ValueError("Amazons position or outcome disagrees with prior action")
         else:
@@ -159,6 +166,7 @@ def samples(path, *, compact=False, dataset_id=None):
                 target.played_action,
                 target.action_count,
                 _entries,
+                extended,
             )
         yield game, us, them, walls, shooter, target
     _check_terminal(expected, last_target, has_proof)
@@ -239,7 +247,7 @@ def make_cache(path):
     ids = np.frombuffer(ids, dtype="<u2").reshape(-1, MAX_ACTIONS)
     counts = np.frombuffer(counts, dtype="<u4").reshape(-1, MAX_ACTIONS)
     weights = policy_weights(counts)
-    with cache.with_suffix(".tmp").open("wb") as f:
+    with cache_writer(cache) as f:
         np.savez(
             f,
             games=np.array(games, dtype=np.int64),
@@ -249,7 +257,6 @@ def make_cache(path):
             outcome=np.asarray(outcomes, dtype=np.uint8),
             estimates=np.asarray(estimates, dtype=np.float32),
         )
-    cache.with_suffix(".tmp").replace(cache)
     return cache
 
 
@@ -298,11 +305,14 @@ def territory_cache(cache, planes):
     masks = np.empty_like(planes)
     for i in range(0, len(planes), 8192):
         masks[i : i + 8192] = territory(planes[i : i + 8192])
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("wb") as f:
+    with cache_writer(path) as f:
         np.save(f, masks)
-    tmp.replace(path)
     return masks
+
+
+def ends_turn(planes):
+    """The shooter plane is nonempty only on the last action of a turn."""
+    return planes[:, 3] != 0
 
 
 def future_arrows(games, planes, outcome):

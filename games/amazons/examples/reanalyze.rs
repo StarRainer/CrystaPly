@@ -19,7 +19,11 @@ fn main() -> reanalysis::Result<()> {
     let path = std::env::args_os().nth(1).ok_or("expected a model path")?;
     let bytes = std::fs::read(path)?;
     let model = load_model(&bytes)?;
-    reanalysis::serve(initial, layout::layout(&bytes), &bytes, |board, actions| {
-        model.evaluate(board, actions)
-    })
+    reanalysis::serve(
+        initial,
+        layout::layout(&bytes),
+        &bytes,
+        |board, actions| model.evaluate(board, actions),
+        |rows| model.evaluate_batch(rows),
+    )
 }

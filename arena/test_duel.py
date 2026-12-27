@@ -223,7 +223,15 @@ class StatisticsTests(unittest.TestCase):
 
     def test_strict_order_and_fault_invalidation(self):
         games = [
-            dict(index=0, candidate=i, opening=[], winner=i, fault=None, calls=[])
+            dict(
+                index=0,
+                candidate=i,
+                opening=[],
+                history=[str(i)],
+                winner=i,
+                fault=None,
+                calls=[],
+            )
             for i in (0, 1)
         ]
         for bad in [games[:1], games[::-1], games + [games[1]]]:
@@ -235,6 +243,10 @@ class StatisticsTests(unittest.TestCase):
         plan = dict(order=[[0, 1]] * 100, confirm=True, superiority=True)
         records = [[g | dict(index=i) for g in games] for i in range(100)]
         report = summarize(records, plan)
+        self.assertEqual(report["distinct_openings"], 1)
+        self.assertEqual(report["identical_pairs"], 0)
+        self.assertEqual(report["repeated_games"], 198)
+        self.assertEqual(report["sweeps"], 100)
         self.assertEqual(report["status"], "superior")
         only = summarize(records, plan | dict(superiority=False))
         self.assertEqual(only["status"], "noninferior")
@@ -243,5 +255,6 @@ class StatisticsTests(unittest.TestCase):
         records[-1][-1].update(winner=0, fault=dict(seat=1, reason="timeout"))
         report = summarize(records, plan)
         self.assertEqual(report["status"], "invalid")
+        self.assertEqual(report["complete_games"], 199)
         self.assertEqual(report["crossings"], {})
         self.assertEqual(report["faults"]["candidate_timeout"], 1)

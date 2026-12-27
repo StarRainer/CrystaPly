@@ -20,7 +20,7 @@ def generator(game):
     all(generator(g).is_file() for g in ("ataxx", "amazons")),
     "build both self-play examples",
 )
-class Generation(unittest.TestCase):
+class GenerationCase(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -42,6 +42,8 @@ class Generation(unittest.TestCase):
         args.deepen, args.sharpen = [12, 2, 2], [6, 3]
         return args
 
+
+class Generation(GenerationCase):
     def test_ordered_games_and_complete_targets(self):
         for game in ("amazons", "ataxx"):
             cpu = generate.generate(self.options(game))

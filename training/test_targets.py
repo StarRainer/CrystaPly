@@ -6,6 +6,21 @@ from training.targets import Proof, Target
 
 
 class TargetTests(unittest.TestCase):
+    def test_extended_policy_keeps_the_visit_leader_or_exact_gumbel_mass(self):
+        def target(visits, label):
+            return Target.from_search(
+                (4, 5), visits, 1, 4, (0.5, 8, Proof.UNKNOWN, 4), label
+            )
+
+        for good in ((6, 0), (6, 2), (1, 2**24 - 1)):
+            self.assertEqual(target((6, 2), good).policy_counts, good)
+        self.assertEqual(target((4, 4), (1, 4)).policy_counts, (1, 4))
+        for bad in ((0, 1), (5, 2), (0, 2**24 - 1), (1, 2**24), (1,)):
+            with self.assertRaisesRegex(ValueError, "policy target"):
+                target((6, 2), bad)
+        with self.assertRaisesRegex(ValueError, "policy target"):
+            target((4, 4), (4, 1))
+
     def test_consecutive_proofs_follow_control_of_the_turn(self):
         def decision(proof):
             value = 0 if proof == Proof.UNKNOWN else float(proof)

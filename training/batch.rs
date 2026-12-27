@@ -1,9 +1,10 @@
-//! Bounded round-robin execution of independent fixed-visit searches.
+//! Bounded round-robin searches. Timed decisions run in isolation.
 #[path = "wire.rs"]
 pub mod wire;
 
 use super::targets::SearchTarget;
-use crystaply_engine::{Evaluation, PolicySearch, Puct, SearchState, TreePosition};
+use crystaply_engine::neural::PolicyRow;
+use crystaply_engine::{Evaluation, PolicySearch, Puct, RootPolicy, SearchState, TreePosition};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,13 @@ pub trait Task<P: TreePosition> {
     /// Self-play returns the sampled action. Independent replay jobs return ().
     type Played;
     fn next(&mut self) -> Option<(P, u32)>;
+    fn root_policy(&self) -> RootPolicy {
+        RootPolicy::default()
+    }
+    fn time_limit(&self) -> Option<Duration> {
+        None
+    }
+    fn evaluated(&mut self) {}
     fn accept(&mut self, target: SearchTarget<P::Action>, elapsed: Duration) -> Self::Played;
 }
 
@@ -39,22 +47,40 @@ pub struct Local<F>(pub F);
 impl<P, F> Evaluator<P> for Local<F>
 where
     P: TreePosition,
-    F: Fn(&P, &mut [(P::Action, f32)]) -> f32,
+    F: Fn(&mut [PolicyRow<'_, P>]),
 {
     fn evaluate(&mut self, requests: &[Request<'_, P>]) -> Result<Vec<Reply>> {
-        Ok(requests
+        let mut rows: Vec<_> = requests
             .iter()
-            .map(|q| {
-                let mut actions = q.leaf.actions.to_vec();
-                let value = (self.0)(q.leaf.board, &mut actions);
-                Reply {
+            .map(|q| PolicyRow {
+                board: q.leaf.board,
+                actions: q.leaf.actions.iter().map(|&(a, _)| (a, f32::NAN)).collect(),
+                value: f32::NAN,
+            })
+            .collect();
+        (self.0)(&mut rows);
+        requests
+            .iter()
+            .zip(rows)
+            .map(|(q, row)| {
+                // A reply must still refer to the same tree and legal action order.
+                if !std::ptr::eq(row.board, q.leaf.board)
+                    || row
+                        .actions
+                        .iter()
+                        .map(|a| a.0)
+                        .ne(q.leaf.actions.iter().map(|a| a.0))
+                {
+                    return Err("native evaluator reordered a batch".into());
+                }
+                Ok(Reply {
                     tree: q.tree,
                     sequence: q.leaf.sequence,
-                    value,
-                    logits: actions.into_iter().map(|(_, v)| v).collect(),
-                }
+                    value: row.value,
+                    logits: row.actions.into_iter().map(|(_, v)| v).collect(),
+                })
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -197,14 +223,27 @@ impl Scheduler {
                 used += reserved;
                 self.stats.peak_reserved = self.stats.peak_reserved.max(used);
                 self.generation = self.generation.checked_add(1).ok_or("too many trees")?;
+                let started = Instant::now();
+                let mut search = PolicySearch::new(board, visits, Puct::default())
+                    .ok_or("terminal search task")?
+                    .with_root_policy(tasks[index].root_policy());
+                if let Some(limit) = tasks[index].time_limit() {
+                    if self.roots != 1 || self.width != 1 || limit.is_zero() {
+                        return Err(
+                            "timed search requires a positive budget and a single root and lane"
+                                .into(),
+                        );
+                    }
+                    search =
+                        search.with_deadline(started.checked_add(limit).ok_or("invalid duration")?);
+                }
                 active.push_back(Active {
                     index,
                     tree: self.generation,
-                    started: Instant::now(),
+                    started,
                     reserved,
                     visits,
-                    search: PolicySearch::new(board, visits, Puct::default())
-                        .ok_or("terminal search task")?,
+                    search,
                 });
             }
             if active.is_empty() {
@@ -275,6 +314,7 @@ impl Scheduler {
             *self.stats.sizes.entry(replies.len()).or_default() += 1;
             for (mut item, r) in batch.into_iter().zip(replies) {
                 item.search.reply(r.sequence, r.value, &r.logits)?;
+                tasks[item.index].evaluated();
                 active.push_back(item);
             }
             self.stats.backup += start.elapsed();
@@ -339,8 +379,50 @@ mod tests {
         .unwrap()
     }
 
-    fn evaluate(_: &Position, _: &mut [(u8, f32)]) -> f32 {
-        0.0
+    fn evaluate(rows: &mut [PolicyRow<'_, Position>]) {
+        for row in rows {
+            row.value = 0.;
+            for (_, score) in &mut row.actions {
+                *score = 0.;
+            }
+        }
+    }
+
+    #[test]
+    fn reject_reordered_and_incomplete_native_batches() {
+        for fault in 0..4 {
+            let mut local = Local(|rows: &mut [PolicyRow<'_, Position>]| {
+                assert_eq!(rows.len(), 2);
+                if fault < 2 {
+                    evaluate(rows);
+                }
+                match fault {
+                    0 => rows.swap(0, 1),
+                    1 => rows[0].actions.swap(0, 1),
+                    2 => rows[0].value = 0.,
+                    _ => (),
+                }
+            });
+            assert!(
+                pool()
+                    .run(&mut [Job(1, 1), Job(1, 1)], &mut local, 0)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn deadline_waits_for_the_pending_reply() {
+        let mut search = PolicySearch::new(Position(0), 100, Puct::default()).unwrap();
+        search.reply(0, 0.0, &[0., 0.]).unwrap_err();
+        assert_eq!(search.request().unwrap().sequence, 0);
+        search.reply(0, 0.0, &[0., 0.]).unwrap();
+        assert_eq!(search.request().unwrap().sequence, 1);
+        let mut expired = search.with_deadline(Instant::now());
+        assert_eq!(expired.request().unwrap().sequence, 1);
+        expired.reply(1, 0.0, &[0., 0.]).unwrap();
+        assert!(expired.request().is_none());
+        assert!(expired.into_result().is_some());
     }
 
     #[test]

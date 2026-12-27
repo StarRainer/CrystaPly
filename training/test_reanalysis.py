@@ -239,6 +239,14 @@ class ReanalysisTests(unittest.TestCase):
             model_id=ann.digest(model),
         )
         manifest = self.path.with_name("manifest.json")
+        manifest.write_text(json.dumps(info | {"format": 3}), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "Manifest"):
+            reanalysis.run(args)
+        manifest.write_text(
+            json.dumps(info | {"root_noise": [0.5, 10]}), encoding="utf8"
+        )
+        with self.assertRaisesRegex(ValueError, "clean priors"):
+            reanalysis.run(args)
         manifest.write_text(json.dumps(info), encoding="utf8")
         args.factor = 2
         with self.assertRaisesRegex(ValueError, "factor 1"):

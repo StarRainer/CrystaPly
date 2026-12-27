@@ -1,9 +1,10 @@
 //! Policy plane zero scores clones. The other 16 planes score jumps by
 //! source offset. The final plane pools to a value for the side to move.
 use super::{Action, Board, bootstrap};
-use crystaply_engine::neural::{LoadModel, Projection, Residual};
+use crystaply_engine::neural::{LoadModel, PolicyRow, Projection, Residual};
 
 trait Predictor: Sync {
+    fn batch(&self, rows: &mut [PolicyRow<'_, Board>]);
     fn predict(&self, board: &Board, actions: &mut [(Action, f32)]) -> f32;
 }
 
@@ -11,22 +12,32 @@ impl<const C: usize> Predictor for Residual<C, 18> {
     fn predict(&self, board: &Board, actions: &mut [(Action, f32)]) -> f32 {
         let mut scores = [[0.; 18]; 49];
         let masks = board.features();
-        let value = self.predict::<7, 8>(masks, &mut scores, |i| {
-            let bit = 1 << i;
-            if masks[5] & bit != 0 {
-                Projection::All
-            } else if masks[3] & bit != 0 {
-                Projection::Single(0)
-            } else {
-                Projection::ValueOnly
-            }
-        });
+        let value = self.predict::<7, 8>(masks, &mut scores, |i| projection(&masks, i));
         for (action, score) in actions {
-            let index = action.policy_index();
-            *score = scores[index % 49][index / 49];
+            *score = logit(&scores, *action);
         }
         value
     }
+
+    fn batch(&self, rows: &mut [PolicyRow<'_, Board>]) {
+        self.predict_batch::<7, 8, Board>(rows, Board::features, projection, logit);
+    }
+}
+
+fn projection(masks: &[u64; 8], i: usize) -> Projection {
+    let bit = 1 << i;
+    if masks[5] & bit != 0 {
+        Projection::All
+    } else if masks[3] & bit != 0 {
+        Projection::Single(0)
+    } else {
+        Projection::ValueOnly
+    }
+}
+
+fn logit(scores: &[[f32; 18]], action: Action) -> f32 {
+    let index = action.policy_index();
+    scores[index % 49][index / 49]
 }
 
 /// Share one frozen evaluator between workers. The default uses the
@@ -51,6 +62,18 @@ impl Evaluator {
         Self::from_weights(bytes)
     }
 
+    /// Fill legal logits and values for independent search trees in order.
+    pub fn evaluate_batch(&self, rows: &mut [PolicyRow<'_, Board>]) {
+        match &self.0 {
+            Some(model) => model.batch(rows),
+            None => {
+                for row in rows {
+                    row.value = bootstrap(row.board, &mut row.actions);
+                }
+            }
+        }
+    }
+
     /// Write raw logits only for the actions selected by the rules engine.
     pub fn evaluate(&self, board: &Board, actions: &mut [(Action, f32)]) -> f32 {
         match &self.0 {
@@ -67,7 +90,7 @@ mod tests {
 
     #[test]
     fn load_and_project_all_widths() {
-        for width in [16u32, 24, 32, 48] {
+        for width in [16u32, 24, 32, 48, 128] {
             let mut bytes = b"CPAXNET1".to_vec();
             bytes.extend_from_slice(&width.to_le_bytes());
             bytes.extend_from_slice(&0u32.to_le_bytes());

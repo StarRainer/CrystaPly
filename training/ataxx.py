@@ -6,8 +6,9 @@ from pathlib import Path
 
 from games.ataxx.verify import Board, JUMPS, SIDE, index
 
-from .generate import cache_path, read_shard
-from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights
+from .generate import EXTENDED, MAGIC, cache_path, read_shard
+from .publish import cache_writer
+from .targets import SEARCH, PackedTarget, Proof, Target, policy_weights, read_policy
 
 GAME = struct.Struct("<QHB")
 TURN = struct.Struct("<HH")
@@ -16,6 +17,13 @@ PAD = 17 * 49
 # Each jump uses one friendly stone and one empty destination. At most 24
 # squares belong to the smaller group. Each destination adds at most one clone.
 MAX_ACTIONS = 24 * 17
+
+
+def ends_turn(planes):
+    """Every Ataxx decision hands control to the other player."""
+    import numpy as np
+
+    return np.ones(len(planes), dtype=bool)
 
 
 @cache
@@ -43,7 +51,8 @@ def _entries(data):
 def turns(path, *, compact=False, dataset_id=None, ordered=False):
     """Replay every decision, including unlabeled moves needed for circular bans."""
     raw = read_shard(path, dataset_id)
-    if raw[:8] != b"CPAX02\0\0":
+    extended = raw[:8] == EXTENDED["ataxx"]
+    if not extended and raw[:8] != MAGIC["ataxx"]:
         raise ValueError("Unknown Ataxx shard")
     offset = 8
     seen = set()
@@ -77,6 +86,9 @@ def turns(path, *, compact=False, dataset_id=None, ordered=False):
                     raise ValueError("Incomplete Ataxx policy")
                 start = offset
                 metadata = read(SEARCH)
+                label = None
+                if extended:
+                    label, offset = read_policy(raw, offset, count)
                 end = offset + count * ENTRY.size
                 if end > len(raw):
                     raise ValueError("Incomplete Ataxx game")
@@ -87,7 +99,9 @@ def turns(path, *, compact=False, dataset_id=None, ordered=False):
                 if set(ids) != moves.keys() or not visits[ids.index(played)]:
                     raise ValueError("Invalid legal mask or unvisited Ataxx action")
                 outcome = (2 - black if white else black) / 2
-                target = Target.from_search(ids, visits, outcome, played, metadata)
+                target = Target.from_search(
+                    ids, visits, outcome, played, metadata, label
+                )
                 # Ataxx follows the search recommendation even in a proven loss.
                 if target.proof == Proof.LOSS and played != target.best_action:
                     raise ValueError(
@@ -106,6 +120,7 @@ def turns(path, *, compact=False, dataset_id=None, ordered=False):
                         played,
                         count,
                         _entries,
+                        extended,
                     )
             elif previous is not None:
                 raise ValueError("Missing policy after the random opening")
@@ -146,7 +161,7 @@ def make_cache(path):
     if not games:
         raise ValueError("Empty Ataxx training set")
     visits = np.frombuffer(counts, dtype="<u4").reshape(-1, MAX_ACTIONS)
-    with cache.with_suffix(".tmp").open("wb") as f:
+    with cache_writer(cache) as f:
         np.savez(
             f,
             games=np.array(games, dtype=np.int64),
@@ -155,5 +170,4 @@ def make_cache(path):
             weights=policy_weights(visits),
             outcome=np.asarray(outcome, dtype=np.float32),
         )
-    cache.with_suffix(".tmp").replace(cache)
     return cache
