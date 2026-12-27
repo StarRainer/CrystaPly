@@ -2,10 +2,12 @@
 
 import json
 import struct
+import subprocess
 import sys
 import unittest
 import zlib
 from argparse import Namespace
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,6 +15,7 @@ from unittest.mock import patch
 from botzone import package, smoke
 from games.amazons import verify as amazons
 from games.amazons.verify import initial_board, legal_finish
+from games.ataxx import verify as ataxx
 
 
 def terminal_turns():
@@ -329,6 +332,63 @@ while True:
             with self.assertRaisesRegex(ValueError, "Missing keep-running marker"):
                 smoke.smoke_session([sys.executable, "-c", bad], root, {"asset": b"ok"})
 
+    def test_early_ataxx_finish_still_checks_both_restarts(self):
+        # A clone to the center can capture both remaining opposing stones.
+        opening = ["0 0 2 2", "0 6 2 4", "6 6 4 4"]
+        for ending in (["2 4 3 3"], ["6 0 4 2", "2 2 3 3"]):
+            moves = opening + ending
+            with self.subTest(ending=ending), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                asset = root / "asset"
+                asset.write_bytes(b"ok")
+                requests = []
+                replies = iter(moves)
+
+                def ask(text):
+                    lines = text.splitlines()
+                    if len(lines) == 1:
+                        self.assertFalse(asset.exists())
+                        return next(replies)
+                    self.assertTrue(asset.exists())
+                    if lines[0] == "1":
+                        return next(replies)
+                    requests.append(lines)
+                    prior = lines[2:] if lines[1] == ataxx.FIRST else lines[1:]
+                    self.assertEqual(prior, moves[: len(prior)])
+                    return moves[len(prior)]
+
+                with (
+                    patch.object(smoke, "session", return_value=nullcontext(ask)),
+                    patch.object(smoke, "reject_invalid_restart") as reject,
+                ):
+                    history = smoke.smoke_session(
+                        [], root, {"asset": b"ok"}, rules=ataxx
+                    )
+                self.assertEqual(history, moves)
+                self.assertEqual([r[1] == ataxx.FIRST for r in requests], [True, False])
+                self.assertEqual([c.args[3] for c in reject.call_args_list], requests)
+                self.assertEqual(asset.read_bytes(), b"ok")
+
+    def test_early_finish_cannot_hide_missing_checks_or_illegal_replies(self):
+        moves = ["0 0 2 2", "0 6 2 4", "6 6 4 4", "2 4 3 3"]
+        for end, error in [(3, "both live continuations"), (4, "Illegal response")]:
+            replies = iter([*moves, ataxx.FIRST])
+            with (
+                self.subTest(end=end),
+                TemporaryDirectory() as tmp,
+                patch.object(ataxx, "finished", lambda board: board.ply == end),
+                patch.object(
+                    smoke, "session", return_value=nullcontext(lambda _: next(replies))
+                ),
+                patch.object(smoke, "reject_invalid_restart"),
+            ):
+                root = Path(tmp)
+                asset = root / "asset"
+                asset.write_bytes(b"ok")
+                with self.assertRaisesRegex(ValueError, error):
+                    smoke.smoke_session([], root, {"asset": b"ok"}, rules=ataxx)
+                self.assertEqual(asset.read_bytes(), b"ok")
+
     def test_reject_unsolicited_second_move(self):
         code = (
             "import sys; input(); input(); "
@@ -341,6 +401,33 @@ while True:
         ):
             with smoke.session([sys.executable, "-c", code], Path(tmp), 3) as ask:
                 ask("1\n" + amazons.FIRST + "\n")
+
+    def test_negative_checks_require_clean_rejection(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history = ["2", ataxx.FIRST, "0 0 2 2", "0 6 2 4"]
+            for check, args in (
+                (smoke.reject_invalid_restart, ([], root, 5, history, ataxx)),
+                (package.check_dependencies, ([], root, "1\n", {})),
+            ):
+                for code, output in (
+                    (1, b""),
+                    (0, b""),
+                    (101, b""),
+                    (-11, b""),
+                    (1, b"0 0 2 2\n"),
+                    (1, b"\n"),
+                ):
+                    result = subprocess.CompletedProcess([], code, output)
+                    with (
+                        self.subTest(check=check.__name__, code=code, output=output),
+                        patch.object(subprocess, "run", return_value=result),
+                    ):
+                        if code == 1 and not output:
+                            check(*args)
+                        else:
+                            with self.assertRaises(ValueError):
+                                check(*args)
 
     def test_model_and_config_must_each_be_required(self):
         assets = {"model.bin": b"x", "search.cfg": b"y"}
