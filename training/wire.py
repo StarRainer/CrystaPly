@@ -56,7 +56,13 @@ class Layout:
 
     @classmethod
     def inspect(cls, model, game):
-        planes, *_ = inspect_model(model, game)
+        planes, *_ = inspect_model(model, game, local=True)
+        return cls.from_planes(game, planes)
+
+    @classmethod
+    def from_planes(cls, game, planes):
+        if (game, planes) not in (("ataxx", 8), ("amazons", 8), ("amazons", 16)):
+            raise ValueError("Unknown feature layout")
         return (
             cls(7, planes, 17 * 49, 24 * 17)
             if game == "ataxx"
@@ -150,12 +156,21 @@ def exchange(
     progress,
     *,
     record=None,
+    layout=None,
 ):
     """Drive the worker to its unique end frame and EOF. Caller checks exit."""
-    layout = Layout.inspect(model, game)
+    if layout is None:
+        layout = Layout.inspect(model, game)
     job = secrets.randbelow(2**64 - 1) + 1
     descriptor = layout.descriptor()
-    send(sink, b"H", job, descriptor + model)
+    # Only the handshake is bounded by the worker's local model size.
+    size = len(descriptor) + len(model)
+    if size > 0xFFFF_FFFF:
+        raise ValueError("Handshake exceeds the frame length field")
+    sink.write(FRAME.pack(size, b"H", job))
+    sink.write(descriptor)
+    sink.write(model)
+    sink.flush()
     if receive(source, job) != (b"K", descriptor):
         raise ValueError("Worker model or layout mismatch")
     progress()

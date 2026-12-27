@@ -53,18 +53,26 @@ impl<P: TreePosition> Channel<'_, P> {
         Ok(())
     }
 
-    fn read(&mut self) -> Result<(u8, Vec<u8>)> {
+    fn read_header(&mut self) -> Result<(u8, usize)> {
         let mut header = [0; 13];
         self.input.read_exact(&mut header)?;
         let length = u32::from_le_bytes(header[..4].try_into()?) as usize;
         let job = u64::from_le_bytes(header[5..].try_into()?);
-        if length > LIMIT || job == 0 || (self.job != 0 && job != self.job) {
-            return Err("bad frame size or job number".into());
+        if job == 0 || (self.job != 0 && job != self.job) {
+            return Err("bad job number".into());
         }
         self.job = job;
+        Ok((header[4], length))
+    }
+
+    fn read(&mut self) -> Result<(u8, Vec<u8>)> {
+        let (kind, length) = self.read_header()?;
+        if length > LIMIT {
+            return Err("oversized frame".into());
+        }
         let mut data = vec![0; length];
         self.input.read_exact(&mut data)?;
-        Ok((header[4], data))
+        Ok((kind, data))
     }
 
     fn expect(&mut self, kind: u8) -> Result<Vec<u8>> {
@@ -76,15 +84,25 @@ impl<P: TreePosition> Channel<'_, P> {
     }
 
     fn handshake(&mut self, model: &[u8]) -> Result<()> {
-        // The game-specific native loader has already validated this file.
         // Bind both ends to every model byte even for equal-shaped networks.
-        let request = self.expect(b'H')?;
+        // In a teacher match the payload also includes the frozen checkpoint.
         let mut descriptor = b"CPB2".to_vec();
         descriptor.extend([self.layout.side, self.layout.planes, 1, 32]);
         descriptor.extend_from_slice(&self.layout.pad.to_le_bytes());
         descriptor.extend_from_slice(&(self.layout.max_actions as u16).to_le_bytes());
-        if request.strip_prefix(&descriptor[..]) != Some(model) {
-            return Err("model, precision, or feature layout mismatch".into());
+        let (kind, length) = self.read_header()?;
+        if kind != b'H' || length.checked_sub(descriptor.len()) != Some(model.len()) {
+            return Err("invalid handshake type or length".into());
+        }
+        let mut buffer = [0; 16 * 1024];
+        for expected in [descriptor.as_slice(), model] {
+            for chunk in expected.chunks(buffer.len()) {
+                let received = &mut buffer[..chunk.len()];
+                self.input.read_exact(received)?;
+                if received != chunk {
+                    return Err("model, precision, or feature layout mismatch".into());
+                }
+            }
         }
         self.send(b'K', &descriptor)
     }

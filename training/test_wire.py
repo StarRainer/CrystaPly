@@ -23,9 +23,11 @@ def command(game):
     return EXAMPLES / (name + (".exe" if os.name == "nt" else ""))
 
 
-def weights(game):
+def weights(game, channels=16, blocks=0):
     magic, head = (b"CPAXNET1", 18) if game == "ataxx" else (b"CPAZNET1", 60)
-    return struct.pack("<8sII", magic, 16, 0) + bytes(4 * (73 * 16 + 17 * head))
+    residual = blocks * 2 * (9 * channels + 1) * channels
+    count = 73 * channels + residual + (channels + 1) * head
+    return struct.pack("<8sII", magic, channels, blocks) + bytes(4 * count)
 
 
 def history(game):
@@ -205,8 +207,9 @@ class WireTests(unittest.TestCase):
     "build both reanalysis examples",
 )
 class LiveTests(unittest.TestCase):
-    def run_worker(self, game, evaluate, *, wrong_model=False, jobs=None):
-        model = weights(game)
+    def run_worker(self, game, evaluate, *, wrong_model=False, jobs=None, model=None):
+        if model is None:
+            model = weights(game)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "model"
             path.write_bytes(model)
@@ -224,7 +227,8 @@ class LiveTests(unittest.TestCase):
                 try:
                     out = []
                     if wrong_model:
-                        model = model[:-1] + b"1"
+                        model = bytearray(model)
+                        model[-1] ^= 1
                     summary = wire.exchange(
                         worker.stdout,
                         worker.stdin,
@@ -267,6 +271,45 @@ class LiveTests(unittest.TestCase):
             self.run_worker(game, zeros)
             with self.assertRaises(ValueError):
                 self.run_worker(game, zeros, wrong_model=True)
+
+    def test_wide_model_handshake_checks_the_last_byte(self):
+        model = weights("amazons", channels=128, blocks=29)
+        self.assertGreater(len(model), wire.MAX_BYTES)
+        with self.assertRaisesRegex(ValueError, "too large"):
+            wire.send(io.BytesIO(), b"W", 1, model)
+        self.run_worker("amazons", zeros, model=model)
+        with self.assertRaisesRegex(ValueError, "Incomplete worker frame"):
+            self.run_worker("amazons", zeros, model=model, wrong_model=True)
+
+    def test_worker_checks_handshake_then_enforces_job_and_frame_limit(self):
+        model = weights("ataxx")
+        descriptor = wire.Layout.inspect(model, "ataxx").descriptor()
+        size = len(descriptor) + len(model)
+        header = wire.FRAME.pack(size, b"H", 1)
+        hello = header + descriptor + model
+        ack = wire.FRAME.pack(len(descriptor), b"K", 1) + descriptor
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model"
+            path.write_bytes(model)
+            cmd = [command("ataxx"), path, "--remote", "8", "16", "64", "5000", "check"]
+            for data, error in (
+                (wire.FRAME.pack(size, b"H", 0), b"job"),
+                (wire.FRAME.pack(size, b"W", 1), b"handshake"),
+                (wire.FRAME.pack(size - 1, b"H", 1), b"handshake"),
+                (wire.FRAME.pack(size + 1, b"H", 1), b"handshake"),
+                (header + b"?" + descriptor[1:], b"layout"),
+                (hello + wire.FRAME.pack(0, b"W", 2), b"job"),
+                (hello + wire.FRAME.pack(wire.MAX_BYTES + 1, b"W", 1), b"oversized"),
+                (hello + wire.FRAME.pack(wire.MAX_BYTES + 1, b"H", 1), b"oversized"),
+            ):
+                with self.subTest(header=data[-wire.FRAME.size :]):
+                    result = subprocess.run(
+                        cmd, input=data, capture_output=True, timeout=5
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    expected = ack if data.startswith(hello) else b""
+                    self.assertEqual(result.stdout, expected)
 
     def test_amazons_worker_rejects_unchecked_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
