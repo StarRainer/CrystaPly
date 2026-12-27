@@ -2,8 +2,11 @@
 
 import struct
 
+DEPLOYABLE_WIDTHS = (16, 24, 32, 48)
+NATIVE_WIDTHS = (*DEPLOYABLE_WIDTHS, 128)
 
-def inspect_model(model, game):
+
+def inspect_model(model, game, *, local=False):
     """Check serialized float counts before preparing any storage resources."""
     if len(model) < 16:
         raise ValueError("Truncated model header")
@@ -19,7 +22,8 @@ def inspect_model(model, game):
             b"CPAZNET3": (8, True),
             b"CPAZNET4": (16, True),
         }
-    if magic not in formats or channels not in (16, 24, 32, 48) or blocks > 64:
+    widths = NATIVE_WIDTHS if local else DEPLOYABLE_WIDTHS
+    if magic not in formats or channels not in widths or blocks > 64:
         raise ValueError("Unsupported model for the selected game")
     planes, context = formats[magic]
     if context and not blocks:

@@ -1,12 +1,19 @@
-//! Single-position inference for the 8x8 Amazons policy and value network.
+//! Single-position and batched inference for the 8x8 Amazons policy and value network.
 //! Convolution weights include frozen batch normalization and are stored HWIO.
 use crate::evaluation::{distance_map, reach};
 use crate::{Action, Board};
-use crystaply_engine::neural::{LoadModel, Projection, Residual};
+use crystaply_engine::neural::{LoadModel, PolicyRow, Projection, Residual};
 
 /// Width-independent inference for a frozen network shared by CPU workers.
 pub trait Predictor: Sync {
     fn predict(&self, board: &Board) -> Prediction;
+
+    /// Fill legal logits and values for independent search trees in order.
+    fn evaluate_batch(&self, rows: &mut [PolicyRow<'_, Board>]) {
+        for row in rows {
+            row.value = self.evaluate(row.board, &mut row.actions);
+        }
+    }
 
     /// Project predictions onto the current legal actions for PUCT.
     fn evaluate(&self, board: &Board, actions: &mut [(Action, f32)]) -> f32 {
@@ -34,6 +41,24 @@ impl<const C: usize> Predictor for Network<C> {
     fn predict(&self, board: &Board) -> Prediction {
         Network::predict(self, board)
     }
+
+    fn evaluate_batch(&self, rows: &mut [PolicyRow<'_, Board>]) {
+        if self.inner.inputs() == 8 {
+            self.inner.predict_batch::<8, 8, Board>(
+                rows,
+                feature_planes::<8>,
+                projection::<8>,
+                logit,
+            );
+        } else {
+            self.inner.predict_batch::<8, 16, Board>(
+                rows,
+                feature_planes::<16>,
+                projection::<16>,
+                logit,
+            );
+        }
+    }
 }
 
 /// Fixed-width evaluator. Use [`load_model`] when loading an exported file.
@@ -49,19 +74,23 @@ pub struct Prediction {
 impl Prediction {
     /// Unnormalized logit. Only call on legal actions for this position.
     pub fn logit(&self, action: Action) -> f32 {
-        match action {
-            Action::Shoot { to } => self.scores[usize::from(to.index())][2],
-            Action::Move { from, to } => {
-                let (x, y) = from.xy();
-                let (u, v) = to.xy();
-                let dx = u as i8 - x as i8;
-                let dy = v as i8 - y as i8;
-                let direction = (dy.signum() + 1) * 3 + dx.signum() + 1;
-                let ray = (direction - i8::from(direction > 4)) as usize;
-                let distance = dx.unsigned_abs().max(dy.unsigned_abs()) as usize;
-                let row = &self.scores[usize::from(from.index())];
-                row[0] + self.scores[usize::from(to.index())][1] + row[3 + 7 * ray + distance - 1]
-            }
+        logit(&self.scores, action)
+    }
+}
+
+fn logit(scores: &[[f32; 60]], action: Action) -> f32 {
+    match action {
+        Action::Shoot { to } => scores[usize::from(to.index())][2],
+        Action::Move { from, to } => {
+            let (x, y) = from.xy();
+            let (u, v) = to.xy();
+            let dx = u as i8 - x as i8;
+            let dy = v as i8 - y as i8;
+            let direction = (dy.signum() + 1) * 3 + dx.signum() + 1;
+            let ray = (direction - i8::from(direction > 4)) as usize;
+            let distance = dx.unsigned_abs().max(dy.unsigned_abs()) as usize;
+            let row = &scores[usize::from(from.index())];
+            row[0] + scores[usize::from(to.index())][1] + row[3 + 7 * ray + distance - 1]
         }
     }
 }
@@ -134,17 +163,21 @@ impl<const C: usize> Network<C> {
 
     fn forward<const I: usize>(&self, masks: [u64; I]) -> Prediction {
         let mut scores = [[0.; 60]; 64];
-        // Only our queens need origin and direction scores during a move.
-        let shooting = masks[3] != 0;
-        let destination = if shooting { 2 } else { 1 };
-        let value = self.inner.predict::<8, I>(masks, &mut scores, |i| {
-            if !shooting && masks[0] & (1 << i) != 0 {
-                Projection::All
-            } else {
-                Projection::Single(destination)
-            }
-        });
+        let value = self
+            .inner
+            .predict::<8, I>(masks, &mut scores, |i| projection(&masks, i));
         Prediction { scores, value }
+    }
+}
+
+fn projection<const I: usize>(masks: &[u64; I], i: usize) -> Projection {
+    // Only our queens need origin and direction scores during a move.
+    if masks[3] != 0 {
+        Projection::Single(2)
+    } else if masks[0] & (1 << i) != 0 {
+        Projection::All
+    } else {
+        Projection::Single(1)
     }
 }
 
@@ -168,7 +201,7 @@ mod tests {
 
     #[test]
     fn exported_widths_load_and_reject_truncated_weights() {
-        for width in [16u32, 24, 32, 48] {
+        for width in [16u32, 24, 32, 48, 128] {
             let mut bytes = b"CPAZNET1".to_vec();
             bytes.extend_from_slice(&width.to_le_bytes());
             bytes.extend_from_slice(&0u32.to_le_bytes());

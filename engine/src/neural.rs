@@ -1,8 +1,16 @@
-//! Single-position inference for small residual networks with an HWIO export.
+//! Single-position and batched inference for residual networks with an HWIO export.
 //! The game defines the input masks, file signature and policy projection.
 use std::convert::TryInto;
 
 type Grid<const C: usize> = [[f32; C]; 100];
+
+/// One independent leaf in a native inference batch. Preserve the board
+/// and action order when filling the value and logits.
+pub struct PolicyRow<'a, P: super::Game> {
+    pub board: &'a P,
+    pub actions: Vec<(P::Action, f32)>,
+    pub value: f32,
+}
 
 // Winograd F(4x4,3x3), Lavin & Gray, eq. 15, https://arxiv.org/abs/1509.09308.
 // Four 6x6 tiles cover the padded 8x8 field, each yielding 4x4 outputs.
@@ -34,7 +42,7 @@ mod tiles {
     }
 
     pub fn pack<const N: usize>(w: &[[f32; N]]) -> Vec<[f32; 16]> {
-        if !matches!(N, 32 | 48)
+        if !matches!(N, 32 | 48 | 128)
             || w.len() != 9 * N
             || !is_x86_feature_detected!("avx2")
             || !is_x86_feature_detected!("fma")
@@ -92,7 +100,7 @@ mod tiles {
         bias: &[f32; N],
         residual: bool,
     ) {
-        assert!(matches!(N, 32 | 48) && M == N && weights.len() == 36 * (N / 16) * M);
+        assert!(matches!(N, 32 | 48 | 128) && M == N && weights.len() == 36 * (N / 16) * M);
         let mut xform = [[[0.; M]; 4]; 36];
         let mut prod = [[[0.; N]; 4]; 36];
         for (tile, offset) in [0, 4, 40, 44].iter().copied().enumerate() {
@@ -194,10 +202,28 @@ impl<const N: usize> Layer<N> {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             #[cfg(target_arch = "x86_64")]
-            transformed: tiles::pack(&weights),
+            transformed: Vec::new(),
             weights,
             bias: read_row(input)?,
         })
+    }
+
+    fn read_residual(input: &mut &[u8]) -> Result<Self, &'static str> {
+        let layer = Self::read(input, 9 * N)?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let transformed = tiles::pack(&layer.weights);
+            if !transformed.is_empty() {
+                // Residual layers always have M == N. The selected kernel only
+                // reads packed weights, so release the original 3x3 kernels.
+                return Ok(Self {
+                    transformed,
+                    weights: Vec::new(),
+                    bias: layer.bias,
+                });
+            }
+        }
+        Ok(layer)
     }
 
     fn apply<const M: usize>(&self, src: &Grid<M>, dst: &mut Grid<N>, residual: bool) {
@@ -211,7 +237,7 @@ impl<const N: usize> Layer<N> {
                 if N == 24 {
                     return self.vectorized::<M, 3>(src, dst, residual);
                 }
-                if matches!(N, 16 | 32 | 48) {
+                if matches!(N, 16 | 32 | 48 | 128) {
                     return self.vectorized::<M, 2>(src, dst, residual);
                 }
             }
@@ -374,6 +400,7 @@ pub trait LoadModel: Sized {
             Some([24, 0, 0, 0]) => Self::load_width::<24>(bytes),
             Some([32, 0, 0, 0]) => Self::load_width::<32>(bytes),
             Some([48, 0, 0, 0]) => Self::load_width::<48>(bytes),
+            Some([128, 0, 0, 0]) => Self::load_width::<128>(bytes),
             Some(_) => Err("unsupported model width"),
             None => Err("short model"),
         }
@@ -414,8 +441,8 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
         let mut blocks = Vec::new();
         for _ in 0..count {
             blocks.push((
-                Layer::read(&mut bytes, 9 * C)?,
-                Layer::read(&mut bytes, 9 * C)?,
+                Layer::read_residual(&mut bytes)?,
+                Layer::read_residual(&mut bytes)?,
             ));
         }
         let head = Layer::read(&mut bytes, C)?;
@@ -448,10 +475,24 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
         scores: &mut [[f32; OUT]],
         project: impl Fn(usize) -> Projection,
     ) -> f32 {
+        let mut state = [[0.; C]; 100];
+        self.run_one::<SIDE, I>(masks, &mut state);
+        self.project::<SIDE>(&state, scores, project)
+    }
+
+    fn project<const SIDE: usize>(
+        &self,
+        state: &Grid<C>,
+        scores: &mut [[f32; OUT]],
+        project: impl Fn(usize) -> Projection,
+    ) -> f32 {
         assert_eq!(scores.len(), SIDE * SIDE);
         let last = OUT - 1;
         let mut total = 0.;
-        self.forward::<SIDE, I>(masks, |i, row, weights, mut out| {
+        let weights = &self.head.weights;
+        for (i, score) in scores.iter_mut().enumerate() {
+            let row = &state[11 + 10 * (i / SIDE) + i % SIDE];
+            let mut out = self.head.bias;
             match project(i) {
                 Projection::All => {
                     for (&a, w) in row.iter().zip(weights) {
@@ -477,8 +518,8 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
                 }
             }
             total += out[last];
-            scores[i] = out;
-        });
+            *score = out;
+        }
         // Map the mean win logit z to 2 * sigmoid(z) - 1.
         (total / (2 * SIDE * SIDE) as f32).tanh()
     }
@@ -490,28 +531,87 @@ impl<const C: usize, const OUT: usize> Residual<C, OUT> {
         masks: [u64; I],
         mut project: impl FnMut(usize, &[f32; C], &[[f32; OUT]], [f32; OUT]),
     ) {
-        assert!(matches!(SIDE, 7 | 8));
-        assert_eq!(self.inputs(), I);
-        let mut input = [[0.0; I]; 100];
-        for i in 0..SIDE * SIDE {
-            input[11 + 10 * (i / SIDE) + i % SIDE] = masks.map(|m| ((m >> i) & 1) as f32);
-        }
-        let mut state = [[0.0; C]; 100];
-        let mut buffer = [[0.0; C]; 100];
-        self.stem.apply(&input, &mut state, false);
-        clear_padding::<SIDE, C>(&mut state);
-        for (i, (first, second)) in self.blocks.iter().enumerate() {
-            first.apply(&state, &mut buffer, false);
-            clear_padding::<SIDE, C>(&mut buffer);
-            if let Some(layer) = self.context.get(i) {
-                layer.apply::<SIDE>(&mut buffer);
-            }
-            second.apply(&buffer, &mut state, true);
-            clear_padding::<SIDE, C>(&mut state);
-        }
+        let mut state = [[0.; C]; 100];
+        self.run_one::<SIDE, I>(masks, &mut state);
         for i in 0..SIDE * SIDE {
             let cell = &state[11 + 10 * (i / SIDE) + i % SIDE];
             project(i, cell, &self.head.weights, self.head.bias);
+        }
+    }
+
+    fn run_one<const SIDE: usize, const I: usize>(&self, masks: [u64; I], state: &mut Grid<C>) {
+        self.run_layers::<SIDE, I>(&[masks], std::slice::from_mut(state), &mut [[[0.; C]; 100]]);
+    }
+
+    /// Use the same filters on independent leaves before fetching the next
+    /// layer. Narrow networks already fit in cache and keep the serial path.
+    pub fn predict_batch<const SIDE: usize, const I: usize, P: super::Game>(
+        &self,
+        rows: &mut [PolicyRow<'_, P>],
+        features: impl Fn(&P) -> [u64; I],
+        projection: impl Fn(&[u64; I], usize) -> Projection,
+        logit: impl Fn(&[[f32; OUT]], P::Action) -> f32,
+    ) {
+        // Two scratch grids per position, at most 1.56 MiB for 128 channels.
+        let count = rows.len().min(16);
+        let mut scores = [[0.; OUT]; 64];
+        let scores = &mut scores[..SIDE * SIDE];
+        if C < 128 || count < 2 {
+            for row in rows {
+                let masks = features(row.board);
+                row.value = self.predict::<SIDE, I>(masks, scores, |i| projection(&masks, i));
+                for (action, score) in &mut row.actions {
+                    *score = logit(scores, *action);
+                }
+            }
+            return;
+        }
+        let mut states = vec![[[0.; C]; 100]; count];
+        let mut buffers = vec![[[0.; C]; 100]; count];
+        let mut inputs = Vec::with_capacity(count);
+        for chunk in rows.chunks_mut(count) {
+            inputs.clear();
+            inputs.extend(chunk.iter().map(|row| features(row.board)));
+            self.run_layers::<SIDE, I>(&inputs, &mut states, &mut buffers);
+            for ((row, masks), state) in chunk.iter_mut().zip(&inputs).zip(&states) {
+                row.value = self.project::<SIDE>(state, scores, |i| projection(masks, i));
+                for (action, score) in &mut row.actions {
+                    *score = logit(scores, *action);
+                }
+            }
+        }
+    }
+
+    fn run_layers<const SIDE: usize, const I: usize>(
+        &self,
+        inputs: &[[u64; I]],
+        states: &mut [Grid<C>],
+        buffers: &mut [Grid<C>],
+    ) {
+        assert!(matches!(SIDE, 7 | 8));
+        assert_eq!(self.inputs(), I);
+        let states = &mut states[..inputs.len()];
+        let buffers = &mut buffers[..inputs.len()];
+        let mut input = [[0.; I]; 100];
+        for (state, masks) in states.iter_mut().zip(inputs) {
+            for i in 0..SIDE * SIDE {
+                input[11 + 10 * (i / SIDE) + i % SIDE] = masks.map(|m| ((m >> i) & 1) as f32);
+            }
+            self.stem.apply(&input, state, false);
+            clear_padding::<SIDE, C>(state);
+        }
+        for (i, (first, second)) in self.blocks.iter().enumerate() {
+            for (state, buffer) in states.iter().zip(buffers.iter_mut()) {
+                first.apply(state, buffer, false);
+                clear_padding::<SIDE, C>(buffer);
+                if let Some(layer) = self.context.get(i) {
+                    layer.apply::<SIDE>(buffer);
+                }
+            }
+            for (state, buffer) in states.iter_mut().zip(buffers.iter()) {
+                second.apply(buffer, state, true);
+                clear_padding::<SIDE, C>(state);
+            }
         }
     }
 }
@@ -542,7 +642,7 @@ mod tests {
             layer.portable(&input, &mut a, residual);
             layer.apply(&input, &mut b, residual);
             for (x, y) in a.as_flattened().iter().zip(b.as_flattened()) {
-                let tolerance = if I == O && matches!(O, 32 | 48) {
+                let tolerance = if I == O && matches!(O, 32 | 48 | 128) {
                     1e-4
                 } else {
                     1e-5
@@ -553,12 +653,28 @@ mod tests {
     }
 
     #[test]
+    fn residual_layers_keep_one_representation() {
+        let data = vec![0u8; 4 * 128 * (9 * 128 + 1)];
+        let layer = Layer::<128>::read_residual(&mut &data[..]).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            assert_eq!(layer.transformed.len(), 36 * 128 * 128 / 16);
+            assert_eq!(layer.weights.capacity(), 0);
+            return;
+        }
+        assert_eq!(layer.weights.len(), 9 * 128);
+    }
+
+    #[test]
     fn accelerated_convolutions_match_scalar_code() {
         check_kernel::<8, 16>();
         check_kernel::<24, 24>();
         check_kernel::<32, 32>();
         check_kernel::<8, 48>();
         check_kernel::<48, 48>();
+        check_kernel::<8, 128>();
+        check_kernel::<16, 128>();
+        check_kernel::<128, 128>();
     }
 
     #[test]
