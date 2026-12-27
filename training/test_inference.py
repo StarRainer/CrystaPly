@@ -23,6 +23,17 @@ class ExportTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "weights.bin"
 
+    def test_fit_reexports_the_shared_network(self):
+        from training import fit, model
+
+        for name in ("Net", "conv", "policy_value", "export", "load_frozen"):
+            self.assertIs(getattr(fit, name), getattr(model, name))
+        # Optimizer state in existing checkpoints follows registration order.
+        net = model.Net(16, 1, context=True)
+        self.assertEqual(
+            tuple(dict(net.named_children())), ("stem", "blocks", "head", "context")
+        )
+
     def test_wide_teacher_uses_the_frozen_model_without_an_export(self):
         for game, planes, side in (("ataxx", 8, 7), ("amazons", 16, 8)):
             torch.manual_seed(59)
@@ -59,8 +70,14 @@ class ExportTests(unittest.TestCase):
                         torch.nn.init.uniform_(model.context[0].weight, -0.1, 0.1)
                     model.train()
                     model(torch.randn(5, inputs, side, side))
-                    export(model, self.path)
                     state = torch.get_rng_state()
+                    before = {k: v.clone() for k, v in model.state_dict().items()}
+                    export(model, self.path)
+                    self.assertTrue(all(m.training for m in model.modules()))
+                    torch.testing.assert_close(
+                        model.state_dict(), before, rtol=0, atol=0
+                    )
+                    model.eval()
                     runner = Inference(
                         self.path.read_bytes(), game, "torch-cpu", 4, fixed=True
                     )

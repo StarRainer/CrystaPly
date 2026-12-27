@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from . import ataxx, records
-from .fit import Net, load_frozen, policy_value
+from .model import Net, fold_conv, load_frozen, policy_value
 from .model_format import inspect_model
 from .wire import BATCH, ROW
 
@@ -60,10 +60,10 @@ def load_checkpoint(data, game):
     model = load_frozen(io.BytesIO(data))
     if model.game != game:
         raise ValueError("Checkpoint belongs to another game")
-    model.stem = nn.utils.fusion.fuse_conv_bn_eval(*model.stem)
+    model.stem = fold_conv(model.stem)
     for block in model.blocks:
         for index in (0, 2):
-            block[index] = nn.utils.fusion.fuse_conv_bn_eval(*block[index])
+            block[index] = fold_conv(block[index])
     if not all(torch.isfinite(p).all() for p in model.parameters()):
         raise ValueError("Non-finite checkpoint parameters")
     return model

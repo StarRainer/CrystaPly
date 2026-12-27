@@ -89,6 +89,59 @@ mod tests {
     use crystaply_engine::Game;
 
     #[test]
+    fn wide_context_batches_preserve_each_legal_score_after_reuse() {
+        let mut bytes = b"CPAXNET2".to_vec();
+        bytes.extend_from_slice(&128u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let mut seed = 12345u32;
+        let parameters = 73 * 128 + 2 * (9 * 128 + 1) * 128 + 129 * 18 + 257 * 256;
+        for _ in 0..parameters {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            bytes.extend_from_slice(&(seed as i32 as f32 / (1u64 << 36) as f32).to_le_bytes());
+        }
+        let model = Evaluator::load(&bytes).unwrap();
+        let start = Board::default();
+        let mut boards = vec![start.clone()];
+        boards.extend(
+            start
+                .legal_actions()
+                .map(|action| start.after(action).unwrap()),
+        );
+        assert_eq!(boards.len(), 17);
+        let mut expected: Vec<_> = boards
+            .iter()
+            .map(|board| {
+                let mut actions: Vec<_> = board.legal_actions().map(|a| (a, f32::NAN)).collect();
+                let value = model.evaluate(board, &mut actions);
+                (board, value, actions)
+            })
+            .collect();
+        for count in [0, 1, 17, 3, 16] {
+            expected.rotate_left(1);
+            let mut rows: Vec<_> = expected[..count]
+                .iter()
+                .map(|&(board, _, _)| PolicyRow {
+                    board,
+                    value: f32::NAN,
+                    actions: board.legal_actions().map(|a| (a, f32::NAN)).collect(),
+                })
+                .collect();
+            model.evaluate_batch(&mut rows);
+            for (row, (board, value, actions)) in rows.iter().zip(&expected) {
+                assert_eq!(row.board, *board);
+                assert!(row.value.is_finite());
+                assert_eq!(row.value.to_bits(), value.to_bits());
+                assert_eq!(row.actions.len(), actions.len());
+                for ((a, score), (b, reference)) in row.actions.iter().zip(actions) {
+                    assert_eq!(a, b);
+                    assert!(score.is_finite());
+                    assert_eq!(score.to_bits(), reference.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn load_and_project_all_widths() {
         for width in [16u32, 24, 32, 48, 128] {
             let mut bytes = b"CPAXNET1".to_vec();

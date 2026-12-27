@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .fit import export, load_frozen
+from .model import export, load_frozen
 from .model_format import inspect_model
 from .publish import publish
 

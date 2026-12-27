@@ -11,7 +11,7 @@ import torch
 from games.ataxx import verify as rules
 
 from . import ataxx
-from .fit import load_frozen
+from .model import load_frozen
 from .records import legal_ids, reach, symmetry_tables, territory
 
 
