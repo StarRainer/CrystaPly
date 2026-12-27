@@ -239,6 +239,14 @@ def _run(args, trace=None):
         raise ValueError("Prediction comparison requires an external evaluator")
     source = manifest(path, args.game)
     model_id = digest(args.model)
+    if args.verify and source["format"] == 3:
+        raise ValueError(
+            "Reanalysis uses plain PUCT. Omit --verify for extended targets."
+        )
+    if args.verify and source.get("root_noise", [0])[0]:
+        raise ValueError(
+            "Reanalysis has clean priors. Omit --verify for noisy self-play."
+        )
     if args.verify and (
         args.factor != 1
         or model_id != source["model_id"]

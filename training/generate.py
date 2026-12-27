@@ -1,8 +1,9 @@
-"""Run a Rust generator in a fresh directory and bind its inputs to a v2 shard."""
+"""Run a Rust generator in a fresh directory and bind its inputs to a shard."""
 
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
 import tempfile
@@ -20,10 +21,36 @@ from .batching import (
 from .publish import publish
 
 MAGIC = {"ataxx": b"CPAX02\0\0", "amazons": b"CPAZ02\0\0"}
+EXTENDED = {"ataxx": b"CPAX03\0\0", "amazons": b"CPAZ03\0\0"}
 
 
 def add_options(parser):
     add_batch_options(parser)
+    parser.add_argument(
+        "--gumbel",
+        type=int,
+        metavar="CANDIDATES",
+        help="use sequential halving and improved policy targets",
+    )
+    parser.add_argument(
+        "--forced-playouts",
+        type=float,
+        metavar="K",
+        help="force root playouts and prune exploration visits from the label",
+    )
+    parser.add_argument(
+        "--root-noise",
+        type=float,
+        nargs=2,
+        metavar=("WEIGHT", "TOTAL"),
+        help="mix Dirichlet noise into neural root priors, with shape TOTAL / legal actions",
+    )
+    parser.add_argument(
+        "--temperature",
+        nargs=3,
+        metavar=("TURN", "EARLY", "LATE"),
+        help="sample visits at EARLY temperature until TURN, then LATE (0 is greedy)",
+    )
     parser.add_argument(
         "--reuse-tree",
         action="store_true",
@@ -54,8 +81,10 @@ def read_shard(path, expected=None):
 
 def cache_path(path, game):
     with path.open("rb") as stream:
-        if stream.read(8) != MAGIC[game]:
-            raise ValueError(f"Expected a v2 {game} shard. Regenerate older files.")
+        if stream.read(8) not in (MAGIC[game], EXTENDED[game]):
+            raise ValueError(
+                f"Expected a v2 or v3 {game} shard. Regenerate older files."
+            )
     return path.with_name(f"{path.name}.{game}-{digest(path)}.npz")
 
 
@@ -73,9 +102,12 @@ def revision():
 
 def manifest(path, game):
     data = json.loads(path.with_name("manifest.json").read_text(encoding="utf8"))
+    with path.open("rb") as stream:
+        magic = stream.read(8)
     if (
         data["game"] != game
-        or data["format"] != 2
+        or data["format"] not in (2, 3)
+        or magic != (EXTENDED if data["format"] == 3 else MAGIC)[game]
         or data["dataset_id"] != digest(path)
     ):
         raise ValueError("Manifest does not match this shard")
@@ -85,8 +117,11 @@ def manifest(path, game):
 def game_windows(args):
     # Leave at least half the budget for live trees. Rust checks the same
     # conservative episode bound again before opening each window.
+    stride = 10 if args.gumbel or args.forced_playouts else 6
     largest = (
-        401 * (15 + 6 * 408) + 11 if args.game == "ataxx" else 112 * (49 + 6 * 108)
+        401 * (15 + stride * 408) + 11
+        if args.game == "ataxx"
+        else 112 * (49 + stride * 108)
     )
     retained = largest * 3 + 32 * 1024
     n = max(1, min(args.active_roots, 512, args.tree_mib * 1024**2 // retained // 2))
@@ -159,7 +194,7 @@ def inspect_games(path, info):
             if row.game != next_id:
                 raise ValueError("Unexpected or missing game ID")
             if last:
-                last.check_terminal(require_win_proof=info["search"] == "puct")
+                last.check_terminal(require_win_proof=info["search"] != "uct")
             last = None
             schedule = Schedule(row, info)
             current = row.game
@@ -185,10 +220,10 @@ def inspect_games(path, info):
         early += target.proof == Proof.UNKNOWN and count < target.budget
         simulations += count
     if last:
-        last.check_terminal(require_win_proof=info["search"] == "puct")
+        last.check_terminal(require_win_proof=info["search"] != "uct")
     if next_id != info["generation_seed"] + info["games"]:
         raise ValueError("Missing final game")
-    if info["search"] == "puct" and early:
+    if info["search"] != "uct" and early:
         raise ValueError("Unproven self-play decision stopped before its budget")
     capacity = info.get("eval_cache", 0)
     if reuse or capacity or (info.get("backend") == "cpu" and info.get("report")):
@@ -262,12 +297,52 @@ def generate(args):
         deepen=args.deepen,
         sharpen=args.sharpen,
     )
+    if args.root_noise is not None:
+        weight, total = args.root_noise
+        if not model or not (0 <= weight <= 1 and 1e-6 <= total <= 1e6):
+            raise ValueError(
+                "Root noise requires a model, weight in [0,1] and total in [1e-6,1e6]"
+            )
+        info["root_noise"] = [weight, total]
+    if args.gumbel is not None:
+        if (
+            not model
+            or not 1 <= args.gumbel <= 65535
+            or args.reuse_tree
+            or args.root_noise
+            or args.temperature
+            or args.sharpen
+            or args.forced_playouts is not None
+        ):
+            raise ValueError(
+                "Gumbel needs a model, 1..65535 candidates, a fresh root and no other action sampler"
+            )
+        info.update(format=3, search="gumbel", gumbel=args.gumbel)
+    if args.forced_playouts is not None:
+        if not model or not 0 < args.forced_playouts <= 3.4028234e38:
+            raise ValueError(
+                "Forced playouts need a model and a positive finite multiplier"
+            )
+        info.update(format=3, forced_playouts=args.forced_playouts)
+    if args.temperature is not None:
+        turn, early, late = args.temperature
+        at = int(turn)
+        temperatures = [float(early), float(late)]
+        if (
+            args.sharpen
+            or not 0 <= at < 2**63
+            or any(not math.isfinite(t) or t < 0 for t in temperatures)
+        ):
+            raise ValueError("Invalid temperature schedule or conflict with --sharpen")
+        info["temperature"] = [at, *temperatures]
     if not 0 <= args.eval_cache <= 1024:
         raise ValueError("Expected 0 to 1024 evaluation slots per game")
     if (args.reuse_tree or args.eval_cache) and (
-        args.backend != "cpu" or info["search"] != "puct"
+        args.backend != "cpu" or info["search"] == "uct"
     ):
-        raise ValueError("Reuse requires native CPU PUCT self-play")
+        raise ValueError(
+            "Tree reuse requires native CPU PUCT. Evaluation caching also supports native Gumbel search."
+        )
     if args.backend != "cpu":
         limits(args, 1)
         if not model or args.workers != 1:
@@ -295,11 +370,20 @@ def generate(args):
             if digest(snapshot) != info["model_id"]:
                 raise ValueError("Model changed before generation")
             cmd.append(snapshot)
-        for name in ("deepen", "sharpen"):
-            if info[name]:
-                cmd.extend([f"--{name}", *map(str, info[name])])
+        for name in ("deepen", "sharpen", "root_noise", "temperature"):
+            if info.get(name):
+                cmd.extend(["--" + name.replace("_", "-"), *map(str, info[name])])
+        for name in ("gumbel", "forced_playouts"):
+            if name in info:
+                cmd.extend(["--" + name.replace("_", "-"), str(info[name])])
         info["report"] = run_generator(args, cmd, info)
         finished = time.perf_counter()
+        with shard.open("rb") as stream:
+            if (
+                stream.read(8)
+                != (EXTENDED if info["format"] == 3 else MAGIC)[args.game]
+            ):
+                raise ValueError("Unexpected generated shard version")
         info["dataset_id"] = digest(shard)
         info["stats"] = inspect_games(shard, info)
         decisions = info["stats"]["decisions"]

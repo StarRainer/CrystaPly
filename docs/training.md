@@ -57,13 +57,37 @@ opening.
 - `--deepen BEFORE ONE_IN FACTOR` multiplies the budget by `FACTOR` on
   average once per `ONE_IN` decisions before turn `BEFORE`. The teacher
   draws separately for each move and shot.
+- `--root-noise WEIGHT TOTAL` mixes an independent Dirichlet draw into the
+  network priors at each search root. For K legal decisions each component
+  has shape TOTAL / K. A queen move and the subsequent shot have separate
+  legal sets and draws. Use a model, a weight in [0, 1] and a total
+  concentration in [1e-6, 1e6]. The game ID and absolute decision index
+  determine the draw independently of worker or batch order. A single
+  legal action needs no noise.
+- `--temperature TURN EARLY LATE` samples from visits raised to the power
+  1 / temperature. Use EARLY before TURN and LATE from TURN onwards.
+  Zero takes a most visited action, one samples proportionally to visits.
+  Both phases of an Amazons turn use the same temperature. Neither setting
+  changes the stored counts. Choose this schedule or `--sharpen`.
 - `--sharpen AFTER ONE_IN` starts at turn `AFTER`. Sample proportionally
   to visits once per `ONE_IN` decisions on average and take the most
   visited action otherwise.
 
-Use positive integers for the frequencies and multiplier. With both switches
+Use positive integers for the frequencies and multiplier. With all switches
 omitted, the default sampler keeps its original seed sequence. Compare models
 on the same held-out games when changing the sampling distribution.
+
+To randomize search cost throughout a game, set BEFORE above its turn
+limit. For example, `--visits 32 --deepen 401 4 13` requests 32 simulations
+on fast moves and 416 on one move in four on average. This averages 128
+requested simulations before proofs and tree reuse. Shots use half the
+base budget and an independent draw. Use `training.fit --full-search-only`
+with the generated shards and their manifests to keep only decisions
+assigned the larger budget in both splits. A proof may finish early.
+Fast moves remain in the trajectory for legal replay and future labels.
+Every input must have a multiplier above one. Ensure both splits have
+full searches. Compare actual evaluator calls, wall time, games and retained
+examples when matching compute.
 
 Use a fresh file for each run and disjoint ranges of game IDs. Include multiple
 files as positional arguments to `training.fit`. Every game whose ID is
@@ -73,8 +97,9 @@ training and choose them independently of model selection.
 
 ## Search evidence and training targets
 
-Training requires `CPAZ02` (Amazons) or `CPAX02` (Ataxx). Regenerate v1
-shards with the current tools. Keep game IDs disjoint and in the signed
+Training reads v2 (`CPAZ02` and `CPAX02`) and v3 (`CPAZ03` and `CPAX03`)
+shards for Amazons and Ataxx. Regenerate v1 shards with the current
+tools. Keep game IDs disjoint and in the signed
 64-bit nonnegative range. Model export formats are unchanged.
 
 To keep provenance, use `python -m training.generate amazons datasets/run
@@ -85,6 +110,53 @@ The manifest records the seed range (game IDs), scheduling options, working
 checkout revision and digests of the generator, model and shard. Generation
 replays every game before publishing the directory. An interrupted run leaves
 the destination available for a fresh attempt. Existing runs are never replaced.
+
+### Optional search targets
+
+Two experimental self-play modes require a neural model. Both write v3.
+Every searched decision adds one little-endian unsigned 32-bit weight
+per legal action between the search header and the original action/visit
+entries. The action order is unchanged. Existing v2 files derive labels
+from visits and proofs. The trainer normalizes either representation.
+Exact wins and draws always use the proven action. Unlabeled opening moves
+are unchanged. Reanalysis runs clean PUCT on the historical positions,
+so omit `--verify` when using v3 inputs.
+
+- `--forced-playouts K` uses the [KataGo exploration and pruning approach](https://arxiv.org/abs/1902.10565).
+  After an action is visited, the root prioritizes it while its visits are
+  below the square root of K times its search prior times total edge visits.
+  A positive K is required. The most visited action keeps its count.
+  Other labels can lose up to their rounded-up quota while their PUCT
+  score stays below the leader at fixed Q. A residual singleton is removed.
+  Play still samples the original visits. This can accompany root noise.
+- `--gumbel CANDIDATES` uses [Gumbel planning](https://openreview.net/forum?id=bERaNdoegnO).
+  One Gumbel draw per legal action determines the top candidates without
+  replacement. Each round allocates visits across survivors and retains
+  the better half by perturbed log prior plus scaled Q. The limit is
+  clipped to the budget and legal action count. Odd rounds round up.
+  Exact proofs take priority. The final survivor comparison chooses the move.
+  Internal nodes follow the improved policy minus the fraction of visits
+  already spent. Unvisited Q estimates combine the network value and the
+  prior-weighted mean of visited Q values. The implementation uses the
+  games' fixed reward range. The target omits the Gumbel draws and
+  quantizes the improved probabilities in units of 2^-24. A fresh tree
+  is required. Omit `--reuse-tree`, `--sharpen`, `--temperature`,
+  `--root-noise` and `--forced-playouts` in this mode.
+
+For example, add `--model checkpoints/demo/best.bin --gumbel 8` to the
+Amazons generation command above and choose a fresh output directory.
+Use the same evaluator, game IDs and budget to compare plain PUCT.
+Report actual evaluator calls and wall time as well as the nominal cap.
+
+Run `python -m training.diversity ataxx datasets/run-1 --turns 8` on one or
+more generation directories. The report counts distinct random openings,
+fixed-length prefixes and full action sequences. Games shorter than the
+prefix are counted only in the opening and full-game figures. For Amazons,
+the replay reconstructs the missing opening from the seed and checks its
+final board. A turn includes both decisions. Symmetric games and different
+paths to the same position remain distinct. Coverage and choices away from
+the search recommendation are counted separately for unresolved moves
+and shots. Compare these counts alongside [paired results](arena.md).
 
 ### Self-play reuse
 
@@ -110,7 +182,13 @@ old entry. Games never share cached predictions. This can save evaluations
 when a subtree exceeds the new budget and the search must rebuild its visits.
 Memory grows with the worker count, capacity, history and action widths.
 
-For an A/B check, generate two separate directories with identical seeds,
+Root noise is local to each search. A promoted subtree retains its earlier
+visits under clean priors, so noisy searches with and without reuse can
+produce different trajectories. The evaluation cache always stores clean
+predictions. Offline reanalysis uses clean priors and rejects `--verify`
+for noisy source searches. Botzone play never enables self-play noise.
+
+For an A/B check without root noise, generate two separate directories with identical seeds,
 model, generator and sampling options, enabling reuse in just one. Compare
 `dataset_id` to require byte-identical shards before comparing generation
 times. The native PUCT manifest reports `hits` (including expanded roots
@@ -237,6 +315,10 @@ Windows executable paths need the `.exe` suffix.
 - The default `--backend cpu` searches one root at a time in each worker.
   Use `--backend batch-cpu` to check the same evaluator with independent
   searches in flight. Each tree waits for its own leaf before advancing.
+  For 128 channels, native self-play and reanalysis apply each layer to up
+  to 16 leaves at a time to reuse its weights. Larger batches are split in
+  order. The two scratch grids per leaf add up to 1.57 MiB per worker
+  outside the tree budget. Narrow networks and single leaves run serially.
   `--batch-size` bounds the evaluation group, `--active-roots` limits
   concurrent trees per worker and `--wait-us` caps collection time after
   the first leaf. Partial groups run immediately when there is no more work.

@@ -9,6 +9,24 @@ import struct
 SEARCH = struct.Struct("<fIbH")
 
 
+GUMBEL_MASS = 1 << 24
+
+
+def pruned_counts(visits, label):
+    """Rust keeps the last tied visit leader and only reduces other counts."""
+    lead = max(range(len(visits)), key=lambda i: (visits[i], i))
+    return label[lead] == visits[lead] and all(
+        0 <= p <= n for p, n in zip(label, visits, strict=True)
+    )
+
+
+def read_policy(raw, offset, count):
+    end = offset + 4 * count
+    if end > len(raw):
+        raise ValueError("Truncated policy target")
+    return struct.unpack_from(f"<{count}I", raw, offset), end
+
+
 class Proof(IntEnum):
     LOSS = -1
     DRAW = 0
@@ -55,10 +73,20 @@ class Target:
             raise ValueError("Search proof contradicts the terminal result")
 
     @classmethod
-    def from_search(cls, actions, visits, outcome, played, metadata):
+    def from_search(cls, actions, visits, outcome, played, metadata, label=None):
         """Rebuild the original supervision without changing the search record."""
         value, budget, _, best = metadata
         proof, policy = search_policy(actions, visits, metadata)
+        if label is not None:
+            if proof != Proof.UNKNOWN:
+                if label != visits:
+                    raise ValueError("A proven root must retain its search evidence")
+            elif len(label) != len(visits) or (
+                sum(label) != GUMBEL_MASS and not pruned_counts(visits, label)
+            ):
+                raise ValueError("Invalid policy target")
+            else:
+                policy = label
         if played not in actions or not visits[actions.index(played)]:
             raise ValueError("Invalid played action")
         if proof in (Proof.WIN, Proof.DRAW) and played != best:
@@ -68,7 +96,7 @@ class Target:
 
 @dataclass(frozen=True, slots=True)
 class PackedTarget:
-    """A view into an already validated v2 record, including the search header."""
+    """A view into a validated record, including the search header."""
 
     evidence: memoryview
     outcome: float
@@ -76,12 +104,17 @@ class PackedTarget:
     played_action: int
     action_count: int
     decode_entries: Callable
+    extended: bool = False
 
     def unpack(self):
         metadata = SEARCH.unpack_from(self.evidence)
-        actions, visits = self.decode_entries(self.evidence[SEARCH.size :])
+        offset = SEARCH.size
+        label = None
+        if self.extended:
+            label, offset = read_policy(self.evidence, offset, self.action_count)
+        actions, visits = self.decode_entries(self.evidence[offset:])
         return Target.from_search(
-            actions, visits, self.outcome, self.played_action, metadata
+            actions, visits, self.outcome, self.played_action, metadata, label
         )
 
 
