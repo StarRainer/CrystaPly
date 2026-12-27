@@ -309,6 +309,81 @@ class CheckpointTests(unittest.TestCase):
             )
             self.assertFalse(any("reply" in k for k in weights))
 
+    def test_wide_teachers_resume_and_distill_into_deployable_students(self):
+        import torch
+        from training.export import export_native
+        from training.fit import export, load_frozen
+        from training.inference import load_checkpoint, load_export
+        from training.model_format import inspect_model
+
+        for game in ("ataxx", "amazons"):
+            cmd = self.inputs(game)
+            source = self.root / f"{game}-source"
+            self.fit(cmd, source)
+            wide = [
+                *cmd,
+                "--width",
+                "128",
+                "--teacher-only",
+                "--grow",
+                "--resume",
+                str(source / "best.pt"),
+                "--reply-weight",
+                "0.25",
+            ]
+            full = self.root / f"{game}-wide"
+            split = self.root / f"{game}-paused"
+            self.fit(wide, full)
+            self.fit(wide, split, pause_at=2)
+            (split / "PAUSE").unlink()
+            self.fit(wide, split, resume=True)
+            self.assert_same(
+                self.snapshot(full)["parts"], self.snapshot(split)["parts"]
+            )
+            self.assertFalse((full / "best.bin").exists())
+            self.assertFalse((split / "best.bin").exists())
+            teacher = load_frozen(split / "best.pt")
+            self.assertEqual(teacher.head.in_channels, 128)
+            with self.assertRaisesRegex(ValueError, "PyTorch teachers"):
+                export(teacher, split / "bad.bin")
+            self.assertFalse((split / "bad.bin").exists())
+            native = split / "local.bin"
+            export_native(split / "best.pt", native)
+            data = native.read_bytes()
+            self.assertEqual(inspect_model(data, game, local=True)[1], 128)
+            with self.assertRaises(ValueError):
+                inspect_model(data, game)
+            with self.assertRaises(FileExistsError):
+                export_native(split / "best.pt", native)
+            with self.assertRaisesRegex(ValueError, "best.pt"):
+                export_native(split / "last.pt", split / "invalid.bin")
+            self.assertFalse((split / "invalid.bin").exists())
+            network = load_export(data, game)
+            folded = load_checkpoint((split / "best.pt").read_bytes(), game)
+            self.assert_same(network.state_dict(), folded.state_dict())
+            side = 7 if game == "ataxx" else 8
+            x = torch.randint(2, (2, network.stem.in_channels, side, side)).float()
+            # Folding changes FP32 accumulation order in the unfused comparison.
+            torch.testing.assert_close(network(x), teacher(x), atol=2e-5, rtol=1e-5)
+            student = self.root / f"{game}-student"
+            self.fit(
+                [
+                    *cmd,
+                    "--teacher",
+                    str(split / "best.pt"),
+                    "--teacher-policy",
+                    "0.5",
+                    "--teacher-value",
+                    "0.5",
+                ],
+                student,
+            )
+            self.assertEqual(
+                inspect_model((student / "best.bin").read_bytes(), game)[1], 16
+            )
+            result = torch.load(student / "best.pt", weights_only=True)
+            self.assertTrue(all(torch.isfinite(x).all() for x in result.values()))
+
     def test_wide_network_needs_explicit_teacher_mode(self):
         with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
             self.fit(self.inputs("ataxx") + ["--width", "128"], self.root / "wide")

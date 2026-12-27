@@ -1,6 +1,7 @@
-"""FP32 inference on the same fused network bytes as the Rust player."""
+"""FP32 inference from Rust exports or frozen training checkpoints."""
 
 import hashlib
+import io
 import math
 import struct
 import time
@@ -10,14 +11,17 @@ import torch
 from torch import nn
 
 from . import ataxx, records
-from .fit import Net, policy_value
+from .fit import Net, load_frozen, policy_value
 from .model_format import inspect_model
+from .wire import BATCH, ROW
+
+METADATA = np.dtype([("tree", "<u8"), ("seq", "<u4"), ("count", "<u2"), ("row", "<u2")])
 
 
 @torch.no_grad()
 def load_export(data, game):
     """Read HWIO kernels and folded biases directly. No checkpoint is needed."""
-    planes, width, depth, context = inspect_model(data, game)
+    planes, width, depth, context = inspect_model(data, game, local=True)
     params = np.frombuffer(data, dtype="<f4", offset=16)
     if not np.isfinite(params).all():
         raise ValueError("Non-finite model parameters")
@@ -51,6 +55,20 @@ def load_export(data, game):
     return model.eval().requires_grad_(False)
 
 
+def load_checkpoint(data, game):
+    """Fold the same convolution pairs as export, without a deployment width cap."""
+    model = load_frozen(io.BytesIO(data))
+    if model.game != game:
+        raise ValueError("Checkpoint belongs to another game")
+    model.stem = nn.utils.fusion.fuse_conv_bn_eval(*model.stem)
+    for block in model.blocks:
+        for index in (0, 2):
+            block[index] = nn.utils.fusion.fuse_conv_bn_eval(*block[index])
+    if not all(torch.isfinite(p).all() for p in model.parameters()):
+        raise ValueError("Non-finite checkpoint parameters")
+    return model
+
+
 class Slot:
     """Own all graph addresses, including the output, for one static shape."""
 
@@ -58,6 +76,7 @@ class Slot:
         self.runner = runner
         self.n = n
         self.graph = None
+        self.signature = struct.pack("<III", n, runner.inputs, runner.columns)
         cuda = runner.device.type == "cuda"
         self.plane_host = torch.zeros(
             (n, runner.inputs + 2), dtype=torch.long, pin_memory=cuda
@@ -114,10 +133,11 @@ class Slot:
         # replaying a graph that previously held a larger request.
         self.planes[:count, : r.inputs] = masks.view(np.int64)
         self.planes[:count, r.inputs :] = tokens if tokens is not None else 0
-        self.planes[count:] = 0
         self.actions[:count, :width] = ids
         self.actions[:count, width:] = r.pad
-        self.actions[count:] = r.pad
+        if count < self.n:
+            self.planes[count:] = 0
+            self.actions[count:] = r.pad
         self.shape = count, width
         if r.streams is None:
             self._upload()
@@ -174,7 +194,7 @@ class Slot:
                 self.events[5].record()
             self.done.record()
 
-    def finish(self):
+    def finish(self, *, copy=True):
         count, width = self.shape
         if self.runner.device.type == "cuda":
             self.done.synchronize()
@@ -183,10 +203,11 @@ class Slot:
                     self.runner.timings[name] += (
                         self.events[2 * i].elapsed_time(self.events[2 * i + 1]) / 1000
                     )
-        return (
-            self.results[:count, : width + 5].copy(),
-            self.projected_ids[:count, :width].copy(),
-        )
+        results = self.results[:count, : width + 5]
+        projected = self.projected_ids[:count, :width]
+        if copy:
+            return results.copy(), projected.copy()
+        return results, projected
 
 
 class Inference:
@@ -203,6 +224,7 @@ class Inference:
         fixed=False,
         profile=False,
         memory_mib=1536,
+        checkpoint=False,
     ):
         if (
             backend not in ("torch-cpu", "cuda", "cuda-graph")
@@ -235,13 +257,13 @@ class Inference:
             torch.backends.cudnn.allow_tf32 = False
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.benchmark = False
-        self.model = load_export(data, game).to(
-            self.device, memory_format=torch.channels_last
-        )
+        load = load_checkpoint if checkpoint else load_export
+        self.model = load(data, game).to(self.device, memory_format=torch.channels_last)
         self.inputs = self.model.stem.in_channels
         self.shifts = torch.arange(self.side**2, device=self.device)[:, None]
         mapping = layout.symmetry_tables()[1][0]
         self.valid_id = np.any(mapping != mapping[self.pad], axis=1)
+        self.legal_ids = frozenset(np.flatnonzero(self.valid_id[: self.pad]).tolist())
         self.valid_id[self.pad] = True
         self.seen = np.empty((batch_size, self.pad + 1), dtype=np.bool_)
         self.row_indices = np.arange(batch_size)[:, None]
@@ -310,8 +332,29 @@ class Inference:
             and masks.shape == (count, self.inputs)
             and masks.dtype == np.uint64
             and ids.dtype == np.uint16
-            and ids.max() <= self.pad
         ):
+            raise ValueError("Invalid evaluation tensor")
+        if batch is not None and count == 1:
+            # A one-row wire frame has no padding. Its width equals its sole
+            # action count, so one set checks bounds, geometry and uniqueness.
+            actions = set(ids[0].tolist())
+            if len(actions) != width or not actions.issubset(self.legal_ids):
+                raise ValueError("Invalid action projection or padding")
+        else:
+            self._check_ids(ids, count)
+        n = self.shape(count)
+        slot = self._slot(n, lane)
+        if batch is not None:
+            self.order.update(batch.tokens)
+            self.order.update(batch.ids)
+            self.order.update(batch.boards)
+        if tokens is not None:
+            self.order.update(slot.signature)
+        self.pending[lane] = slot, batch, time.perf_counter()
+        slot.submit(masks, ids, tokens)
+
+    def _check_ids(self, ids, count):
+        if ids.max() > self.pad:
             raise ValueError("Invalid evaluation tensor")
         # Mark (row, action) pairs. Duplicate legal IDs collapse into a
         # single mark. Repeated padding never contributes to either count.
@@ -326,23 +369,20 @@ class Inference:
             or ((ids[:, :-1] == self.pad) & (ids[:, 1:] != self.pad)).any()
         ):
             raise ValueError("Invalid action projection or padding")
-        n = self.shape(count)
-        slot = self._slot(n, lane)
-        if batch is not None:
-            self.order.update(batch.tokens)
-            self.order.update(batch.ids)
-            self.order.update(batch.boards)
-        if tokens is not None:
-            self.order.update(struct.pack("<III", n, self.inputs, self.columns))
-        self.pending[lane] = slot, batch, time.perf_counter()
-        slot.submit(masks, ids, tokens)
 
     def _finish(self, lane):
-        slot, _, started = self.pending[lane]
-        raw, projected = slot.finish()
+        slot, batch, started = self.pending[lane]
+        # Wire replies become bytes before slot reuse. Direct predict() callers
+        # can retain arrays across requests and need independent storage.
+        raw, projected = slot.finish(copy=batch is None)
         n, count = slot.n, len(raw)
         output = raw[:, 4:].view(np.float32)
-        if not np.isfinite(output).all() or np.any(np.abs(output[:, 0]) > 1):
+        valid_value = (
+            -1 <= float(output[0, 0]) <= 1
+            if count == 1
+            else np.all(np.abs(output[:, 0]) <= 1)
+        )
+        if not valid_value or not np.isfinite(output).all():
             raise ValueError("Non-finite or out-of-range prediction")
         self.sizes[n] = self.sizes.get(n, 0) + 1
         self.actual += count
@@ -353,18 +393,26 @@ class Inference:
 
     def submit(self, batch, lane):
         """Validate row boundaries and return the IDs used for projection."""
-        from .wire import BATCH, ROW
-
-        metadata = np.frombuffer(
-            batch.tokens,
-            dtype=[("tree", "<u8"), ("seq", "<u4"), ("count", "<u2"), ("row", "<u2")],
-            offset=BATCH.size,
-        )
-        if metadata.dtype.itemsize != ROW.size:
-            raise ValueError("Incompatible request layout")
         n, k = batch.rows, batch.width
+        if (
+            METADATA.itemsize != ROW.size
+            or len(batch.tokens) != BATCH.size + n * ROW.size
+        ):
+            raise ValueError("Incompatible request layout")
         boards = np.frombuffer(batch.boards, dtype="<u8").reshape(n, self.inputs)
         ids = np.frombuffer(batch.ids, dtype="<u2").reshape(n, k)
+        if n == 1:
+            _, _, count, row = ROW.unpack_from(batch.tokens, BATCH.size)
+            if row or count != k:
+                raise ValueError("Invalid search identities or action padding")
+        else:
+            self._check_rows(batch, ids)
+        tags = np.frombuffer(batch.tokens, dtype="<i8", offset=BATCH.size).reshape(n, 2)
+        self._submit(boards, ids, tags, lane, batch)
+
+    def _check_rows(self, batch, ids):
+        n, k = ids.shape
+        metadata = np.frombuffer(batch.tokens, dtype=METADATA, offset=BATCH.size)
         counts = metadata["count"]
         if (
             counts.min() == 0
@@ -374,8 +422,6 @@ class Inference:
             or np.any((np.arange(k) >= counts[:, None]) != (ids == self.pad))
         ):
             raise ValueError("Invalid search identities or action padding")
-        tags = np.frombuffer(batch.tokens, dtype="<i8", offset=BATCH.size).reshape(n, 2)
-        self._submit(boards, ids, tags, lane, batch)
 
     def finish(self, lane):
         if lane not in self.pending:

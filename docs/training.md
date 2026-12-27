@@ -410,6 +410,48 @@ requests. Use unpaced measurements for saturated supply.
 
 ## Distill a larger network
 
+For either game, use `--teacher-only` to train a PyTorch model without
+automatically exporting Rust weights. A width of 128 requires this flag. The existing
+`--grow --resume` and `--context` options also work in this mode. The
+teacher writes `best.pt` and, when checkpointing is enabled, `last.pt`.
+Only the latter contains the optimizer and the position in the training run.
+For Ataxx, [play the frozen teacher offline](arena.md#compare-an-ataxx-teacher-with-a-native-model)
+to measure strength at fixed simulation counts and fixed time per move.
+Teacher-only runs and students learning from a 128-channel teacher keep
+the replay data in host memory and transfer one batch at a time. Allow
+extra host memory for concatenating the shards during startup.
+
+For example, use the quick-start shard to train a teacher and then a
+deployable student. For Ataxx use Ataxx shards and add `--game ataxx` to
+both commands.
+
+```sh
+python -m training.fit datasets/demo.bin --teacher-only --width 128 --blocks 2 --context --checkpoint-every 50 --output checkpoints/teacher
+python -m training.fit datasets/demo.bin --teacher checkpoints/teacher/best.pt --teacher-policy 0.5 --teacher-value 0.5 --output checkpoints/student
+```
+
+### Run a wide teacher in Rust
+
+Both games support 128 channels for local inference. Convert a trusted frozen
+checkpoint once. This folds batch normalization into each convolution, checks
+the weights and writes a new file. The converter refuses to replace a previous
+export. Use `best.pt` for conversion and keep `last.pt` for resuming training.
+
+```sh
+python -m training.export checkpoints/teacher/best.pt checkpoints/teacher/best.bin
+python -m training.parity target/release/examples/infer checkpoints/teacher
+python -m training.generate amazons datasets/local-teacher --generator target/release/examples/distill --model checkpoints/teacher/best.bin --games 4 --visits 8
+python -m training.reanalysis amazons datasets/local-teacher --worker target/release/examples/reanalyze --model checkpoints/teacher/best.bin --samples 8 --factor 1 --verify --output datasets/local-teacher/check.bin
+```
+
+Build the release examples first. For Ataxx, select `ataxx` and use
+`ataxx_infer`, `ataxx_selfplay` and `ataxx_reanalyze` with its own model.
+The default CPU backend evaluates positions entirely in Rust, sharing one
+model across self-play threads. On x86-64 it uses AVX2 and FMA when available.
+The local format also works with external batch inference. Time the backends
+on the same openings and budgets. Keep local weights private. The Botzone
+packager accepts only the deployment widths 16, 24, 32 and 48.
+
 Pass a frozen PyTorch checkpoint to `training.fit` with `--teacher PATH`.
 Set `--teacher-policy` and `--teacher-value` independently to the fraction
 of each training target supplied by the teacher. Both default to zero.

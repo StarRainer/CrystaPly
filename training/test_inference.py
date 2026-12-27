@@ -23,6 +23,29 @@ class ExportTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "weights.bin"
 
+    def test_wide_teacher_uses_the_frozen_model_without_an_export(self):
+        for game, planes, side in (("ataxx", 8, 7), ("amazons", 16, 8)):
+            torch.manual_seed(59)
+            net = Net(128, 1, planes, game=game, context=True)
+            net(torch.randn(4, planes, side, side))
+            net.eval()
+            torch.save(net.state_dict(), self.path)
+            data = self.path.read_bytes()
+            runner = Inference(data, game, "torch-cpu", 1, checkpoint=True)
+            x = torch.randn(2, planes, side, side)
+            with torch.inference_mode():
+                torch.testing.assert_close(
+                    runner.model(x), net(x), atol=2e-6, rtol=1e-5
+                )
+            other = "amazons" if game == "ataxx" else "ataxx"
+            with self.assertRaisesRegex(ValueError, "another game"):
+                Inference(data, other, "torch-cpu", 1, checkpoint=True)
+            with torch.no_grad():
+                net.head.bias[0] = torch.nan
+            torch.save(net.state_dict(), self.path)
+            with self.assertRaisesRegex(ValueError, "Non-finite"):
+                Inference(self.path.read_bytes(), game, "torch-cpu", 1, checkpoint=True)
+
     def test_all_formats_with_tail_and_padding(self):
         for game, inputs in (("ataxx", 8), ("amazons", 8), ("amazons", 16)):
             layout = ataxx if game == "ataxx" else records
@@ -109,6 +132,42 @@ class ExportTests(unittest.TestCase):
                     np.zeros((1, 8), dtype=np.uint64),
                     np.array([actions], dtype=np.uint16),
                 )
+
+    def test_single_wire_row_checks_ids_and_identity_before_submission(self):
+        from training.test_wire import weights, zeros
+        from training.wire import BATCH, ROW, Batch, Layout
+
+        for game in ("ataxx", "amazons"):
+            data = weights(game)
+            runner = Inference(data, game, "torch-cpu", 1)
+            layout = Layout.inspect(data, game)
+
+            def single(ids, *, count=None, row=0):
+                n = len(ids)
+                frame = BATCH.pack(1, 1, n)
+                frame += ROW.pack(2**63 + 7, 3, n if count is None else count, row)
+                frame += struct.pack(f"<{n}H", *ids) + bytes(layout.planes * 8)
+                return Batch.parse(frame, layout, 1, 1)
+
+            high = int(np.flatnonzero(runner.valid_id[:-1])[-1])
+            invalid = int(np.flatnonzero(~runner.valid_id)[0])
+            for bad in (
+                single([1, 1]),
+                single([invalid]),
+                single([65535]),
+                single([1, layout.pad]),
+                single([1], row=1),
+                single([1], count=0),
+                single([1, high], count=1),
+            ):
+                with self.assertRaises(ValueError):
+                    runner.evaluate(bad)
+                self.assertFalse(runner.pending)
+            a, b = single([1, high]), single([7])
+            received = runner.evaluate(a)
+            self.assertEqual(runner.evaluate(b), zeros(b))
+            self.assertEqual(received, zeros(a))
+            self.assertEqual(runner.report()["rows"], 2)
 
     def test_projection_marks_are_row_local_and_reset_on_reuse(self):
         from training.test_wire import weights
