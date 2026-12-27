@@ -65,6 +65,8 @@ def score_pair(index, games, order):
 
 def summarize(records, plan, invalid=False):
     counts = [Counter(), Counter()]
+    openings, histories = set(), Counter()
+    identical_pairs = 0
     faults = Counter()
     latency = [[], []]
     scores = []
@@ -79,6 +81,14 @@ def summarize(records, plan, invalid=False):
         ):
             raise ValueError("Series continued beyond the planned stopping point")
         score = score_pair(i, games, plan["order"][i])
+        openings.add(tuple(games[0]["opening"]))
+        complete = [
+            tuple(" ".join(move.split()) for move in game["history"])
+            for game in games
+            if not game["fault"]
+        ]
+        histories.update(complete)
+        identical_pairs += len(complete) == 2 and complete[0] == complete[1]
         scores.append(score)
         test.add(score)
         for game in games:
@@ -135,6 +145,12 @@ def summarize(records, plan, invalid=False):
         status = "insufficient"
     return dict(
         pairs=len(scores),
+        distinct_openings=len(openings),
+        complete_games=histories.total(),
+        distinct_games=len(histories),
+        repeated_games=histories.total() - len(histories),
+        identical_pairs=identical_pairs,
+        sweeps=scores.count(1),
         scores=Counter(scores),
         average=mean(scores),
         black=counts[0],

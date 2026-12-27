@@ -157,6 +157,12 @@ summary reports candidate wins, draws and losses by seat and paired points
 (win 1, draw 0.5, loss 0). The exploratory interval resamples whole pairs
 20,000 times. It is descriptive and cannot decide whether to enable reuse.
 
+The JSON report counts each opening once per pair. It reports the number
+of distinct openings and complete move sequences, repeats beyond the first
+occurrence, and pairs with identical histories after swapping colors.
+Faults count in the score but their partial histories are excluded from
+trajectory counts. `sweeps` counts pairs won in both colors.
+
 ### Optional confirmation
 
 Choose one candidate, a separate random seed and a maximum number of pairs
