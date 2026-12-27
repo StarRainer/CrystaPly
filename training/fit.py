@@ -1,6 +1,8 @@
 """Train a compact policy and value network on game-disjoint local records."""
 
 import argparse
+import hashlib
+import io
 import json
 import math
 import random
@@ -14,8 +16,12 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import annotations, ataxx, records
+from .checkpoint import Progress
 from .generate import digest
+from .model_format import DEPLOYABLE_WIDTHS, NATIVE_WIDTHS
 from .records import future_arrows, territory_cache
+from .replies import reply_indices
+from .sampling import full_search_mask
 
 
 def conv(inputs, outputs):
@@ -133,7 +139,11 @@ class Net(nn.Module):
 
 
 @torch.no_grad()
-def export(model, path):
+def export(model, path, *, local=False):
+    if model.head.in_channels not in (NATIVE_WIDTHS if local else DEPLOYABLE_WIDTHS):
+        raise ValueError(
+            "Unsupported export width. Use training.export for local PyTorch teachers"
+        )
     model.eval()
     layers = [model.stem] + [layer for b in model.blocks for layer in (b[0], b[2])]
     with path.with_suffix(".part").open("wb") as f:
@@ -168,6 +178,10 @@ class Shards:
         game="amazons",
         reanalysis=(),
         policy_mix=None,
+        fingerprint=False,
+        full_search_only=False,
+        replies=False,
+        host_batches=False,
     ):
         if game not in ("ataxx", "amazons") or (
             game == "ataxx" and (arrows or territory)
@@ -189,7 +203,12 @@ class Shards:
                 raise ValueError("Multiple annotations for one shard")
             overlays[key] = info, rows
         self.annotated = sum(len(rows) for _, rows in overlays.values())
+        # Large teachers reserve accelerator memory for activations. Keep
+        # compact records and row permutations together on the host.
+        storage = torch.device("cpu") if host_batches else device
         arrays = []
+        offset = 0
+        examples = hashlib.sha256() if fingerprint else None
         game_ids = set()
         for path in paths:
             f = rules.make_cache(path)
@@ -213,9 +232,28 @@ class Shards:
                     shard["planes"] = np.concatenate(
                         (base, territory_cache(f, base)), axis=1
                     )
+                # Map future labels on the complete game. Fast moves are
+                # still part of the history even when they have no loss.
+                mask = full_search_mask(path, game, shard) if full_search_only else None
+                if replies:
+                    shard["reply"] = reply_indices(
+                        shard["games"], rules.ends_turn(shard["planes"]), mask, offset
+                    )
+                if mask is not None:
+                    shard = {key: values[mask] for key, values in shard.items()}
+                offset += len(shard["games"])
+                if examples is not None:
+                    # Include cached arrays and derived features in the identity.
+                    for key, array in shard.items():
+                        examples.update(f"{key}:{array.dtype}:{array.shape}".encode())
+                        if array.size:
+                            examples.update(
+                                memoryview(np.ascontiguousarray(array)).cast("B")
+                            )
                 arrays.append(
-                    {k: torch.from_numpy(v).to(device) for k, v in shard.items()}
+                    {k: torch.from_numpy(v).to(storage) for k, v in shard.items()}
                 )
+        self.fingerprint = examples.hexdigest() if examples is not None else None
         if overlays:
             raise ValueError("Reanalysis file does not match any input shard")
         self.data = {k: torch.cat([x[k] for x in arrays]) for k in arrays[0]}
@@ -240,20 +278,34 @@ class Shards:
             flush=True,
         )
 
+    def _gather(self, key, rows):
+        return self.data[key].index_select(0, rows).to(self.device, non_blocking=True)
+
+    def action_batch(self, rows, transform):
+        ids = self._gather("ids", rows).long()
+        target = self._gather("weights", rows).float()
+        return self.actions[transform, ids], ids == self.pad, target
+
+    def reply_batch(self, rows, transform):
+        replies = self.data["reply"].index_select(0, rows)
+        valid = replies >= 0
+        # A safe local row keeps the softmax finite on terminal positions.
+        labels = self.action_batch(torch.where(valid, replies, rows), transform)
+        return *labels, valid.to(self.device, non_blocking=True)
+
     def batch(self, rows, transform):
-        planes = self.data["planes"].index_select(0, rows)
+        planes = self._gather("planes", rows)
         x = ((planes.unsqueeze(1) >> self.inverse[transform, :, None]) & 1).float()
         x = x.view(-1, self.side, self.side, planes.size(1)).permute(0, 3, 1, 2)
-        ids = self.data["ids"].index_select(0, rows).long()
-        target = self.data["weights"].index_select(0, rows).float()
-        result = self.data["outcome"].index_select(0, rows).float()
+        labels = self.action_batch(rows, transform)
+        result = self._gather("outcome", rows).float()
         future = None
         if "future" in self.data:
-            masks = self.data["future"].index_select(0, rows)
+            masks = self._gather("future", rows)
             future = (
                 (masks.unsqueeze(1) >> self.inverse[transform, :, None]) & 1
             ).float()
-        return x, self.actions[transform, ids], ids == self.pad, target, result, future
+        return x, *labels, result, future
 
 
 def policy_value(output, indices, pad):
@@ -264,13 +316,15 @@ def policy_value(output, indices, pad):
     return logits, value
 
 
-def losses(model, batch, mixed, auxiliary=None):
+def losses(model, batch, mixed, auxiliary=None, reply_head=None, replies=None):
     x, indices, pad, target, result, future = batch
     with torch.autocast("cuda", enabled=mixed, dtype=torch.bfloat16):
         hidden = model.features(x)
         output = model.head(hidden)
         if auxiliary is not None:
             ownership = auxiliary(hidden).flatten(1)
+        if reply_head is not None:
+            prediction = reply_head(hidden)
     logits, value = policy_value(output, indices, pad)
     policy = -(F.log_softmax(logits, 1) * target).sum(1)
     value_loss = F.binary_cross_entropy_with_logits(value, result, reduction="none")
@@ -281,7 +335,14 @@ def losses(model, batch, mixed, auxiliary=None):
             ownership.float(), ours, reduction="none"
         )
         arrow_loss = (ce * known).sum(1) / known.sum(1).clamp_min(1)
-    return policy, value_loss, logits, value, target, result, arrow_loss
+    reply_loss = None
+    if reply_head is not None:
+        reply_ids, reply_pad, weights, valid = replies
+        # The action tables reserve a final channel for the main value head.
+        padded = F.pad(prediction, (0, 0, 0, 0, 0, 1))
+        scores, _ = policy_value(padded, reply_ids, reply_pad)
+        reply_loss = -(F.log_softmax(scores, 1) * weights).sum(1) * valid
+    return policy, value_loss, logits, value, target, result, reply_loss, arrow_loss
 
 
 @torch.no_grad()
@@ -290,7 +351,7 @@ def validate(model, data, batch_size):
     stats = torch.zeros(9, device=data.device)
     for rows in data.valid.split(batch_size):
         batch = data.batch(rows, 0)
-        pol, val, scores, v, target, result, _ = losses(model, batch, False)
+        pol, val, scores, v, target, result, *_ = losses(model, batch, False)
         correct = (scores.argmax(1) == target.argmax(1)).float()
         mask = batch[0][:, 4, 0, 0] if data.game == "amazons" else torch.zeros_like(v)
         decisive = result != 0.5
@@ -364,18 +425,20 @@ def distill(data, teacher, batch_size, policy_mix, value_mix, duty_cycle=1.0):
         logits, value = policy_value(teacher(x[:, :inputs]), indices, pad)
         if policy_mix:
             weights = target.lerp(logits.softmax(1), policy_mix)
-            data.data["weights"].index_copy_(
-                0, rows, weights.to(data.data["weights"].dtype)
-            )
+            data.data["weights"].index_copy_(0, rows, weights.to(data.data["weights"]))
         if value_mix:
             data.data["outcome"].index_copy_(
-                0, rows, result.lerp(value.sigmoid(), value_mix)
+                0,
+                rows,
+                result.lerp(value.sigmoid(), value_mix).to(data.data["outcome"]),
             )
         if step % 32 == 0 or step * batch_size >= len(data.train):
             interval = throttle(data.device, duty_cycle, interval)
 
 
 def train(args):
+    if args.continue_run and (args.output / "PAUSE").exists():
+        raise ValueError("Remove PAUSE before continuing this run")
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
     device = torch.device(args.device)
@@ -384,8 +447,23 @@ def train(args):
             device = torch.device("cuda", torch.cuda.current_device())
         torch.cuda.set_per_process_memory_fraction(args.memory_fraction, device)
     mixed = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    torch.set_num_threads(2)
-    teacher = load_frozen(args.teacher) if args.teacher else None
+    torch.set_num_threads(min(2, torch.get_num_threads()))
+    inputs = {}
+    if args.checkpoint_every:
+        inputs = {path: digest(path) for path in (*args.files, *args.reanalysis)}
+
+    def weight_source(path):
+        if not args.checkpoint_every:
+            return path
+        # Bind the bytes consumed by torch.load, even if a producer replaces
+        # best.pt during distillation or initialization.
+        raw = path.read_bytes()
+        identity = hashlib.sha256(raw).hexdigest()
+        if inputs.setdefault(path, identity) != identity:
+            raise ValueError("Training inputs changed during preparation")
+        return io.BytesIO(raw)
+
+    teacher = load_frozen(weight_source(args.teacher)) if args.teacher else None
     data = Shards(
         args.files,
         device,
@@ -393,6 +471,11 @@ def train(args):
         game=args.game,
         reanalysis=args.reanalysis,
         policy_mix=args.policy_mix,
+        fingerprint=bool(args.checkpoint_every),
+        full_search_only=args.full_search_only,
+        replies=args.reply_weight > 0,
+        host_batches=args.teacher_only
+        or (teacher is not None and teacher.head.in_channels not in DEPLOYABLE_WIDTHS),
         territory=args.territory
         or (teacher is not None and teacher.stem[0].in_channels == 16),
     )
@@ -415,82 +498,107 @@ def train(args):
         context=args.context,
         game=args.game,
     ).to(device=device, memory_format=torch.channels_last)
-    if args.resume:
-        state = torch.load(args.resume, map_location=device, weights_only=True)
+    if args.resume and not args.continue_run:
+        state = torch.load(
+            weight_source(args.resume), map_location="cpu", weights_only=True
+        )
         if args.grow:
             model.grow_from(state)
         else:
             model.warm_start(state)
+        del state
     params = list(model.parameters())
     auxiliary = None
     if args.arrow_weight > 0:
         # A training-only head. Checkpoints and inference stay compatible.
         auxiliary = nn.Conv2d(args.width, 1, 1).to(device)
         params.extend(auxiliary.parameters())
+    reply_head = None
+    if args.reply_weight > 0:
+        # Isolate initialization so a paired run sees the same minibatches.
+        with torch.random.fork_rng(devices=[]):
+            reply_head = nn.Conv2d(args.width, model.head.out_channels - 1, 1).to(
+                device
+            )
+        params.extend(reply_head.parameters())
     optim = torch.optim.AdamW(params, lr=args.lr, fused=device.type == "cuda")
     steps = args.epochs * math.ceil(len(data.train) / args.batch)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optim, args.lr, total_steps=steps)
-    args.output.mkdir(parents=True, exist_ok=False)
-    (args.output / "run.json").write_text(
-        json.dumps(
-            dict(
-                vars(args),
-                torch_version=torch.__version__,
-                bf16=mixed,
-                train=len(data.train),
-                valid=len(data.valid),
-                annotated=data.annotated,
-            ),
-            default=str,
-            indent=2,
-        ),
-        encoding="utf8",
+    progress = Progress(
+        args,
+        data,
+        mixed,
+        rng,
+        model,
+        auxiliary,
+        optim,
+        schedule,
+        reply_head,
+        inputs=inputs,
     )
-    best = math.inf
-    for epoch in range(args.epochs):
-        start = time.perf_counter()
+    progress.start(args.continue_run, export)
+    for _ in range(len(progress.history), args.epochs):
+        start = time.perf_counter() - progress.seconds
         model.train()
-        order = data.train[torch.randperm(len(data.train), device=device)]
+        if progress.order is None:
+            order = torch.randperm(len(data.train), device=data.train.device)
+            progress.order = data.train[order]
+        batches = progress.order.split(args.batch)
         interval = time.perf_counter()
-        for step, rows in enumerate(order.split(args.batch), start=1):
+        for step in range(progress.batch + 1, len(batches) + 1):
+            rows = batches[step - 1]
             optim.zero_grad(set_to_none=True)
-            batch = data.batch(rows, rng.randrange(8))
-            policy, value, *_, arrow = losses(model, batch, mixed, auxiliary)
+            transform = rng.randrange(8)
+            batch = data.batch(rows, transform)
+            replies = (
+                data.reply_batch(rows, transform) if reply_head is not None else None
+            )
+            policy, value, *_, reply, arrow = losses(
+                model, batch, mixed, auxiliary, reply_head, replies
+            )
             loss = policy + args.value_weight * value
+            if reply is not None:
+                loss = loss + args.reply_weight * reply
             if arrow is not None:
                 loss = loss + args.arrow_weight * arrow
             loss.mean().backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             optim.step()
             schedule.step()
-            if step % 32 == 0 or step * args.batch >= len(order):
+            if progress.every and progress.step(step, time.perf_counter() - start):
+                return
+            if step % 32 == 0 or step == len(batches):
                 interval = throttle(device, args.duty_cycle, interval)
         stats = validate(model, data, args.batch)
         score = stats["policy_ce"] + args.value_weight * stats["value_bce"]
         if not math.isfinite(score):
             raise ValueError("Non-finite validation loss")
-        if score < best:
-            best = score
-            torch.save(model.state_dict(), args.output / "best.pt")
-            export(model, args.output / "best.bin")
-        stats.update(epoch=epoch + 1, seconds=time.perf_counter() - start, best=best)
-        with (args.output / "metrics.jsonl").open("a", encoding="utf8") as log:
-            print(json.dumps(stats), file=log)
-        print(json.dumps(stats), flush=True)
+        progress.finish_epoch(model, export, stats, score, time.perf_counter() - start)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs="+")
     parser.add_argument("--game", choices=("amazons", "ataxx"), default="amazons")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--width", type=int, choices=(16, 24, 32, 48), default=16)
+    parser.add_argument("--width", type=int, choices=NATIVE_WIDTHS, default=16)
+    parser.add_argument(
+        "--teacher-only",
+        action="store_true",
+        help="keep PyTorch weights for distillation and skip the Rust export",
+    )
     parser.add_argument("--blocks", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--batch", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--arrow-weight", type=float, default=0.0)
+    parser.add_argument(
+        "--reply-weight",
+        type=float,
+        default=0.0,
+        help="training-only loss for predicting the opponent's next policy",
+    )
     parser.add_argument("--territory", action="store_true")
     parser.add_argument(
         "--context", action="store_true", help="pool global features in each block"
@@ -499,6 +607,23 @@ if __name__ == "__main__":
     parser.add_argument("--duty-cycle", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument(
+        "--full-search-only",
+        action="store_true",
+        help="train and validate only on decisions assigned the multiplied --deepen budget",
+    )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=0,
+        metavar="STEPS",
+        help="save last.pt every N optimizer steps and enable the PAUSE file",
+    )
+    parser.add_argument(
+        "--continue-run",
+        action="store_true",
+        help="repeat the same training command and restore last.pt in --output",
+    )
     parser.add_argument("--teacher", type=Path, help="frozen PyTorch checkpoint")
     parser.add_argument("--teacher-policy", type=float, default=0.0)
     parser.add_argument("--teacher-value", type=float, default=0.0)
@@ -518,7 +643,18 @@ if __name__ == "__main__":
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.width not in DEPLOYABLE_WIDTHS and not args.teacher_only:
+        parser.error(
+            "this width requires --teacher-only and a separate student for deployment"
+        )
+    if args.checkpoint_every < 0 or (args.continue_run and not args.checkpoint_every):
+        parser.error("set a positive --checkpoint-every to continue a run")
+    weights = (args.value_weight, args.arrow_weight, args.reply_weight)
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        parser.error("expected a finite positive learning rate")
+    if any(not math.isfinite(w) or w < 0 for w in weights):
+        parser.error("expected finite nonnegative loss weights")
     if args.game == "ataxx" and (args.arrow_weight or args.territory):
         parser.error("arrow and territory targets require Amazons")
     if not (0 <= args.teacher_policy <= 1 and 0 <= args.teacher_value <= 1):
@@ -531,8 +667,10 @@ if __name__ == "__main__":
         parser.error("--grow requires --resume")
     if not (0 <= args.blocks <= 64 and args.epochs > 0 and args.batch > 0):
         parser.error("expected 0..64 blocks and positive epochs and batch size")
-    if not (args.lr > 0 and args.value_weight >= 0 and args.arrow_weight >= 0):
-        parser.error("expected a positive learning rate and nonnegative loss weights")
     if not (0 < args.memory_fraction <= 1 and 0 < args.duty_cycle <= 1):
         parser.error("expected memory fraction and duty cycle in (0,1]")
     train(args)
+
+
+if __name__ == "__main__":
+    main()

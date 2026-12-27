@@ -1,5 +1,6 @@
 """End-to-end checks of exploration, label selection and reply targets."""
 
+import importlib.util
 import unittest
 
 from training import generate
@@ -67,6 +68,101 @@ class ExplorationTests(GenerationCase):
             )
             self.assertEqual("shot" in once["phases"], game == "amazons")
             self.assertGreater(once["phases"]["move"]["visited"], 0)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("torch") and importlib.util.find_spec("numpy"),
+        "install the neural extra",
+    )
+    def test_full_budget_filter_preserves_history_and_split(self):
+        import torch
+        from training.annotations import decisions
+        from training.fit import Shards
+
+        for game in ("ataxx", "amazons"):
+            args = self.options(game)
+            args.deepen = [401, 2, 3]
+            args.root_noise = [0.25, 10]
+            generate.generate(args)
+            path = args.directory / "selfplay.bin"
+            options = dict(game=game, arrows=game == "amazons")
+            all_rows = Shards([path], "cpu", **options)
+            full = Shards([path], "cpu", full_search_only=True, **options)
+            expected = [
+                (r.game, r.target.budget == (1 if r.phase else 3) * 3)
+                for r in decisions(path, game)
+                if r.target
+            ]
+            mask = torch.tensor([keep for _, keep in expected])
+            self.assertGreater(len(mask), mask.sum().item())
+            self.assertEqual(
+                len(full.valid), sum(gid % 20 == 0 and keep for gid, keep in expected)
+            )
+            for key, values in all_rows.data.items():
+                self.assertTrue(torch.equal(values[mask], full.data[key]))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("torch") and importlib.util.find_spec("numpy"),
+        "install the neural extra",
+    )
+    def test_reply_policy_stays_within_the_game_and_transforms_with_the_input(self):
+        import torch
+        from training.fit import Shards, Net, losses
+        from training.annotations import decisions
+
+        for game in ("ataxx", "amazons"):
+            args = self.options(game)
+            args.forced_playouts = 2
+            paths = []
+            for start in (18, 38):
+                args.directory = self.root / f"{game}-{start}"
+                args.start = start
+                generate.generate(args)
+                paths.append(args.directory / "selfplay.bin")
+            for filtered in (False, True):
+                data = Shards(
+                    paths, "cpu", game=game, replies=True, full_search_only=filtered
+                )
+                rows = [
+                    r
+                    for path in paths
+                    for r in decisions(path, game)
+                    if r.target
+                    and (not filtered or r.target.budget > (1 if r.phase else 3))
+                ]
+                indices = {(r.game, r.index): i for i, r in enumerate(rows)}
+                expected = [
+                    indices.get(
+                        (r.game, r.index + (2 - r.phase if game == "amazons" else 1)),
+                        -1,
+                    )
+                    for r in rows
+                ]
+                self.assertEqual(data.data["reply"].tolist(), expected)
+                ok = next(i for i in data.train.tolist() if expected[i] >= 0)
+                end = next(i for i in data.train.tolist() if expected[i] < 0)
+                sample = torch.tensor([ok, end])
+                for t in range(8):
+                    ids, pad, values, valid = data.reply_batch(sample, t)
+                    self.assertEqual(valid.tolist(), [True, False])
+                    actual = data.action_batch(torch.tensor([expected[ok]]), t)
+                    for value, reference in zip(
+                        (ids, pad, values), actual, strict=True
+                    ):
+                        torch.testing.assert_close(value[:1], reference)
+                model = Net(16, 1, game=game)
+                head = torch.nn.Conv2d(16, model.head.out_channels - 1, 1)
+                loss = losses(
+                    model,
+                    data.batch(sample, 7),
+                    False,
+                    None,
+                    head,
+                    data.reply_batch(sample, 7),
+                )[-2]
+                self.assertGreaterEqual(loss[0].item(), 0)
+                self.assertEqual(loss[1].item(), 0)
+                loss.sum().backward()
+                self.assertTrue(torch.isfinite(head.weight.grad).all())
 
     def test_extended_targets_are_separate_from_search_evidence(self):
         from training.annotations import decisions

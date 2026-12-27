@@ -427,11 +427,50 @@ Choose the student's depth, width and input planes independently. A teacher
 can use territory planes even if the student omits them. Use `--resume`
 for the student's starting weights. Only the student is exported. Compare
 against an undistilled student with the same initialization and training
-schedule, then play paired games at equal time against the teacher.
+schedule. Play paired games at equal time against the same deployable
+baseline. Use the [offline arena](arena.md) to evaluate a 128-channel teacher.
+
+## Pause and continue a training run
+
+For either game, add `--checkpoint-every N` to a new training command.
+Choose a positive number of optimizer steps. The trainer saves `last.pt`
+at startup, every N updates, after each validation and on a pause request.
+Frequent saves reduce the work lost to interruptions at the cost of disk I/O.
+The default is zero, which disables these snapshots.
+
+For example, using the demo shard from the quick start, run the following
+in the repository root.
+
+```sh
+python -m training.fit datasets/demo.bin --device cpu --epochs 10 --output checkpoints/long --checkpoint-every 50
+```
+
+1. Once the output directory exists, create an empty file named `PAUSE`
+   inside it from another terminal. For example, run
+   `python -c "from pathlib import Path; Path('checkpoints/long/PAUSE').touch()"`.
+2. Wait for a JSON line with `"paused": true` and for the process to exit.
+   The trainer checks the file after each optimizer update. Data preparation
+   or validation may finish first. A forced exit can lose updates since
+   the last completed save.
+3. Remove the marker with
+   `python -c "from pathlib import Path; Path('checkpoints/long/PAUSE').unlink()"`.
+   Repeat the original command with `--continue-run` appended.
+
+```sh
+python -m training.fit datasets/demo.bin --device cpu --epochs 10 --output checkpoints/long --checkpoint-every 50 --continue-run
+```
+
+Use one writer per directory. Keep the original files, arguments, device
+and PyTorch version. The trainer checks the settings, input digests and
+replayed examples before restoring the model, any auxiliary head, AdamW,
+the scheduler, shuffled rows, augmentation and PyTorch random states.
+It resumes at the next batch and rebuilds metrics and best exports from the
+committed snapshot. GPU kernels can introduce numerical variation. Keep
+`run.json` and `last.pt` together in the private run directory.
 
 ## Inspect and use a checkpoint
 
-The trainer writes a new directory containing run settings, validation metrics
+By default the trainer writes a new directory containing run settings, validation metrics
 and the best PyTorch state (`best.pt`) and Rust weights (`best.bin`). Use
 `--resume PATH_TO_BEST_PT` with the same width and block count to initialize
 a new training run. Optimizer state starts fresh. The parity command checks
@@ -480,6 +519,18 @@ side will shoot into each square. The labels come from later boards in the
 same game. Already blocked squares, unused squares and the unobserved last
 shot are excluded. The exported model has the same shape with or without
 this loss. Validation and checkpoint selection use the policy and value only.
+
+For either game, a positive `--reply-weight` adds a training-only head to
+predict the opponent's first policy after the current turn. It sees only
+the current position. The future legal mask and policy are supervision,
+transformed with the same rotation or reflection. An Ataxx action uses
+the next row. An Amazons queen move and its shot both use the opponent's
+next queen move. Terminal turns contribute zero reply loss. With
+`--full-search-only`, a filtered reply also contributes zero, even when a
+later turn has a full search. The reply head is saved in `last.pt` for
+continuation and excluded from validation, `best.pt` and `best.bin`.
+Compare training time and paired results with the same inputs, seed and
+main model settings, omitting `--reply-weight` for the control.
 
 Use `--device cpu` for a CPU run. On CUDA, `--memory-fraction` limits the
 PyTorch caching allocator's share of device memory. `--duty-cycle` inserts
